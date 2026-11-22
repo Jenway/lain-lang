@@ -1,22 +1,27 @@
 // entry.lain —— Meta 编译器入口。所有源码编进同一个 LAINIR 模块，跨源调用才成立。
 // 两种入口共用同一条编译流水线：lain_meta_v2_entry 供宿主嵌入调用，main 供命令行使用。
 let os = import("std::os");
-let st = import("state");
-let ev = import("eval");
-let ir = import("ir");
+let st = import("src::driver::state");
+let ev = import("src::sema::eval");
+let ir = import("src::ir::ir");
 let tr = import("std::trace");
-let hr = import("src::host_rt");
-let err = import("src::err");
+let hr = import("src::driver::host_rt");
+let err = import("src::driver::err");
 
 // --- 命令行参数 ---------------------------------------------------------
-// 解析结果放在静态字表里，字段含义见下面的注释。
-// 0 c99 开关；1 print_result 开关；2 有 --out；3 out 指针；4 out 长度；
-// 5 有 --trace；6 trace 指针；7 trace 长度；8 有 --entry；9 entry 指针；
-// 10 entry 长度；11 源文件指针；12 源文件长度；13 参数错误。
-let opts_table: Array(u64, 16) = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-
-let opts = func() -> MutSlice(u64) {
-  return make_slice(MutSlice(u64), mut_of(opts_table), 16);
+// 解析结果的字段与各个开关一一对应，路径字段是零长度的空切片表示未给出。
+let CliOpts = struct {
+  c99: u64,
+  print_result: u64,
+  has_out: u64,
+  out_path: Slice(u8),
+  has_trace: u64,
+  trace_path: Slice(u8),
+  has_entry: u64,
+  entry_name: Slice(u8),
+  has_src: u64,
+  src_path: Slice(u8),
+  bad_args: u64,
 };
 
 let same_range = func(a: Slice(u8), b: Slice(u8), i: u64) -> u64 {
@@ -48,64 +53,53 @@ let arg = func(i: u64) -> Slice(u8) {
   return make_slice(Slice(u8), ptr_cast(Ref(u8), raw), got);
 };
 
-let store_pair = func(w: MutSlice(u64), pslot: u64, lslot: u64, s: Slice(u8)) -> u64 {
-  w[pslot] = s.ptr as u64;
-  w[lslot] = s.len;
-  return 1;
-};
-
-let load_slice = func(w: MutSlice(u64), pslot: u64, lslot: u64) -> Slice(u8) {
-  return make_slice(Slice(u8), ptr_cast(Ref(u8), w[pslot]), w[lslot]);
-};
-
 let usage = func() -> u64 {
   let msg: Slice(u8) = "usage: lainc <source.lain> [--out <out.l1|out.c>] [--c99] [--entry <name>] [--trace <trace.json>] [--print-result]\n";
   return os.eprint(msg);
 };
 
-let parse = func(i: u64, n: u64) -> u64 {
-  let w: MutSlice(u64) = opts();
+let parse = func(o: Mut(CliOpts), i: u64, n: u64) -> u64 {
   if i >= n { return 0; }
   let s: Slice(u8) = arg(i);
   if (same(s, "--out") == 1) and (i + 1 < n) {
-    w[2] = 1;
-    let st1: u64 = store_pair(w, 3, 4, arg(i + 1));
-    return parse(i + 2, n);
+    o.has_out = 1;
+    o.out_path = arg(i + 1);
+    return parse(o, i + 2, n);
   }
   if (same(s, "--entry") == 1) and (i + 1 < n) {
-    w[8] = 1;
-    let st2: u64 = store_pair(w, 9, 10, arg(i + 1));
-    return parse(i + 2, n);
+    o.has_entry = 1;
+    o.entry_name = arg(i + 1);
+    return parse(o, i + 2, n);
   }
   if (same(s, "--trace") == 1) and (i + 1 < n) {
-    w[5] = 1;
-    let st3: u64 = store_pair(w, 6, 7, arg(i + 1));
-    return parse(i + 2, n);
+    o.has_trace = 1;
+    o.trace_path = arg(i + 1);
+    return parse(o, i + 2, n);
   }
   if same(s, "--c99") == 1 {
-    w[0] = 1;
-    return parse(i + 1, n);
+    o.c99 = 1;
+    return parse(o, i + 1, n);
   }
   if same(s, "--print-result") == 1 {
-    w[1] = 1;
-    return parse(i + 1, n);
+    o.print_result = 1;
+    return parse(o, i + 1, n);
   }
   if (same(s, "--out") == 1) or (same(s, "--entry") == 1) or (same(s, "--trace") == 1) {
-    w[13] = 1;
+    o.bad_args = 1;
     return 1;
   }
-  if w[11] == 0 {
-    let st4: u64 = store_pair(w, 11, 12, s);
-    return parse(i + 1, n);
+  if o.has_src == 0 {
+    o.has_src = 1;
+    o.src_path = s;
+    return parse(o, i + 1, n);
   }
-  w[13] = 1;
+  o.bad_args = 1;
   return 1;
 };
 
-let entry_name = func() -> Slice(u8) {
-  let w: MutSlice(u64) = opts();
-  if w[8] == 0 { return "s0__main"; }
-  return load_slice(w, 9, 10);
+let entry_name = func(o: Mut(CliOpts)) -> Slice(u8) {
+  if o.has_entry == 0 { return "s0__main"; }
+  return o.entry_name;
 };
 
 // 把事件表写成 JSON 写进临时缓冲并交给宿主落盘；没开追踪就原样返回结果码。
@@ -190,21 +184,21 @@ let lain_meta_v2_entry = func(count: u64) -> u64 {
 // 命令行流水线：参数、读源、建模块、编译、校验、落盘；每一步的失败都走 CompileErr。
 let run_cli = func() -> u64 !{ err.CompileErr } {
   hr.rt_init();
-  let w: MutSlice(u64) = opts();
+  let o0: CliOpts = CliOpts { };
+  let o: Mut(CliOpts) = mut_of(o0);
   let argc: u64 = os.argc();
   if argc < 2 {
     usage();
     return 2;
   }
-  parse(1, argc);
-  if w[13] != 0 {
+  parse(o, 1, argc);
+  if o.bad_args != 0 {
     usage();
     return 2;
   }
-  let src: Slice(u8) = load_slice(w, 11, 12);
-  if w[5] != 0 {
-    let trace_path: Slice(u8) = load_slice(w, 6, 7);
-    hr.trace_set_path(trace_path);
+  let src: Slice(u8) = o.src_path;
+  if o.has_trace != 0 {
+    hr.trace_set_path(o.trace_path);
     tr.trace_enable(1);
   }
   let added: u64 = hr.source_add_file(src);
@@ -223,11 +217,11 @@ let run_cli = func() -> u64 !{ err.CompileErr } {
     return err.fail_info(err.ErrKind.CompileVerify { }, v, added, 0, 0,
                          "LAINIR verification failed")!;
   }
-  if w[2] != 0 {
-    let out_path: Slice(u8) = load_slice(w, 3, 4);
-    if (w[0] != 0) or (ends_c(out_path) == 1) {
-      let en: Slice(u8) = entry_name();
-      let rc: u64 = hr.emit_c99_file(st.st_mod(k), out_path, en, w[1]);
+  if o.has_out != 0 {
+    let out_path: Slice(u8) = o.out_path;
+    if (o.c99 != 0) or (ends_c(out_path) == 1) {
+      let en: Slice(u8) = entry_name(o);
+      let rc: u64 = hr.emit_c99_file(st.st_mod(k), out_path, en, o.print_result);
       if rc != 0 {
         return err.fail_info(err.ErrKind.HostCap { }, rc, added, 0, 0,
                              "failed to write C99 output")!;
