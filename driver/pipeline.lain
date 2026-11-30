@@ -11,16 +11,18 @@ use import("frontend::expand::expand")::{ expand };
 use import("frontend::ast::model")::{ AstModule };
 use import("frontend::ast::parser")::{ parse, ParseFail, ParseErr };
 use import("frontend::sema::hir")::{ HirModule, SemaFail, SemaErr };
-use import("frontend::sema::types")::{ check_module };
-use import("frontend::lower::emit")::{ lower_module, LowerFail };
-use import("kernel::ir::model")::{ IrModule, Proc, Inst };
-use import("kernel::ir::verify")::{ verify_module, VerifyErr };
+use import("frontend::sema::types")::{ check_module, sema_err_pos };
+use import("frontend::lower::emit")::{ lower_module, LowerFail, lower_err_kind, lower_err_pos };
+use import("kernel::ir::model")::{ IrModule, Proc };
+use import("kernel::ir::verify")::{ verify_module, VerifyErr, verify_err_kind };
 use import("kernel::ir::opt")::{ optimize_module };
 use import("kernel::vm::trap")::{ VmTrap };
 use import("kernel::vm::engine")::{ SliceOutcome };
 use import("kernel::vm::sched")::{ Limits, Sched };
 let c99 = import("kernel::backend::c99");
+let cli = import("std::cli");
 let loader = import("driver::loader");
+let syntax_macros = import("driver::syntax_macros");
 use import("driver::macros")::{ expand_with_macros };
 
 pub {
@@ -32,7 +34,9 @@ pub {
 };
 
 let do_verify_opt = func(ir: Mut(IrModule)) !{ OomErr, VerifyErr } -> u64 {
-  verify_module(ir);
+  if cli::has_flag("--skip-verify") == false {
+    verify_module(ir);
+  };
   optimize_module(ir);
   return 0;
 };
@@ -43,22 +47,9 @@ let run_verify_opt = func(ir: Mut(IrModule)) -> u64 {
     oom(_) => 1,
     fail(vf) => {
       let vp: Ref(Proc) = ir.procs.get_ref(vf.proc_id);
-      diag::emit_msg("verify_proc", vp.name);
-      let vval: u64 = match vf.err {
-        UndefinedValue(vid) => vid,
-        _ => 0
-      };
-      if vf.pc < vp.insts.len() {
-        let vi: Inst = vp.insts.get(vf.pc);
-        diag::emit_ir("verify_detail", "val_op", vval, vi.op as u64);
-        diag::emit_ir("verify_detail", "ab", vi.a, vi.b);
-        if (vi.op as u64) == 60 {
-          let cp: Ref(Proc) = ir.procs.get_ref(vi.a);
-          diag::emit_msg("verify_callee", cp.name);
-        }
-      } else {
-        diag::emit_ir("verify_detail", "val", vval, 0);
-      }
+      diag::emit_msg("verify", verify_err_kind(vf.err));
+      diag::emit_msg("verify", vp.name);
+      diag::emit_msg_u64("verify", "pc", vf.pc);
       100 + vf.pc
     }
   };
@@ -121,17 +112,15 @@ let run_after_lower = func(hir: Ref(HirModule), entry: Slice(u8)) !{ OomErr, Low
   return res;
 };
 
-let run_lower_clean = func(hir: Ref(HirModule), entry: Slice(u8)) -> RunResult {
+let run_lower_clean = func(hir: Ref(HirModule), text: Slice(u8), entry: Slice(u8)) -> RunResult {
   return handle run_after_lower(hir, entry) with {
     return(v) => v,
     oom(_) => RunResult { ok: false, stage: 5, value: 1 },
-    fail(_) => RunResult { ok: false, stage: 5, value: 2 }
+    fail(e) => {
+      diag::emit_span("lower", lower_err_kind(e), text, lower_err_pos(e));
+      RunResult { ok: false, stage: 5, value: 2 }
+    }
   };
-};
-
-let run_after_sema = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) !{ OomErr, SemaFail } -> RunResult {
-  let hir: HirModule = check_module(ast, text)!;
-  return run_lower_clean(ref_of(hir), entry);
 };
 
 let sema_err_code = func(e: SemaErr) -> u64 {
@@ -144,13 +133,14 @@ let sema_err_code = func(e: SemaErr) -> u64 {
     DuplicateSym(s) => 60000 + (s.start as u64),
     Unsupported(s) => 70000 + (s.start as u64),
     ComptimeTrap(s) => 80000 + (s.start as u64),
+    BadLoopBreak(s) => 90000 + (s.start as u64),
     _ => 99999
   };
 };
 
 let run_sema_clean = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) -> RunResult {
-  return handle run_after_sema(ast, text, entry) with {
-    return(v) => v,
+  return handle check_module(ast, text) with {
+    return(hir) => run_lower_clean(ref_of(hir), text, entry),
     oom(_) => {
       diag::emit_msg("sema", "Out of memory during semantic analysis");
       RunResult { ok: false, stage: 4, value: 1 }
@@ -160,6 +150,7 @@ let run_sema_clean = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u
       if code == 99999 {
         diag::emit_msg("sema", "Unknown or unmapped SemaErr variant");
       }
+      diag::emit_site(text, sema_err_pos(e));
       RunResult { ok: false, stage: 4, value: code }
     }
   };
@@ -213,11 +204,12 @@ let run_after_read = func(text: Slice(u8), entry: Slice(u8)) !{ OomErr, SyntaxFa
     diag::emit_msg("loader", "Failed to load or bundle import");
     return RunResult { ok: false, stage: 1, value: 3 };
   }
+  let rewritten: Slice(u8) = syntax_macros::rewrite(effective)!;
   let src: SourceId = SourceId { idx: 0 };
-  let cur: SliceCursor = SliceCursor::new(effective);
+  let cur: SliceCursor = SliceCursor::new(rewritten);
   let al: SystemHandle = SystemAlloc::new();
   let raw: RawAst() = read(src, mut_of(cur), al);
-  return run_expand_clean(ref_of(raw), effective, al, entry);
+  return run_expand_clean(ref_of(raw), rewritten, al, entry);
 };
 
 let emit_c99_clean = func(ir: Ref(IrModule), entry: Slice(u8)) -> bool {
@@ -239,20 +231,23 @@ let c99_after_lower = func(hir: Ref(HirModule), entry: Slice(u8)) !{ OomErr, Low
   return ok;
 };
 
-let c99_lower_clean = func(hir: Ref(HirModule), entry: Slice(u8)) -> bool {
+let c99_lower_clean = func(hir: Ref(HirModule), text: Slice(u8), entry: Slice(u8)) -> bool {
   return handle c99_after_lower(hir, entry) with {
     return(v) => v,
     oom(_) => {
       diag::emit_msg("lower", "Out of memory during lowering");
       false
     },
-    fail(_) => false
+    fail(e) => {
+      diag::emit_span("lower", lower_err_kind(e), text, lower_err_pos(e));
+      false
+    }
   };
 };
 
 let c99_after_sema = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) !{ OomErr, SemaFail } -> bool {
   let hir: HirModule = check_module(ast, text)!;
-  return c99_lower_clean(ref_of(hir), entry);
+  return c99_lower_clean(ref_of(hir), text, entry);
 };
 
 let c99_sema_clean = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) -> bool {
@@ -309,13 +304,13 @@ let c99_after_read = func(text: Slice(u8), entry: Slice(u8)) !{ OomErr, SyntaxFa
     diag::emit_msg("loader", "Failed to load or bundle import");
     return false;
   }
+  let rewritten: Slice(u8) = syntax_macros::rewrite(effective)!;
   let src: SourceId = SourceId { idx: 0 };
-  let cur: SliceCursor = SliceCursor::new(effective);
+  let cur: SliceCursor = SliceCursor::new(rewritten);
   let al: SystemHandle = SystemAlloc::new();
   let raw: RawAst() = read(src, mut_of(cur), al);
-  return c99_expand_clean(ref_of(raw), effective, al, entry);
+  return c99_expand_clean(ref_of(raw), rewritten, al, entry);
 };
-
 pub {
   let run_vm = func(text: Slice(u8), entry: Slice(u8)) -> RunResult {
     return handle run_after_read(text, entry) with {

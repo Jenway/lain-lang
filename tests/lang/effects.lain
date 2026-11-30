@@ -1,0 +1,196 @@
+let t = import("std::test");
+let mem = import("std::mem");
+
+let LangDbError = enum {
+  Timeout
+  Corrupted
+};
+
+let LangError = func(E: Type) -> Effect {
+  return effect { op raise(err: E) -> Never; };
+};
+
+let LangCancel = effect {
+  op cancel() -> Never;
+};
+
+let lang_load = func(id: i64) -> i64 !{ LangError(LangDbError) } {
+  return id * 2;
+};
+
+let lang_fetch = func(id: i64, mode: i64) -> i64 !{ LangError(LangDbError), LangCancel } {
+  if mode == 1 {
+    perform LangError(LangDbError).raise(LangDbError.Corrupted);
+  }
+  if mode == 2 {
+    perform LangCancel.cancel();
+  }
+  return lang_load(id)!;
+};
+
+let lang_classify = func(id: i64, mode: i64) -> i64 {
+  return handle lang_fetch(id, mode) with {
+    return(v) => v,
+    raise(e) => 80,
+    cancel() => 20,
+  };
+};
+
+let LangYield = func(T: Type) -> Effect {
+  return effect { op emit(val: T) -> i64; };
+};
+
+let lang_produce = func() -> i64 !{ LangYield(i64) } {
+  let a: i64 = perform LangYield(i64).emit(10);
+  let b: i64 = perform LangYield(i64).emit(20);
+  return a + b;
+};
+
+let lang_yield_run = func() -> i64 {
+  return handle lang_produce() with {
+    return(v) => v,
+    emit(v) => resume(v * 2),
+  };
+};
+
+let lang_cross_produce = func(n: i64) -> i64 !{ LangYield(i64) } {
+  let a: i64 = perform LangYield(i64).emit(n);
+  let b: i64 = perform LangYield(i64).emit(n * 2);
+  return a + b;
+};
+
+let lang_cross_run = func() -> i64 {
+  return handle lang_cross_produce(10) with {
+    return(x) => x,
+    emit(v) => resume(v * 2),
+  };
+};
+
+let lang_nested_same_emit5 = func() -> i64 !{ LangYield(i64) } {
+  let a: i64 = perform LangYield(i64).emit(5);
+  return a;
+};
+
+let lang_nested_same_override = func() -> i64 {
+  return handle lang_nested_same_emit5() with {
+    return(v) => v,
+    emit(v) => resume(v * 2),
+  };
+};
+
+let lang_nested_same_callee = func() -> i64 !{ LangYield(i64) } {
+  let inner_v: i64 = lang_nested_same_override();
+  let outer_v: i64 = perform LangYield(i64).emit(inner_v);
+  return outer_v;
+};
+
+let lang_nested_same_run = func() -> i64 {
+  return handle lang_nested_same_callee() with {
+    return(v) => v,
+    emit(v) => resume(v),
+  };
+};
+
+let LangStep = effect {
+  op step(x: i64) -> i64;
+};
+
+let LangTally = effect {
+  op tally(x: i64) -> i64;
+};
+
+let lang_cross_effect_a = func() -> i64 !{ LangStep } {
+  let v: i64 = perform LangStep.step(4);
+  return v;
+};
+
+let lang_cross_effect_sub = func() -> i64 {
+  return handle lang_cross_effect_a() with {
+    return(v) => v,
+    step(v) => resume(v * 2),
+  };
+};
+
+let lang_cross_effect_callee = func() -> i64 !{ LangTally } {
+  let v: i64 = lang_cross_effect_sub();
+  let w: i64 = perform LangTally.tally(3);
+  return v * w;
+};
+
+let lang_cross_effect_run = func() -> i64 {
+  return handle lang_cross_effect_callee() with {
+    return(v) => v,
+    tally(v) => resume(v - 1),
+  };
+};
+
+let LangFailVal = effect {
+  op fail_val(x: i64) -> Never;
+};
+
+let lang_fail_helper = func(x: i64) -> i64 !{ LangFailVal } {
+  if x > 100 {
+    perform LangFailVal.fail_val(x - 100);
+  }
+  return x;
+};
+
+let lang_fail_probe = func(x: i64) -> i64 {
+  return handle lang_fail_helper(x) with {
+    return(v) => v,
+    fail_val(v) => v * 3 + 1,
+  };
+};
+
+let lang_trap_probe = func() -> i64 {
+  return handle mem.trap_abort(77) with {
+    return(v) => v,
+    trap(code) => code as i64,
+  };
+};
+
+let Raise = effect {
+  op fail(code: i64) -> Never;
+};
+
+let priv_raise = func(v: i64) -> i64 {
+  perform Raise.fail(v);
+  return 0;
+};
+
+let priv_forward = func() -> i64 {
+  return priv_raise(55)!;
+};
+
+let lang_priv_run = func() -> i64 {
+  return handle priv_forward() with {
+    return(v) => v,
+    fail(c) => c,
+  };
+};
+
+pub let run_suite = func() -> i64 {
+  let st: t.Suite = t.suite("lang::effects");
+
+  t.eq_i64(mut_of(st), "abortive value channel", lang_classify(21, 0), 42);
+  t.eq_i64(mut_of(st), "abortive error channel", lang_classify(21, 1), 80);
+  t.eq_i64(mut_of(st), "abortive stop channel", lang_classify(21, 2), 20);
+
+  t.eq_i64(mut_of(st), "abortive value channel repeated", lang_classify(21, 0), 42);
+
+  t.eq_i64(mut_of(st), "static abortive scalar pass-through", lang_fail_probe(7), 7);
+  t.eq_i64(mut_of(st), "static abortive scalar payload", lang_fail_probe(142), 127);
+
+  t.eq_i64(mut_of(st), "ambient trap handler", lang_trap_probe(), 77);
+
+  t.eq_i64(mut_of(st), "inferred private effect row", lang_priv_run(), 55);
+
+  t.eq_i64(mut_of(st), "resumable emit resume", lang_yield_run(), 60);
+
+  t.eq_i64(mut_of(st), "cross-proc resumable emit", lang_cross_run(), 60);
+
+  t.eq_i64(mut_of(st), "nested handle overrides outer", lang_nested_same_run(), 10);
+
+  t.eq_i64(mut_of(st), "nested handle cross effect", lang_cross_effect_run(), 16);
+  return t.finish(mut_of(st));
+};

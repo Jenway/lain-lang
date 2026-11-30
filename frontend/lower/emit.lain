@@ -1,4 +1,3 @@
-let diag = import("std::diag");
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
 use import("std::option")::{ Option };
@@ -8,7 +7,7 @@ use import("frontend::ast::model")::{ UnOp, BinOp };
 use import("frontend::sema::hir")::{
   HirModule, HirType, IntInfo, TypeId, HirFn, HirFnId, HirParam, HirLocal, HirLocalId,
   HirExprId, HirStmtId, HirRange, HirExpr, HirExprKind, HirStmt, HirFieldInit, HirArrayRepeat,
-  HirBinary, HirCall, HirIf, HirWhile, FieldInfo, StructInfo,
+  HirArrayLit, HirBinary, HirCall, HirIf, HirWhile, HirLoop, HirBreak, HirContinue, FieldInfo, StructInfo,
   EnumInfo, VariantInfo, HirMatchArm, HirPerform, HirHandleArm, HirHandle
 };
 use import("frontend::lower::mono")::{ MonoTable };
@@ -25,14 +24,39 @@ pub {
   };
 
   let LowerFail = Fail(LowerErr);
+
+  let lower_err_kind = func(err: LowerErr) -> Slice(u8) {
+    return match err {
+      UnsupportedExpr(_) => "UnsupportedExpr",
+      UnsupportedStmt(_) => "UnsupportedStmt",
+      UnknownFn(_) => "UnknownFn",
+      BadLoopBreak(_) => "BadLoopBreak"
+    };
+  };
+
+  let lower_err_pos = func(err: LowerErr) -> u64 {
+    return match err {
+      UnsupportedExpr(s) => s.start as u64,
+      UnsupportedStmt(s) => s.start as u64,
+      UnknownFn(s) => s.start as u64,
+      BadLoopBreak(s) => s.start as u64
+    };
+  };
 };
 
 let ValVec = Vec(ValId);
-let LoopVec = Vec(LoopToken);
 let TyVec = Vec(Ty);
 let InstVec = Vec(Inst);
 let U64Vec = Vec(u64);
 let AxiomVec = Vec(MemAxiom);
+
+let LoopEntry = struct {
+  tok: LoopToken,
+  result_ty: Ty,
+  params: HirRange
+};
+
+let LoopEntryVec = Vec(LoopEntry);
 
 let EmitOut = struct {
   val: ValId,
@@ -46,7 +70,7 @@ let Ctx = struct {
   pb: ProcBuilder,
   slots: ValVec,
   drops: DropTracker,
-  loops: LoopVec,
+  loops: LoopEntryVec,
   cur_sret: Option(ValId),
   cur_sret_bytes: u64,
   eff_data: DataId
@@ -54,6 +78,11 @@ let Ctx = struct {
 
 let none_val = func() -> ValId {
   return ValId { id: 0 };
+};
+
+let eff_tag = func(eff_idx: u32, op_idx: u32) -> u64 {
+  let e: u64 = (eff_idx as u64) + 1;
+  return (e << 32) | (op_idx as u64);
 };
 
 let parse_val = func(v: ValId) -> EmitOut {
@@ -74,6 +103,13 @@ let bits_of = func(t: Ty) -> u8 {
 let is_bits = func(t: Ty) -> bool {
   return match t {
     Bits(_) => true,
+    _ => false,
+  };
+};
+
+let is_void_ty = func(t: Ty) -> bool {
+  return match t {
+    Void => true,
     _ => false,
   };
 };
@@ -119,8 +155,7 @@ let int_ty = func(info: IntInfo) -> Ty {
   return Ty::Bits { b };
 };
 
-let ty_of = func(h: Ref(HirModule), t: TypeId) -> Ty {
-  let ht: HirType = h.type_at(t);
+let ty_of = func(h: Ref(HirModule), t: TypeId) -> Ty {  let ht: HirType = h.type_at(t);
   return match ht {
     Void => Ty::Void,
     Bool => Ty::Bits { 1 },
@@ -210,6 +245,22 @@ let agg_bytes = func(h: Ref(HirModule), t: TypeId) -> u64 {
     },
     Array(ai) => if ai.size == 0 { 8 } else { ai.size as u64 },
     _ => 0,
+  };
+};
+
+let zero_bytes = func(ctx: Mut(Ctx), ptr: ValId, bytes: u64) !{ OomErr } {
+  let z64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+  let z8: ValId = ctx.pb.const_bits(Ty::Bits { 8 }, 0);
+  let off: u64 = 0;
+  while (off + 8) <= bytes {
+    let dp: ValId = if off == 0 { ptr } else { ctx.pb.lea(ptr, none_val(), 1, off) };
+    ctx.pb.store(Ty::Bits { 64 }, z64, dp, 8);
+    off = off + 8;
+  };
+  while off < bytes {
+    let dp1: ValId = if off == 0 { ptr } else { ctx.pb.lea(ptr, none_val(), 1, off) };
+    ctx.pb.store(Ty::Bits { 8 }, z8, dp1, 1);
+    off = off + 1;
   };
 };
 
@@ -311,8 +362,8 @@ let lower_agg_eq = func(ctx: Mut(Ctx), l: ValId, r: ValId, sz: u64, is_ne: u64) 
     off = off + 1;
   };
   if is_ne != 0 {
-    let one: ValId = ctx.pb.const_bits(b1, 1);
-    return ctx.pb.binop(Op::Xor, b1, acc, one);
+    let zero: ValId = ctx.pb.const_bits(b1, 0);
+    return ctx.pb.binop(Op::Eq, b1, acc, zero);
   }
   return acc;
 };
@@ -380,7 +431,7 @@ let lower_if = func(ctx: Mut(Ctx), i: HirIf, rty: Ty) !{ OomErr, LowerFail } -> 
   if cond.diverged {
     return diverge();
   }
-  let valued: bool = rty != Ty::Void;
+  let valued: bool = is_void_ty(rty) == false;
   let tok0: IfToken = ctx.pb.begin_if(cond.val, rty);
   let tok: Mut(IfToken) = mut_of(tok0);
   let then_out: EmitOut = lower_expr(ctx, i.then_block);
@@ -409,7 +460,7 @@ let lower_if = func(ctx: Mut(Ctx), i: HirIf, rty: Ty) !{ OomErr, LowerFail } -> 
 
 let lower_while = func(ctx: Mut(Ctx), w: HirWhile) !{ OomErr, LowerFail } -> EmitOut {
   let tok: LoopToken = ctx.pb.begin_loop(Ty::Void);
-  ctx.loops.push(tok);
+  ctx.loops.push(LoopEntry { tok: tok, result_ty: Ty::Void, params: HirRange { start: 0, len: 0 } });
   let cond: EmitOut = lower_expr(ctx, w.cond);
   if cond.diverged == false {
     let cond_ty: Ty = Ty::Bits { 1 };
@@ -423,24 +474,118 @@ let lower_while = func(ctx: Mut(Ctx), w: HirWhile) !{ OomErr, LowerFail } -> Emi
       ctx.pb.emit_continue(tok);
     }
   }
-  let popped: Option(LoopToken) = ctx.loops.pop();
+  ctx.loops.truncate(ctx.loops.len() - 1);
   ctx.pb.end_loop(tok);
   return parse_val(none_val());
 };
 
-let loop_exit = func(ctx: Mut(Ctx), is_continue: bool) !{ OomErr, LowerFail } -> EmitOut {
+let lower_loop = func(ctx: Mut(Ctx), lp: HirLoop) !{ OomErr, LowerFail } -> EmitOut {
+  let res_ty: Ty = ty_of(ctx.hir, lp.result_ty);
+  let pcount: u64 = lp.params.len as u64;
+  let slots: ValVec = ValVec::new();
+  let i: u64 = 0;
+  while i < pcount {
+    let lid: HirLocalId = ctx.hir.loop_local_at(lp.params.start + (i as u32));
+    let slot: ValId = local_slot(ctx, lid);
+    slots.push(slot);
+    i = i + 1;
+  };
+  let div: bool = false;
+  let j: u64 = 0;
+  while (j < pcount) and (div == false) {
+    let init: HirExprId = ctx.hir.expr_in(lp.inits, j as u32);
+    let iout: EmitOut = lower_expr(ctx, init);
+    div = iout.diverged;
+    if div == false {
+      let ity: Ty = expr_ty(ctx.hir, init);
+      ctx.pb.store(ity, iout.val, slots.get(j), 8);
+    };
+    j = j + 1;
+  };
+  let tok: LoopToken = ctx.pb.begin_loop(res_ty);
+  ctx.loops.push(LoopEntry { tok: tok, result_ty: res_ty, params: lp.params });
+  match lp.cond {
+    Some(cid) => {
+      let cout: EmitOut = lower_expr(ctx, cid);
+      div = div or cout.diverged;
+      if cout.diverged == false {
+        let one_t: Ty = Ty::Bits { 1 };
+        let zero: ValId = ctx.pb.const_bits(one_t, 0);
+        let exit: ValId = ctx.pb.binop(Op::Eq, one_t, cout.val, zero);
+        let itok: IfToken = ctx.pb.begin_if(exit, Ty::Void);
+        let brk: ValId = none_val();
+        if is_void_ty(res_ty) == false {
+          brk = ctx.pb.load(res_ty, slots.get(pcount - 1), 8);
+        };
+        ctx.pb.emit_break(tok, brk);
+        ctx.pb.end_if(itok);
+      };
+    },
+    None => {},
+  };
+  if div == false {
+    let bout: EmitOut = lower_expr(ctx, lp.body);
+    if bout.diverged == false {
+      ctx.pb.emit_continue(tok);
+    };
+  };
+  ctx.loops.truncate(ctx.loops.len() - 1);
+  let lv: ValId = ctx.pb.end_loop(tok);
+  return parse_val(lv);
+};
+
+let loop_entry_of = func(ctx: Mut(Ctx), depth: u32) !{ OomErr, LowerFail } -> LoopEntry {
   let n: u64 = ctx.loops.len();
-  if n == 0 {
-    diag::emit_pos("lower", "BadLoopBreak", ctx.span.start as u64);
+  if (depth as u64) >= n {
     perform LowerFail::fail(LowerErr::BadLoopBreak { ctx.span });
+    return LoopEntry { tok: LoopToken { label: 0, loop_pc: 0, res: none_val() }, result_ty: Ty::Void, params: HirRange { start: 0, len: 0 } };
+  }
+  return ctx.loops.get(n - 1 - (depth as u64));
+};
+
+let lower_break = func(ctx: Mut(Ctx), bk: HirBreak) !{ OomErr, LowerFail } -> EmitOut {
+  let ent: LoopEntry = loop_entry_of(ctx, bk.depth);
+  let bval: ValId = none_val();
+  match bk.val {
+    Some(vid) => {
+      let vout: EmitOut = lower_expr(ctx, vid);
+      if vout.diverged {
+        return diverge();
+      };
+      bval = vout.val;
+    },
+    None => {},
+  };
+  ctx.pb.emit_break(ent.tok, bval);
+  return diverge();
+};
+
+let lower_continue = func(ctx: Mut(Ctx), cnt: HirContinue) !{ OomErr, LowerFail } -> EmitOut {
+  let ent: LoopEntry = loop_entry_of(ctx, cnt.depth);
+  let nargs: u64 = cnt.args.len as u64;
+  let vals: ValVec = ValVec::new();
+  let div: bool = false;
+  let ai: u64 = 0;
+  while (ai < nargs) and (div == false) {
+    let ae: HirExprId = ctx.hir.expr_in(cnt.args, ai as u32);
+    let aout: EmitOut = lower_expr(ctx, ae);
+    div = aout.diverged;
+    vals.push(aout.val);
+    ai = ai + 1;
+  };
+  let bi: u64 = 0;
+  while (bi < nargs) and (div == false) {
+    let lid: HirLocalId = ctx.hir.loop_local_at(ent.params.start + (bi as u32));
+    let slot: ValId = local_slot(ctx, lid);
+    let ae: HirExprId = ctx.hir.expr_in(cnt.args, bi as u32);
+    let aty: Ty = expr_ty(ctx.hir, ae);
+    ctx.pb.store(aty, vals.get(bi), slot, 8);
+    bi = bi + 1;
+  };
+  if div {
     return diverge();
-  }
-  let tok: LoopToken = ctx.loops.get(n - 1);
-  if is_continue {
-    ctx.pb.emit_continue(tok);
-  } else {
-    ctx.pb.emit_break(tok, none_val());
-  }
+  };
+  ctx.pb.emit_continue(ent.tok);
   return diverge();
 };
 
@@ -532,6 +677,7 @@ let lower_struct_lit = func(ctx: Mut(Ctx), sid: u32, inits: HirRange) !{ OomErr,
   let size: u64 = st.size as u64;
   let count: u64 = if size == 0 { 1 } else { size };
   let base: ValId = ctx.pb.alloca(Ty::Bits { 8 }, count);
+  zero_bytes(ctx, base, size);
   let div: bool = false;
   let i: u32 = 0;
   while (i < inits.len) and (div == false) {
@@ -625,7 +771,6 @@ let lower_call = func(ctx: Mut(Ctx), c: HirCall, rty: Ty, span: Span) !{ OomErr,
           return parse_val(rv);
         },
         None => {
-          diag::emit_pos("lower", "UnknownFn", span.start as u64);
           perform LowerFail::fail(LowerErr::UnknownFn { span });
           return diverge();
         },
@@ -656,10 +801,40 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       let lval: ValId = ctx.pb.load(rty, laddr, 8);
       return parse_val(lval);
     },
-    Fn(_) => {
-      diag::emit_pos("lower", "UnsupportedExpr", sp.start as u64);
-      perform LowerFail::fail(LowerErr::UnsupportedExpr { sp });
-      return diverge();
+    Fn(fid) => {
+      let found: Option(ProcId) = ctx.mono.lookup(fid);
+      match found {
+        Some(pid) => {
+          let addr: ValId = ctx.pb.sym_proc(pid);
+          return parse_val(addr);
+        },
+        None => {
+          perform LowerFail::fail(LowerErr::UnknownFn { sp });
+          return diverge();
+        },
+      };
+    },
+    ArrayLit(alx) => {
+      let n: u64 = alx.elems.len as u64;
+      let esz: u64 = alx.elem_size as u64;
+      let total: u64 = esz * n;
+      let alloc_sz: u64 = if total == 0 { 1 } else { total };
+      let buf: ValId = ctx.pb.alloca(Ty::Bits { 8 }, alloc_sz);
+      let i: u64 = 0;
+      while i < n {
+        let e: HirExprId = ctx.hir.expr_in(alx.elems, i as u32);
+        let ev: EmitOut = lower_expr(ctx, e);
+        if ev.diverged {
+          return diverge();
+        }
+        let ety: Ty = expr_ty(ctx.hir, e);
+        let idx: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, i);
+        let dst: ValId = ctx.pb.lea(buf, idx, esz, 0);
+        let st_sz: u64 = if esz == 0 { 1 } else { esz };
+        ctx.pb.store(ety, ev.val, dst, st_sz);
+        i = i + 1;
+      };
+      return parse_val(buf);
     },
     ArrayRepeat(ar) => {
       let esz: u64 = ar.elem_size as u64;
@@ -792,6 +967,24 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       }
       return parse_val(none_val());
     },
+    InitZero(dst_id) => {
+      let z_out: EmitOut = lower_expr(ctx, dst_id);
+      if z_out.diverged {
+        return diverge();
+      }
+      let ze: HirExpr = ctx.hir.expr_at(dst_id);
+      let zht: HirType = ctx.hir.type_at(ze.ty);
+      let inner: TypeId = match zht {
+        Mut(x) => x,
+        Ref(x) => x,
+        _ => ze.ty,
+      };
+      let zsz: u64 = agg_bytes(ctx.hir, inner);
+      if zsz > 0 {
+        zero_bytes(ctx, z_out.val, zsz);
+      }
+      return parse_val(z_out.val);
+    },
     DropAt(dr) => {
       return lower_expr(ctx, dr.dst);
     },
@@ -804,6 +997,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       }
       let sz: u64 = if ei.size == 0 { 8 } else { ei.size as u64 };
       let base: ValId = ctx.pb.alloca(Ty::Bits { 8 }, sz);
+      zero_bytes(ctx, base, sz);
       let tv: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, vi.tag_val);
       ctx.pb.store(Ty::Bits { 64 }, tv, base, 8);
       match el.payload {
@@ -842,7 +1036,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       } else {
         none_val()
       };
-      let valued: bool = rty != Ty::Void;
+      let valued: bool = is_void_ty(rty) == false;
       let sw0: SwitchToken = ctx.pb.begin_switch(sel_val, Ty::Bits { 64 }, rty);
       let sw: Mut(SwitchToken) = mut_of(sw0);
       let i: u32 = 0;
@@ -914,7 +1108,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
     },
     Perform(p) => {
       let eptr: ValId = ctx.pb.sym_data(deref(ctx).eff_data);
-      let tag_v: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, (p.op_idx + 1) as u64);
+      let tag_v: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, eff_tag(p.eff_idx, p.op_idx));
       ctx.pb.store(Ty::Bits { 64 }, tag_v, eptr, 8);
       if p.args.len > 0 {
         let a_expr: HirExprId = ctx.hir.expr_in(p.args, 0);
@@ -926,7 +1120,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
         }
       }
       let rty: Ty = expr_ty(ctx.hir, eid);
-      let valued: bool = rty != Ty::Void;
+      let valued: bool = is_void_ty(rty) == false;
       if valued == false {
         return parse_val(none_val());
       }
@@ -934,75 +1128,117 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
     },
     Handle(h) => {
       let eptr: ValId = ctx.pb.sym_data(deref(ctx).eff_data);
+      let pl_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
       let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+      let saved_tag: ValId = ctx.pb.load(Ty::Bits { 64 }, eptr, 8);
+      let saved_pl: ValId = ctx.pb.load(Ty::Bits { 64 }, pl_ptr, 8);
       ctx.pb.store(Ty::Bits { 64 }, zero64, eptr, 8);
       let bout: EmitOut = lower_expr(ctx, h.body);
       let cur_tag: ValId = ctx.pb.load(Ty::Bits { 64 }, eptr, 8);
       let is_ok: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, cur_tag, zero64);
       let rty: Ty = expr_ty(ctx.hir, eid);
-      let valued: bool = rty != Ty::Void;
+      let valued: bool = is_void_ty(rty) == false;
       let ift0: IfToken = ctx.pb.begin_if(is_ok, rty);
       let ift: Mut(IfToken) = mut_of(ift0);
       let ret_arm_idx: i64 = -1;
-      let op_arm_idx: i64 = -1;
       let ai: u32 = 0;
       while ai < h.arms.len {
         let arm: HirHandleArm = ctx.hir.handle_arm_at(h.arms.start + ai);
         if arm.is_return {
           ret_arm_idx = ai as i64;
-        } else {
-          if op_arm_idx < 0 {
-            op_arm_idx = ai as i64;
-          }
         }
         ai = ai + 1;
       };
+      let ret_val: ValId = bout.val;
+      let ret_div: bool = bout.diverged;
       if ret_arm_idx >= 0 {
         let rarm: HirHandleArm = ctx.hir.handle_arm_at(h.arms.start + (ret_arm_idx as u32));
         match rarm.bind_local {
           Some(lid) => {
             let lty: Ty = local_ty(ctx.hir, lid);
-            let slot: ValId = ctx.slots.get(lid.idx as u64);
-            ctx.pb.store(lty, bout.val, slot, 8);
+            if is_void_ty(lty) == false {
+              let slot: ValId = ctx.slots.get(lid.idx as u64);
+              ctx.pb.store(lty, bout.val, slot, 8);
+            }
           },
           None => {},
         };
         let rout: EmitOut = lower_expr(ctx, rarm.body);
-        if (rout.diverged == false) and valued {
-          ctx.pb.emit_yield(rout.val);
+        if rout.diverged == false {
+          ret_val = rout.val;
         }
-      } else {
-        if (bout.diverged == false) and valued {
-          ctx.pb.emit_yield(bout.val);
-        }
+        ret_div = rout.diverged;
+      };
+      let t2: ValId = ctx.pb.load(Ty::Bits { 64 }, eptr, 8);
+      let ok2: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, t2, zero64);
+      let rtok: IfToken = ctx.pb.begin_if(ok2, Ty::Void);
+      ctx.pb.store(Ty::Bits { 64 }, saved_tag, eptr, 8);
+      ctx.pb.store(Ty::Bits { 64 }, saved_pl, pl_ptr, 8);
+      ctx.pb.end_if(rtok);
+      if (ret_div == false) and valued {
+        ctx.pb.emit_yield(ret_val);
       }
       ctx.pb.begin_else(ift);
-      ctx.pb.store(Ty::Bits { 64 }, zero64, eptr, 8);
-      if op_arm_idx >= 0 {
-        let oarm: HirHandleArm = ctx.hir.handle_arm_at(h.arms.start + (op_arm_idx as u32));
-        match oarm.bind_local {
-          Some(lid) => {
-            let lty: Ty = local_ty(ctx.hir, lid);
-            let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
-            let pv: ValId = ctx.pb.load(lty, p_ptr, align_of(lty));
-            let slot: ValId = ctx.slots.get(lid.idx as u64);
-            ctx.pb.store(lty, pv, slot, 8);
-          },
-          None => {},
-        };
-        let oout: EmitOut = lower_expr(ctx, oarm.body);
-        if (oout.diverged == false) and valued {
-          ctx.pb.emit_yield(oout.val);
-        }
-      } else {
-        if valued {
-          ctx.pb.emit_yield(ctx.pb.const_bits(rty, 0));
-        }
-      }
+      let dres: ValId = lower_handle_arms(ctx, h, eptr, cur_tag, 0, rty, valued, bout.val);
       let hres: ValId = ctx.pb.end_if(deref(ift));
       return parse_val(hres);
     },
+    Loop(lid) => {
+      let lp: HirLoop = ctx.hir.loop_at(lid);
+      return lower_loop(ctx, lp);
+    },
   };
+};
+
+let lower_handle_arms = func(ctx: Mut(Ctx), h: HirHandle, eptr: ValId, cur_tag: ValId, k: u64, rty: Ty, valued: bool, fallback: ValId) !{ OomErr, LowerFail } -> ValId {
+  let n: u64 = h.arms.len as u64;
+  let j: u64 = k;
+  let found: bool = false;
+  let idx: u64 = k;
+  while (j < n) and (found == false) {
+    let a: HirHandleArm = ctx.hir.handle_arm_at(h.arms.start + (j as u32));
+    if a.is_return == false {
+      idx = j;
+      found = true;
+    }
+    j = j + 1;
+  };
+  if found == false {
+    if valued {
+      ctx.pb.emit_yield(fallback);
+    }
+    return none_val();
+  }
+  let arm: HirHandleArm = ctx.hir.handle_arm_at(h.arms.start + (idx as u32));
+  let tagv: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, eff_tag(arm.eff_idx, arm.op_idx));
+  let hit: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, cur_tag, tagv);
+  let tok0: IfToken = ctx.pb.begin_if(hit, rty);
+  let tok: Mut(IfToken) = mut_of(tok0);
+  let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+  ctx.pb.store(Ty::Bits { 64 }, zero64, eptr, 8);
+  match arm.bind_local {
+    Some(lid) => {
+      let lty: Ty = local_ty(ctx.hir, lid);
+      if is_void_ty(lty) == false {
+        let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
+        let pv: ValId = ctx.pb.load(lty, p_ptr, align_of(lty));
+        let slot: ValId = ctx.slots.get(lid.idx as u64);
+        ctx.pb.store(lty, pv, slot, 8);
+      }
+    },
+    None => {},
+  };
+  let aout: EmitOut = lower_expr(ctx, arm.body);
+  if (aout.diverged == false) and valued {
+    ctx.pb.emit_yield(aout.val);
+  }
+  ctx.pb.begin_else(tok);
+  let _inner: ValId = lower_handle_arms(ctx, h, eptr, cur_tag, idx + 1, rty, valued, fallback);
+  let res: ValId = ctx.pb.end_if(deref(tok));
+  if valued {
+    ctx.pb.emit_yield(res);
+  }
+  return res;
 };
 
 let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> EmitOut {
@@ -1064,11 +1300,11 @@ let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> E
     While(w) => {
       return lower_while(ctx, w);
     },
-    Break => {
-      return loop_exit(ctx, false);
+    Break(bk) => {
+      return lower_break(ctx, bk);
     },
-    Continue => {
-      return loop_exit(ctx, true);
+    Continue(cnt) => {
+      return lower_continue(ctx, cnt);
     },
   };
 };
@@ -1100,7 +1336,6 @@ let lower_block = func(ctx: Mut(Ctx), bid: HirExprId) !{ OomErr, LowerFail } -> 
       };
     },
     _ => {
-      diag::emit_pos("lower", "UnsupportedExpr", bexpr.span.start as u64);
       perform LowerFail::fail(LowerErr::UnsupportedExpr { bexpr.span });
       return diverge();
     },
@@ -1167,7 +1402,7 @@ let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data:
     pb: ProcBuilder::new(f.name, reloc(ptys), rt),
     slots: ValVec::new(),
     drops: DropTracker::new(),
-    loops: LoopVec::new(),
+    loops: LoopEntryVec::new(),
     cur_sret: Option(ValId)::none(),
     cur_sret_bytes: sret_sz,
     eff_data: eff_data
@@ -1179,7 +1414,7 @@ let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data:
   alloc_slots(ctx, f);
   bind_params(ctx, f, has_sret);
   let body: EmitOut = lower_block(ctx, f.body);
-  let void_ret: bool = rt == Ty::Void;
+  let void_ret: bool = is_void_ty(rt);
   if body.diverged == false {
     if has_sret {
       if body.val.id != 0 {
@@ -1210,7 +1445,7 @@ let lower_stub_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn) !{ O
     pb: ProcBuilder::new(f.name, reloc(ptys), rt),
     slots: ValVec::new(),
     drops: DropTracker::new(),
-    loops: LoopVec::new(),
+    loops: LoopEntryVec::new(),
     cur_sret: Option(ValId)::none(),
     cur_sret_bytes: 0,
     eff_data: DataId { id: 0 }
@@ -1274,7 +1509,7 @@ let lower_entry = func(hir: Ref(HirModule), mono: Mut(MonoTable), expr_id: HirEx
     pb: ProcBuilder::new(entry_name, TyVec::new(), rt),
     slots: ValVec::new(),
     drops: DropTracker::new(),
-    loops: LoopVec::new(),
+    loops: LoopEntryVec::new(),
     cur_sret: Option(ValId)::none(),
     cur_sret_bytes: 0,
     eff_data: DataId { id: 0 }
@@ -1288,7 +1523,7 @@ let lower_entry = func(hir: Ref(HirModule), mono: Mut(MonoTable), expr_id: HirEx
   };
   let out: EmitOut = lower_expr(ctx, expr_id);
   if out.diverged == false {
-    let void_ret: bool = rt == Ty::Void;
+    let void_ret: bool = is_void_ty(rt);
     if void_ret {
       ctx.pb.emit_ret(none_val());
     } else {

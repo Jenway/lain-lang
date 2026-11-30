@@ -8,11 +8,13 @@ use import("frontend::syntax::span")::{ SourceId, Span };
 use import("frontend::syntax::raw_ast")::{ NodeId, Delim, GroupRange, RawNode, RawAst };
 use import("frontend::ast::model")::{
   DeclId, StmtId, ExprId, PatId, IdRange, UnOp, BinOp, LitKind,
-  UnaryExpr, BinaryExpr, FieldExpr, IndexExpr, CallExpr, CastExpr, ArrayRepeatExpr, IfExpr,
+  UnaryExpr, BinaryExpr, FieldExpr, IndexExpr, RangeExpr, SpliceExpr, ComptimeForDecl,
+  CallExpr, CastExpr, ArrayRepeatExpr, IfExpr,
   MatchArm, MatchExpr, BlockExpr, Param, WitnessParam, FuncExpr, FieldDef,
   VariantDef, StructExpr, EnumExpr, FieldInit, StructLitExpr, PerformExpr,
   HandleArm, HandleExpr, EffectOp, Expr, VariantPat, Pattern, LetStmt, AssignStmt,
-  WhileStmt, Stmt, UseDecl, LetDecl, ExternDecl, ComptimeIfDecl, Decl, AstModule
+  WhileStmt, LoopParam, LoopExpr, BreakStmt, ContinueStmt, Stmt, UseDecl, LetDecl,
+  ExternDecl, ComptimeIfDecl, Decl, AstModule
 };
 
 pub {
@@ -719,6 +721,9 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
           if eq(w, "handle") {
             return parse_handle(c)!;
           }
+          if eq(w, "loop") {
+            return parse_loop_expr(c)!;
+          }
           if eq(w, "reloc") {
             return parse_reloc(c)!;
           }
@@ -836,7 +841,26 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         let e: ExprId = e0;
         let go: bool = true;
         while go {
-          if cur_punct(c, 46) and (group_at(c, 1, Delim::Brace) == false) {
+          if two_punct(c, 46, 46) {
+            bump(c);
+            bump(c);
+            let hi: ExprId = parse_type(c)!;
+            let rg: RangeExpr = RangeExpr { from: e, to: hi };
+            e = add_expr(c, Expr::Range(rg), Span::merge(expr_span(c, e), deref(c).last))!;
+          } else if cur_punct(c, 46) and group_at(c, 1, Delim::Bracket) {
+            bump(c);
+            let gid_s: NodeId = peek_id(c, 0);
+            push_group(c, gid_s)!;
+            expect_punct(c, 58)!;
+            let nm: ExprId = parse_expr(c)!;
+            if peek_some(c) {
+              fail_tok(c, cur_span(c))!;
+            }
+            pop_group(c);
+            bump(c);
+            let spx: SpliceExpr = SpliceExpr { base: e, name: nm };
+            e = add_expr(c, Expr::Splice(spx), Span::merge(expr_span(c, e), deref(c).last))!;
+          } else if cur_punct(c, 46) and (group_at(c, 1, Delim::Brace) == false) {
             bump(c);
             let fld: Span = expect_ident(c)!;
             let f: FieldExpr = FieldExpr { base: e, field: fld };
@@ -993,6 +1017,7 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
           If(_) => true,
           Match(_) => true,
           Block(_) => true,
+          Loop(_) => true,
           _ => false
         };
       };
@@ -1003,40 +1028,110 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         let stop: bool = false;
         while (peek_some(c)) and (stop == false) {
           let word: Slice(u8) = word_at(c);
-          if eq(word, "let") {
+          if eq(word, "comptime") {
+            let sid_c: StmtId = parse_comptime_stmt(c)!;
+            items.push(sid_c)!;
+          } else if eq(word, "let") {
             let sid: StmtId = parse_let_stmt(c)!;
             items.push(sid)!;
           } else if eq(word, "while") {
             let sid2: StmtId = parse_while_stmt(c)!;
             items.push(sid2)!;
-          } else if eq(word, "loop") {
-            let sid2b: StmtId = parse_loop_stmt(c)!;
-            items.push(sid2b)!;
           } else if eq(word, "break") {
             let sp: Span = cur_span(c);
             bump(c);
+            let lbl: SpanOpt::Opt = SpanOpt::none();
+            let bval: ExprOpt::Opt = ExprOpt::none();
             if peek_some(c) and (cur_punct(c, 59) == false) {
-              let bo: NodeOpt::Opt = peek_opt(c, 0);
-              let bid: NodeId = NodeOpt.unwrap_or(bo, NodeId { idx: 0 });
-              if is_ident_node(node_at(c, bid)) {
+              if cur_group(c, Delim::Paren) {
+                let gidb: NodeId = expect_group(c, Delim::Paren)!;
+                push_group(c, gidb)!;
+                if peek_some(c) {
+                  let bv: ExprId = parse_expr(c)!;
+                  bval = ExprOpt::some(bv);
+                };
+                pop_group(c);
                 bump(c);
+              } else {
+                let bo: NodeOpt::Opt = peek_opt(c, 0);
+                let bid: NodeId = NodeOpt.unwrap_or(bo, NodeId { idx: 0 });
+                let is_bid: bool = is_ident_node(node_at(c, bid));
+                let bn: NodeOpt::Opt = peek_opt(c, 1);
+                let next_semi: bool = match bn {
+                  Some(idb) => is_punct_node(node_at(c, idb), 59),
+                  None => true
+                };
+                if is_bid and group_at(c, 1, Delim::Paren) {
+                  lbl = SpanOpt::some(expect_ident(c)!);
+                  let gidb2: NodeId = expect_group(c, Delim::Paren)!;
+                  push_group(c, gidb2)!;
+                  if peek_some(c) {
+                    let bv2: ExprId = parse_expr(c)!;
+                    bval = ExprOpt::some(bv2);
+                  };
+                  pop_group(c);
+                  bump(c);
+                } else if is_bid and next_semi {
+                  lbl = SpanOpt::some(expect_ident(c)!);
+                } else {
+                  let bv3: ExprId = parse_expr(c)!;
+                  bval = ExprOpt::some(bv3);
+                }
               }
-            }
+            };
             optional_semi(c);
-            let sid3: StmtId = add_stmt(c, Stmt::Break, sp)!;
+            let bs: BreakStmt = BreakStmt { label: lbl, val: bval };
+            let sid3: StmtId = add_stmt(c, Stmt::Break(bs), sp)!;
             items.push(sid3)!;
           } else if eq(word, "continue") {
             let sp2: Span = cur_span(c);
             bump(c);
+            let clbl: SpanOpt::Opt = SpanOpt::none();
+            let cstart: u32 = deref(deref(c).out).expr_lists.len() as u32;
+            let clen: u32 = 0;
             if peek_some(c) and (cur_punct(c, 59) == false) {
-              let co: NodeOpt::Opt = peek_opt(c, 0);
-              let cid: NodeId = NodeOpt.unwrap_or(co, NodeId { idx: 0 });
-              if is_ident_node(node_at(c, cid)) {
+              if cur_group(c, Delim::Paren) {
+                let gidc: NodeId = expect_group(c, Delim::Paren)!;
+                push_group(c, gidc)!;
+                while peek_some(c) {
+                  let ca: ExprId = parse_expr(c)!;
+                  push_expr_id(c, ca)!;
+                  clen = clen + 1;
+                  if cur_punct(c, 44) {
+                    bump(c);
+                  } else if peek_some(c) {
+                    fail_tok(c, cur_span(c))!;
+                  }
+                };
+                pop_group(c);
                 bump(c);
+              } else {
+                let co: NodeOpt::Opt = peek_opt(c, 0);
+                let cid: NodeId = NodeOpt.unwrap_or(co, NodeId { idx: 0 });
+                if is_ident_node(node_at(c, cid)) {
+                  clbl = SpanOpt::some(expect_ident(c)!);
+                  if cur_group(c, Delim::Paren) {
+                    let gidc2: NodeId = expect_group(c, Delim::Paren)!;
+                    push_group(c, gidc2)!;
+                    while peek_some(c) {
+                      let ca2: ExprId = parse_expr(c)!;
+                      push_expr_id(c, ca2)!;
+                      clen = clen + 1;
+                      if cur_punct(c, 44) {
+                        bump(c);
+                      } else if peek_some(c) {
+                        fail_tok(c, cur_span(c))!;
+                      }
+                    };
+                    pop_group(c);
+                    bump(c);
+                  }
+                }
               }
-            }
+            };
             optional_semi(c);
-            let sid4: StmtId = add_stmt(c, Stmt::Continue, sp2)!;
+            let cs: ContinueStmt = ContinueStmt { label: clbl, args: IdRange { start: cstart, len: clen } };
+            let sid4: StmtId = add_stmt(c, Stmt::Continue(cs), sp2)!;
             items.push(sid4)!;
           } else if eq(word, "return") {
             let sid5: StmtId = parse_return_stmt(c)!;
@@ -1076,6 +1171,39 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         return BlockExpr { stmts: r, tail: tail };
       };
 
+      let parse_comptime_stmt = func(c: Mut(Self)) !{ OomErr, ParseFail } -> StmtId {
+        let sp: Span = cur_span(c);
+        bump(c);
+        if cur_ident(c, "if") {
+          let ef: ExprId = parse_if_at(c)!;
+          let ifx: IfExpr = match deref(deref(c).out).exprs.get(ef.idx as u64) {
+            If(x) => x,
+            _ => IfExpr { cond: ef, then_block: ef, else_expr: ExprOpt::none() }
+          };
+          optional_semi(c);
+          return add_stmt(c, Stmt::ComptimeIf(ifx), Span::merge(sp, deref(c).last))!;
+        }
+        if cur_ident(c, "for") == false {
+          fail_tok(c, cur_span(c))!;
+        }
+        bump(c);
+        let name: Span = expect_ident(c)!;
+        if cur_ident(c, "in") == false {
+          fail_tok(c, cur_span(c))!;
+        }
+        bump(c);
+        let seq: ExprId = parse_type(c)!;
+        let gid: NodeId = expect_group(c, Delim::Brace)!;
+        let blk: ExprId = parse_block_node(c, gid)!;
+        let stmts: IdRange = match deref(deref(c).out).exprs.get(blk.idx as u64) {
+          Block(b) => b.stmts,
+          _ => IdRange { start: 0, len: 0 }
+        };
+        optional_semi(c);
+        let cf: ComptimeForDecl = ComptimeForDecl { var_name: name, seq: seq, body: stmts, span: Span::merge(sp, deref(c).last) };
+        return add_stmt(c, Stmt::ComptimeFor(cf), cf.span)!;
+      };
+
       let parse_let_stmt = func(c: Mut(Self)) !{ OomErr, ParseFail } -> StmtId {
         let sp: Span = cur_span(c);
         bump(c);
@@ -1104,21 +1232,51 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         return add_stmt(c, Stmt::While(w), Span::merge(sp, deref(c).last))!;
       };
 
-      let parse_loop_stmt = func(c: Mut(Self)) !{ OomErr, ParseFail } -> StmtId {
+      let parse_loop_expr = func(c: Mut(Self)) !{ OomErr, ParseFail } -> ExprId {
         let sp: Span = cur_span(c);
         bump(c);
-        if cur_group(c, Delim::Brace) == false {
-          let _lbl: Span = expect_ident(c)!;
-          if cur_group(c, Delim::Paren) {
-            bump(c);
+        let lbl: SpanOpt::Opt = SpanOpt::none();
+        if cur_ident(c, "while") == false {
+          if (cur_group(c, Delim::Paren) == false) and (cur_group(c, Delim::Brace) == false) {
+            if peek_some(c) {
+              lbl = SpanOpt::some(expect_ident(c)!);
+            }
           }
-        }
-        let cond: ExprId = add_expr(c, Expr::Lit(LitKind::Bool(true)), sp)!;
-        let gid: NodeId = expect_group(c, Delim::Brace)!;
-        let body: ExprId = parse_block_node(c, gid)!;
-        optional_semi(c);
-        let w: WhileStmt = WhileStmt { cond: cond, body: body };
-        return add_stmt(c, Stmt::While(w), Span::merge(sp, deref(c).last))!;
+        };
+        let pstart: u32 = deref(deref(c).out).loop_params.len() as u32;
+        let plen: u32 = 0;
+        if cur_group(c, Delim::Paren) {
+          let gidp: NodeId = expect_group(c, Delim::Paren)!;
+          push_group(c, gidp)!;
+          while peek_some(c) {
+            let psp: Span = cur_span(c);
+            let pname: Span = expect_ident(c)!;
+            expect_punct(c, 58)!;
+            let pty: ExprId = parse_type(c)!;
+            expect_punct(c, 61)!;
+            let pinit: ExprId = parse_expr(c)!;
+            let lp: LoopParam = LoopParam { name: pname, ty: pty, init: pinit, span: Span::merge(psp, deref(c).last) };
+            deref(deref(c).out).loop_params.push(lp)!;
+            plen = plen + 1;
+            if cur_punct(c, 44) {
+              bump(c);
+            } else if peek_some(c) {
+              fail_tok(c, cur_span(c))!;
+            }
+          };
+          pop_group(c);
+          bump(c);
+        };
+        let cond: ExprOpt::Opt = ExprOpt::none();
+        if cur_ident(c, "while") {
+          bump(c);
+          let ce: ExprId = parse_cond(c)!;
+          cond = ExprOpt::some(ce);
+        };
+        let gidb: NodeId = expect_group(c, Delim::Brace)!;
+        let body: ExprId = parse_block_node(c, gidb)!;
+        let le: LoopExpr = LoopExpr { label: lbl, params: IdRange { start: pstart, len: plen }, cond: cond, body: body, span: Span::merge(sp, deref(c).last) };
+        return add_expr(c, Expr::Loop(le), sp)!;
       };
 
       let parse_return_stmt = func(c: Mut(Self)) !{ OomErr, ParseFail } -> StmtId {
@@ -1279,10 +1437,11 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
 
       let parse_fn_params = func(c: Mut(Self)) !{ OomErr, ParseFail } -> IdRange {
         let gid: NodeId = expect_group(c, Delim::Paren)!;
-        let pstart: u32 = deref(deref(c).out).params.len() as u32;
+        let pitems: Vec(Param) = Vec(Param)::with_alloc(deref(c).frames.alloc);
         push_group(c, gid)!;
         while peek_some(c) {
-          parse_param(c)!;
+          let p: Param = parse_param(c)!;
+          pitems.push(p)!;
           if cur_punct(c, 44) {
             bump(c);
           } else if peek_some(c) {
@@ -1291,8 +1450,14 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         };
         pop_group(c);
         bump(c);
-        let plen: u32 = (deref(deref(c).out).params.len() as u32) - pstart;
-        return IdRange { start: pstart, len: plen };
+        let pstart: u32 = deref(deref(c).out).params.len() as u32;
+        let pj: u64 = 0;
+        let pn: u64 = pitems.len();
+        while pj < pn {
+          deref(deref(c).out).params.push(pitems.get(pj))!;
+          pj = pj + 1;
+        };
+        return IdRange { start: pstart, len: pn as u32 };
       };
 
       let parse_func = func(c: Mut(Self)) !{ OomErr, ParseFail } -> ExprId {
@@ -1337,13 +1502,12 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         return add_expr(c, Expr::Func(f), Span::merge(head, deref(c).last))!;
       };
 
-      let parse_param = func(c: Mut(Self)) !{ OomErr, ParseFail } {
+      let parse_param = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Param {
         let sp: Span = cur_span(c);
         let name: Span = expect_ident(c)!;
         expect_punct(c, 58)!;
         let ty: ExprId = parse_type(c)!;
-        let p: Param = Param { name: name, ty: ty, span: Span::merge(sp, deref(c).last) };
-        deref(deref(c).out).params.push(p)!;
+        return Param { name: name, ty: ty, span: Span::merge(sp, deref(c).last) };
       };
 
       let parse_witness_list = func(c: Mut(Self)) !{ OomErr, ParseFail } {
@@ -1519,10 +1683,11 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
           bump(c);
           let name: Span = expect_ident(c)!;
           let pgid: NodeId = expect_group(c, Delim::Paren)!;
-          let pstart: u32 = deref(deref(c).out).params.len() as u32;
+          let pitems: Vec(Param) = Vec(Param)::with_alloc(deref(c).frames.alloc);
           push_group(c, pgid)!;
           while peek_some(c) {
-            parse_param(c)!;
+            let p: Param = parse_param(c)!;
+            pitems.push(p)!;
             if cur_punct(c, 44) {
               bump(c);
             } else if peek_some(c) {
@@ -1531,8 +1696,14 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
           };
           pop_group(c);
           bump(c);
-          let plen: u32 = (deref(deref(c).out).params.len() as u32) - pstart;
-          let params: IdRange = IdRange { start: pstart, len: plen };
+          let pstart: u32 = deref(deref(c).out).params.len() as u32;
+          let pj: u64 = 0;
+          let pn: u64 = pitems.len();
+          while pj < pn {
+            deref(deref(c).out).params.push(pitems.get(pj))!;
+            pj = pj + 1;
+          };
+          let params: IdRange = IdRange { start: pstart, len: pn as u32 };
           let ret: ExprOpt::Opt = ExprOpt::none();
           if two_punct(c, 45, 62) {
             bump(c);
@@ -1807,8 +1978,19 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
           return;
         }
         if eq(word, "comptime") {
-          let d5: Decl = parse_comptime_if_decl(c)!;
-          push_decl(c, d5, Span::merge(sp, deref(c).last))!;
+          let o1: NodeOpt::Opt = peek_opt(c, 1);
+          let w1: Slice(u8) = if NodeOpt::is_none(o1) {
+            sub(deref(c).text, 0, 0)
+          } else {
+            text_at(c, NodeOpt::unwrap_or(o1, NodeId { idx: 0 }))
+          };
+          if eq(w1, "for") {
+            let d5f: Decl = parse_comptime_for_decl(c)!;
+            push_decl(c, d5f, Span::merge(sp, deref(c).last))!;
+          } else {
+            let d5: Decl = parse_comptime_if_decl(c)!;
+            push_decl(c, d5, Span::merge(sp, deref(c).last))!;
+          }
           return;
         }
         if eq(word, "pub") {
@@ -1843,11 +2025,33 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
           return;
         }
         if eq(word, "use") {
-          let d3: Decl = parse_use_decl(c)!;
+          let d3: Decl = parse_use_decl(c, false)!;
           push_decl(c, d3, Span::merge(sp, deref(c).last))!;
           return;
         }
+        if eq(word, "open") {
+          let d7: Decl = parse_use_decl(c, true)!;
+          push_decl(c, d7, Span::merge(sp, deref(c).last))!;
+          return;
+        }
         fail_tok(c, cur_span(c))!;
+      };
+
+      let parse_comptime_for_decl = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
+        let sp: Span = cur_span(c);
+        bump(c);
+        bump(c);
+        let name: Span = expect_ident(c)!;
+        if cur_ident(c, "in") == false {
+          fail_tok(c, cur_span(c))!;
+        }
+        bump(c);
+        let seq: ExprId = parse_type(c)!;
+        let gid: NodeId = expect_group(c, Delim::Brace)!;
+        let body: IdRange = parse_group_decls(c, gid)!;
+        optional_semi(c);
+        let cf: ComptimeForDecl = ComptimeForDecl { var_name: name, seq: seq, body: body, span: Span::merge(sp, deref(c).last) };
+        return Decl::ComptimeFor(cf);
       };
 
       let parse_let_decl = func(c: Mut(Self), is_pub: bool) !{ OomErr, ParseFail } -> Decl {
@@ -1866,34 +2070,36 @@ let Parser = func() ?{ al: Allocator = SystemAlloc } -> Module {
         return Decl::Let(ld);
       };
 
-      let parse_use_decl = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
+      let parse_use_decl = func(c: Mut(Self), is_open: bool) !{ OomErr, ParseFail } -> Decl {
         bump(c);
         let target: ExprId = parse_expr(c)!;
-        if two_punct(c, 58, 58) {
-          bump(c);
-          bump(c);
-        } else if cur_punct(c, 46) {
-          bump(c);
-        } else {
-          fail_tok(c, cur_span(c))!;
-        }
-        let gid: NodeId = expect_group(c, Delim::Brace)!;
         let start: u32 = deref(deref(c).out).path_segs.len() as u32;
-        push_group(c, gid)!;
-        while peek_some(c) {
-          let name: Span = expect_ident(c)!;
-          push_path_seg(c, name)!;
-          if cur_punct(c, 44) {
+        let len: u32 = 0;
+        let has_brace: bool = (two_punct(c, 58, 58) and group_at(c, 2, Delim::Brace)) or (cur_punct(c, 46) and group_at(c, 1, Delim::Brace));
+        if has_brace {
+          if two_punct(c, 58, 58) {
             bump(c);
-          } else if peek_some(c) {
-            fail_tok(c, cur_span(c))!;
-          }
+            bump(c);
+          } else {
+            bump(c);
+          };
+          let gid: NodeId = expect_group(c, Delim::Brace)!;
+          push_group(c, gid)!;
+          while peek_some(c) {
+            let name: Span = expect_ident(c)!;
+            push_path_seg(c, name)!;
+            len = len + 1;
+            if cur_punct(c, 44) {
+              bump(c);
+            } else if peek_some(c) {
+              fail_tok(c, cur_span(c))!;
+            }
+          };
+          pop_group(c);
+          bump(c);
         };
-        pop_group(c);
-        bump(c);
         optional_semi(c);
-        let len: u32 = (deref(deref(c).out).path_segs.len() as u32) - start;
-        let u: UseDecl = UseDecl { target: target, names: IdRange { start: start, len: len } };
+        let u: UseDecl = UseDecl { target: target, names: IdRange { start: start, len: len }, is_open: is_open };
         return Decl::Use(u);
       };
 

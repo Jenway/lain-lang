@@ -1,0 +1,247 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("frontend::syntax::span")::{ SourceId, Span };
+use import("frontend::syntax::raw_ast")::{ SyntaxFail, SyntaxErr };
+let os = import("std::os");
+let diag = import("std::diag");
+
+let is_alpha = func(c: u8) -> bool {
+  return ((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122)) or (c == 95);
+};
+
+let is_digit = func(c: u8) -> bool {
+  return (c >= 48) and (c <= 57);
+};
+
+let is_ident_start = func(c: u8) -> bool {
+  return is_alpha(c);
+};
+
+let is_ident_cont = func(c: u8) -> bool {
+  return is_alpha(c) or is_digit(c);
+};
+
+let match_lit = func(src: Slice(u8), pos: u64, lit: Slice(u8)) -> bool {
+  if pos + lit.len > src.len {
+    return false;
+  }
+  let i: u64 = 0;
+  while i < lit.len {
+    if src[pos + i] != lit[i] {
+      return false;
+    }
+    i = i + 1;
+  };
+  return true;
+};
+
+let skip_ws = func(src: Slice(u8), from: u64) -> u64 {
+  let i: u64 = from;
+  while i < src.len {
+    let c: u8 = src[i];
+    if (c == 32) or (c == 9) or (c == 10) or (c == 13) {
+      i = i + 1;
+    } else {
+      return i;
+    }
+  };
+  return i;
+};
+
+let ident_end = func(src: Slice(u8), from: u64) -> u64 {
+  let i: u64 = from;
+  while i < src.len and is_ident_cont(src[i]) {
+    i = i + 1;
+  };
+  return i;
+};
+
+let bad_at = func(at: u64, stop: u64) !{ SyntaxFail } -> u64 {
+  let sp: Span = Span::empty(SourceId { idx: 0 }, at as u32);
+  diag::emit_msg_u64("syntax", "Malformed syntax macro at byte", at);
+  perform SyntaxFail::fail(SyntaxErr::BadSyntaxMacro(sp));
+  return stop;
+};
+
+let push_range = func(dst: Mut(Vec(u8)), src: Slice(u8), from: u64, to: u64) !{ OomErr } {
+  let i: u64 = from;
+  while i < to {
+    dst.push(src[i]);
+    i = i + 1;
+  };
+};
+
+let push_quoted = func(dst: Mut(Vec(u8)), src: Slice(u8), from: u64, to: u64) !{ OomErr } {
+  dst.push(34);
+  let i: u64 = from;
+  while i < to {
+    let c: u8 = src[i];
+    if c == 92 {
+      dst.push(92);
+      dst.push(92);
+    } else if c == 34 {
+      dst.push(92);
+      dst.push(34);
+    } else if c == 10 {
+      dst.push(92);
+      dst.push(110);
+    } else if c == 9 {
+      dst.push(92);
+      dst.push(116);
+    } else if c == 13 {
+      dst.push(92);
+      dst.push(114);
+    } else {
+      dst.push(c);
+    }
+    i = i + 1;
+  };
+  dst.push(34);
+};
+
+let scan_string = func(src: Slice(u8), from: u64) -> u64 {
+  let q: u8 = src[from];
+  let i: u64 = from + 1;
+  while i < src.len {
+    let c: u8 = src[i];
+    if c == 92 {
+      i = i + 2;
+    } else if c == q {
+      return i + 1;
+    } else {
+      i = i + 1;
+    }
+  };
+  return src.len;
+};
+
+let scan_block_comment = func(src: Slice(u8), from: u64) -> u64 {
+  let i: u64 = from + 2;
+  while i < src.len {
+    if src[i] == 42 and (i + 1) < src.len and src[i + 1] == 47 {
+      return i + 2;
+    }
+    i = i + 1;
+  };
+  return src.len;
+};
+
+let scan_paren = func(src: Slice(u8), open: u64) -> u64 {
+  let i: u64 = open + 1;
+  let depth: u64 = 1;
+  while i < src.len {
+    let c: u8 = src[i];
+    if c == 34 or c == 39 {
+      i = scan_string(src, i);
+    } else if c == 47 and (i + 1) < src.len and src[i + 1] == 47 {
+      while i < src.len and src[i] != 10 {
+        i = i + 1;
+      };
+    } else if c == 47 and (i + 1) < src.len and src[i + 1] == 42 {
+      i = scan_block_comment(src, i);
+    } else if c == 40 {
+      depth = depth + 1;
+      i = i + 1;
+    } else if c == 41 {
+      depth = depth - 1;
+      if depth == 0 {
+        return i;
+      }
+      i = i + 1;
+    } else {
+      i = i + 1;
+    }
+  };
+  return src.len;
+};
+
+let rewrite_concat = func(src: Slice(u8), at: u64, dst: Mut(Vec(u8))) !{ OomErr, SyntaxFail } -> u64 {
+  let p: u64 = skip_ws(src, at + 13);
+  if p >= src.len or src[p] != 40 {
+    return bad_at(at, src.len);
+  }
+  let a0: u64 = skip_ws(src, p + 1);
+  if a0 >= src.len or is_ident_start(src[a0]) == false {
+    return bad_at(at, src.len);
+  }
+  let a1: u64 = ident_end(src, a0);
+  let q: u64 = skip_ws(src, a1);
+  if q >= src.len or src[q] != 44 {
+    return bad_at(at, src.len);
+  }
+  let b0: u64 = skip_ws(src, q + 1);
+  if b0 >= src.len or is_ident_start(src[b0]) == false {
+    return bad_at(at, src.len);
+  }
+  let b1: u64 = ident_end(src, b0);
+  let r: u64 = skip_ws(src, b1);
+  if r >= src.len or src[r] != 41 {
+    return bad_at(at, src.len);
+  }
+  push_range(dst, src, a0, a1);
+  push_range(dst, src, b0, b1);
+  return r + 1;
+};
+
+let rewrite_stringify = func(src: Slice(u8), at: u64, dst: Mut(Vec(u8))) !{ OomErr, SyntaxFail } -> u64 {
+  let p: u64 = skip_ws(src, at + 10);
+  if p >= src.len or src[p] != 40 {
+    return bad_at(at, src.len);
+  }
+  let close: u64 = scan_paren(src, p);
+  if close >= src.len {
+    return bad_at(at, src.len);
+  }
+  push_quoted(dst, src, p + 1, close);
+  return close + 1;
+};
+
+pub {
+  let rewrite = func(src: Slice(u8)) !{ OomErr, SyntaxFail } -> Slice(u8) {
+    let out: Vec(u8) = Vec(u8)::new();
+    let changed: bool = false;
+    let n: u64 = src.len;
+    let i: u64 = 0;
+    while i < n {
+      let c: u8 = src[i];
+      if c == 47 and (i + 1) < n and src[i + 1] == 47 {
+        let stop: u64 = i;
+        while stop < n and src[stop] != 10 {
+          stop = stop + 1;
+        };
+        push_range(out, src, i, stop);
+        i = stop;
+      } else if c == 47 and (i + 1) < n and src[i + 1] == 42 {
+        let e: u64 = scan_block_comment(src, i);
+        push_range(out, src, i, e);
+        i = e;
+      } else if c == 34 or c == 39 {
+        let e: u64 = scan_string(src, i);
+        push_range(out, src, i, e);
+        i = e;
+      } else if c == 64 and match_lit(src, i, "@concat_ident") and (i + 13 >= n or is_ident_cont(src[i + 13]) == false) {
+        let next: u64 = rewrite_concat(src, i, mut_of(out));
+        changed = true;
+        i = next;
+      } else if c == 64 and match_lit(src, i, "@stringify") and (i + 10 >= n or is_ident_cont(src[i + 10]) == false) {
+        let next: u64 = rewrite_stringify(src, i, mut_of(out));
+        changed = true;
+        i = next;
+      } else {
+        out.push(c);
+        i = i + 1;
+      }
+    };
+    if changed == false {
+      return src;
+    }
+    let sl: Slice(u8) = out.as_slice();
+    let ms: MutSlice(u8) = os::alloc_slice(sl.len);
+    let k: u64 = 0;
+    while k < sl.len {
+      ms[k] = sl[k];
+      k = k + 1;
+    };
+    return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), ms.len);
+  };
+};
