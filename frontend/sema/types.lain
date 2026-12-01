@@ -3,7 +3,7 @@ use import("std::collections")::{ Vec };
 use import("std::mem")::{ Allocator, SystemAlloc, OomErr, align_up };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq, parse_i64 };
-use import("frontend::syntax::span")::{ Span };
+use import("frontend::syntax::span")::{ Span, SourceId };
 use import("frontend::ast::model")::{
   AstModule, Decl, DeclId, IdRange, Expr, ExprId, LitKind, Stmt, StmtId,
   LetDecl, FuncExpr, StructExpr, StructLitExpr, FieldDef, FieldInit, Param, BinOp,
@@ -18,7 +18,7 @@ use import("frontend::sema::hir")::{
   HirStructLit, HirCast, HirExprKind, HirExpr, HirLet, HirAssign, HirWhile,
   HirStmt, HirFn, VariantInfo, EnumInfo, HirEnumLit, HirMatchArm, HirMatch,
   HirPtrOffset, HirMemWrite, HirDropAt, HirFieldPtr, HirPerform, HirHandleArm, HirHandle, HirArrayRepeat,
-  HirArrayLit, HirLoop, HirLoopId, HirBreak, HirContinue
+  HirArrayLit, HirLoop, HirLoopId, HirBreak, HirContinue, HirGlobal
 };
 use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
 use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
@@ -38,6 +38,7 @@ pub {
     decl_id: u32,
     is_pub: bool,
     evaluated: bool,
+    is_global: bool,
     ty: TypeId,
     val: u64,
     mod_idx: i64
@@ -212,7 +213,12 @@ pub {
     loop_stack: Vec(LoopKind),
     loop_param_tys: TypeIdVec,
     ct_vars: Vec(CtVar),
-    in_bodies: bool
+    in_bodies: bool,
+    failed: bool,
+    first_err: SemaErr,
+    src_text: Slice(u8),
+    pending_detail: Slice(u8),
+    target_os: u64
   };
 };
 
@@ -339,6 +345,16 @@ let effect_sym_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
   return match ex {
     Ident(nsp) => lookup_type_sym(c, Span::slice(nsp, text)),
     Path(r) => resolve_path_sym(ast, text, c, r),
+    Field(f) => {
+      let base_opt: Option(SymEntry) = effect_sym_of(ast, text, c, f.base);
+      match base_opt {
+        Some(be) => match be.kind {
+          ModuleDef(mi) => mod_lookup(c, mi, Span::slice(f.field, text)),
+          _ => Option(SymEntry)::none(),
+        },
+        None => Option(SymEntry)::none(),
+      }
+    },
     _ => Option(SymEntry)::none(),
   };
 };
@@ -358,7 +374,7 @@ let find_eff_inst = func(c: Mut(Ctx), gidx: u32, tid: TypeId) -> Option(u32) {
 };
 
 let resolve_effect_instance = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId, sp: Span)
-  ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> Option(u32)
+  !{ OomErr, SemaFail } -> Option(u32)
 {
   let ex: Expr = ast.exprs.get(e.idx as u64);
   let is_call: bool = match ex { Call(_) => true, _ => false };
@@ -442,8 +458,8 @@ let record_fn_effects = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
     match eo {
       Some(eidx) => { deref(c).fn_effs.push(eidx); },
       None => {
-        diag::emit_span("sema", "Unsupported", text, esp.start as u64);
-        perform SemaFail::fail(SemaErr::Unsupported { sp: esp });
+        report_sema_err(c, SemaErr::Unsupported(esp), deref(c).pending_detail);
+        perform SemaFail::fail(SemaErr::Unsupported(esp));
       },
     };
     i = i + 1;
@@ -462,8 +478,8 @@ let push_cur_effs = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), ef
     match eo {
       Some(eidx) => { deref(c).cur_effs.push(eidx); },
       None => {
-        diag::emit_span("sema", "Unsupported", text, esp.start as u64);
-        perform SemaFail::fail(SemaErr::Unsupported { sp: esp });
+        report_sema_err(c, SemaErr::Unsupported(esp), deref(c).pending_detail);
+        perform SemaFail::fail(SemaErr::Unsupported(esp));
       },
     };
     i = i + 1;
@@ -587,7 +603,7 @@ let is_comparison = func(op: BinOp) -> bool {
   };
 };
 
-let new_ctx = func() -> Ctx {
+let new_ctx = func(text: Slice(u8)) -> Ctx {
   return Ctx {
     hir: HirModule::new(),
     globals: Scope::new(),
@@ -643,7 +659,12 @@ let new_ctx = func() -> Ctx {
     loop_stack: Vec(LoopKind)::new(),
     loop_param_tys: TypeIdVec::new(),
     ct_vars: Vec(CtVar)::new(),
-    in_bodies: false
+    in_bodies: false,
+    failed: false,
+    first_err: SemaErr::Unsupported(Span::empty(SourceId { idx: 0 }, 0 as u32)),
+    src_text: text,
+    pending_detail: blank(),
+    target_os: default_os()
   };
 };
 
@@ -679,48 +700,87 @@ pub let sema_err_pos = func(err: SemaErr) -> u64 {
   };
 };
 
-let log_sema_err = func(err: SemaErr) {
-  diag::emit_pos("sema", sema_err_kind(err), sema_err_pos(err));
+let sema_err_span = func(err: SemaErr) -> Span {
+  return match err {
+    UnknownIdent(s) => s,
+    TypeMismatch(s) => s,
+    ArityMismatch(s) => s,
+    UnknownField(s) => s,
+    UnhandledEffect(s) => s,
+    DuplicateSym(s) => s,
+    Unsupported(s) => s,
+    ComptimeTrap(s) => s,
+    BadLoopBreak(s) => s,
+    MissingWitness(s) => s,
+    AmbiguousWitness(s) => s
+  };
 };
 
-let fail_at = func(err: SemaErr) !{ SemaFail } -> HirExprId {
-  log_sema_err(err);
+let sema_note = func(c: Mut(Ctx), detail: Slice(u8)) {
+  deref(c).pending_detail = detail;
+};
+
+let report_sema_err = func(c: Mut(Ctx), err: SemaErr, detail: Slice(u8)) {
+  if deref(c).failed {
+    return;
+  };
+  deref(c).failed = true;
+  deref(c).first_err = err;
+  let text: Slice(u8) = deref(c).src_text;
+  let sp: Span = sema_err_span(err);
+  let msg: Slice(u8) = detail;
+  if msg.len == 0 {
+    let is_unk: bool = false;
+    match err {
+      UnknownIdent(_) => { is_unk = true; },
+      UnknownField(_) => { is_unk = true; },
+      _ => {},
+    };
+    if is_unk {
+      msg = Span::slice(sp, text);
+    }
+  };
+  diag::emit_detail("sema", sema_err_kind(err), msg, text, sp.start as u64);
+};
+
+let fail_at = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> HirExprId {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return HirExprId { idx: 0 };
 };
 
-let fail_type = func(err: SemaErr) !{ SemaFail } -> TypeId {
-  log_sema_err(err);
+let fail_type = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> TypeId {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return void_t();
 };
 
-let fail_u64 = func(err: SemaErr) !{ SemaFail } -> u64 {
-  log_sema_err(err);
+let fail_u64 = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> u64 {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return 0;
 };
 
-let fail_variant = func(err: SemaErr) !{ SemaFail } -> u32 {
-  log_sema_err(err);
+let fail_variant = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> u32 {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return 0;
 };
 
-let fail_stmt = func(err: SemaErr) !{ SemaFail } -> HirStmtId {
-  log_sema_err(err);
+let fail_stmt = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> HirStmtId {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return HirStmtId { idx: 0 };
 };
 
-let fail_bool = func(err: SemaErr) !{ SemaFail } -> bool {
-  log_sema_err(err);
+let fail_bool = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> bool {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return false;
 };
 
-let fail_ct_seq = func(err: SemaErr) !{ SemaFail } -> CtSeq {
-  log_sema_err(err);
+let fail_ct_seq = func(c: Mut(Ctx), err: SemaErr) !{ SemaFail } -> CtSeq {
+  report_sema_err(c, err, deref(c).pending_detail);
   perform SemaFail::fail(err);
   return CtSeq::Range(CtRange { from: 0, to: 0 });
 };
@@ -771,10 +831,6 @@ let loop_label_known = func(c: Mut(Ctx), text: Slice(u8), nm: Slice(u8)) -> bool
   return false;
 };
 
-let ct_os_id = func() -> u64 {
-  return default_os();
-};
-
 let ct_cond_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cond: ExprId, sp: Span)
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> bool
 {
@@ -782,7 +838,7 @@ let ct_cond_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cond:
   return match ex {
     Lit(lk) => match lk {
       Bool(b) => b,
-      _ => fail_bool(SemaErr::TypeMismatch(sp)),
+      _ => fail_bool(c, SemaErr::TypeMismatch(sp)),
     },
     Unary(u) => {
       let is_not: bool = match u.op {
@@ -792,7 +848,7 @@ let ct_cond_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cond:
       if is_not {
         ct_cond_of(ast, text, c, u.operand, sp) == false
       } else {
-        fail_bool(SemaErr::Unsupported(sp))
+        fail_bool(c, SemaErr::Unsupported(sp))
       }
     },
     Binary(b) => {
@@ -805,7 +861,7 @@ let ct_cond_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cond:
         Le => l <= r,
         Gt => l > r,
         Ge => l >= r,
-        _ => fail_bool(SemaErr::Unsupported(sp)),
+        _ => fail_bool(c, SemaErr::Unsupported(sp)),
       }
     },
     Call(cl) => {
@@ -815,20 +871,20 @@ let ct_cond_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cond:
         _ => blank()
       };
       if (cl.args.len as u64) != 0 {
-        fail_bool(SemaErr::ArityMismatch(sp))
+        fail_bool(c, SemaErr::ArityMismatch(sp))
       } else if eq(cname, "is_windows") {
-        ct_os_id() == 0
+        deref(c).target_os == 0
       } else if eq(cname, "is_linux") {
-        ct_os_id() == 1
+        deref(c).target_os == 1
       } else if eq(cname, "is_macos") {
-        ct_os_id() == 2
+        deref(c).target_os == 2
       } else if eq(cname, "is_portable_c99") {
-        ct_os_id() == 3
+        deref(c).target_os == 3
       } else {
-        fail_bool(SemaErr::Unsupported(sp))
+        fail_bool(c, SemaErr::Unsupported(sp))
       }
     },
-    _ => fail_bool(SemaErr::Unsupported(sp)),
+    _ => fail_bool(c, SemaErr::Unsupported(sp)),
   };
 };
 
@@ -905,10 +961,10 @@ let ct_int_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: Exp
         let parsed: Option(i64) = parse_i64(Span::slice(ast.expr_spans.get(e.idx as u64), text));
         match parsed {
           Some(v) => v as u64,
-          None => fail_u64(SemaErr::TypeMismatch(sp)),
+          None => fail_u64(c, SemaErr::TypeMismatch(sp)),
         }
       },
-      _ => fail_u64(SemaErr::Unsupported(sp)),
+      _ => fail_u64(c, SemaErr::Unsupported(sp)),
     },
     Ident(nsp) => {
       let name: Slice(u8) = Span::slice(nsp, text);
@@ -916,9 +972,9 @@ let ct_int_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: Exp
       match bnd {
         Some(bv) => match bv {
           Int(v) => v,
-          Field(_) => fail_u64(SemaErr::Unsupported(sp)),
+          Field(_) => fail_u64(c, SemaErr::Unsupported(sp)),
         },
-        None => fail_u64(SemaErr::Unsupported(sp)),
+        None => fail_u64(c, SemaErr::Unsupported(sp)),
       }
     },
     Unary(u) => {
@@ -929,7 +985,7 @@ let ct_int_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: Exp
       if is_neg {
         0 - ct_int_of(ast, text, c, u.operand, sp)
       } else {
-        fail_u64(SemaErr::Unsupported(sp))
+        fail_u64(c, SemaErr::Unsupported(sp))
       }
     },
     Binary(b) => {
@@ -941,19 +997,19 @@ let ct_int_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: Exp
         Mul => l * r,
         Div => {
           if r == 0 {
-            fail_u64(SemaErr::ComptimeTrap(sp))
+            fail_u64(c, SemaErr::ComptimeTrap(sp))
           } else {
             l / r
           }
         },
         Rem => {
           if r == 0 {
-            fail_u64(SemaErr::ComptimeTrap(sp))
+            fail_u64(c, SemaErr::ComptimeTrap(sp))
           } else {
             l % r
           }
         },
-        _ => fail_u64(SemaErr::Unsupported(sp)),
+        _ => fail_u64(c, SemaErr::Unsupported(sp)),
       }
     },
     Call(cl) => {
@@ -963,14 +1019,14 @@ let ct_int_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: Exp
         _ => blank()
       };
       if eq(cname, "size_of") == false {
-        fail_u64(SemaErr::Unsupported(sp))
+        fail_u64(c, SemaErr::Unsupported(sp))
       } else if (cl.args.len as u64) != 1 {
-        fail_u64(SemaErr::ArityMismatch(sp))
+        fail_u64(c, SemaErr::ArityMismatch(sp))
       } else {
         size_of_value(ast, text, c, cl, sp)
       }
     },
-    _ => fail_u64(SemaErr::Unsupported(sp)),
+    _ => fail_u64(c, SemaErr::Unsupported(sp)),
   };
 };
 
@@ -1013,9 +1069,9 @@ let ct_seq_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), seq: E
         _ => blank()
       };
       if eq(cname, "fields_of") == false {
-        fail_ct_seq(SemaErr::Unsupported(sp))
+        fail_ct_seq(c, SemaErr::Unsupported(sp))
       } else if (cl.args.len as u64) != 1 {
-        fail_ct_seq(SemaErr::ArityMismatch(sp))
+        fail_ct_seq(c, SemaErr::ArityMismatch(sp))
       } else {
         let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
         ensure_struct_laid_out(ast, text, c, tid);
@@ -1025,11 +1081,11 @@ let ct_seq_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), seq: E
             let st: StructInfo = HirModule::struct_at(ref_of(deref(c).hir), v);
             CtSeq::Fields(CtFields { struct_idx: v, count: st.fields.len })
           },
-          None => fail_ct_seq(SemaErr::TypeMismatch(sp)),
+          None => fail_ct_seq(c, SemaErr::TypeMismatch(sp)),
         }
       }
     },
-    _ => fail_ct_seq(SemaErr::Unsupported(sp)),
+    _ => fail_ct_seq(c, SemaErr::Unsupported(sp)),
   };
 };
 
@@ -1039,7 +1095,7 @@ let span_at = func(ast: Ref(AstModule()), r: IdRange) ?{ al: Allocator = SystemA
 
 let add_named = func(c: Mut(Ctx), name: Slice(u8), t: HirType, sp: Span) !{ OomErr, SemaFail } -> TypeId {
   let tid: TypeId = HirModule::add_type(mut_of(deref(c).hir), t);
-  let kind: SymKind = SymKind::BuiltinTy { tid };
+  let kind: SymKind = SymKind::BuiltinTy(tid);
   Scope::define(mut_of(deref(c).globals), name, kind, sp);
   return tid;
 };
@@ -1092,10 +1148,10 @@ let seed_builtins = func(c: Mut(Ctx), sp: Span) !{ OomErr, SemaFail } {
   add_named(c, "i16", HirType::Int { IntInfo { bits: 16, signed: true } }, sp);
   let i32_tid: TypeId = add_named(c, "i32", HirType::Int { IntInfo { bits: 32, signed: true } }, sp);
   c.i64_tid = add_named(c, "i64", HirType::Int { IntInfo { bits: 64, signed: true } }, sp);
-  Scope::define(mut_of(deref(c).globals), "c_size", SymKind::BuiltinTy { c.u64_tid }, sp);
-  Scope::define(mut_of(deref(c).globals), "c_uint", SymKind::BuiltinTy { u32_tid }, sp);
-  Scope::define(mut_of(deref(c).globals), "c_int", SymKind::BuiltinTy { i32_tid }, sp);
-  Scope::define(mut_of(deref(c).globals), "c_long", SymKind::BuiltinTy { c.i64_tid }, sp);
+  Scope::define(mut_of(deref(c).globals), "c_size", SymKind::BuiltinTy(c.u64_tid), sp);
+  Scope::define(mut_of(deref(c).globals), "c_uint", SymKind::BuiltinTy(u32_tid), sp);
+  Scope::define(mut_of(deref(c).globals), "c_int", SymKind::BuiltinTy(i32_tid), sp);
+  Scope::define(mut_of(deref(c).globals), "c_long", SymKind::BuiltinTy(c.i64_tid), sp);
   add_named(c, "f32", HirType::Float { 32 }, sp);
   add_named(c, "f64", HirType::Float { 64 }, sp);
   add_named(c, "Never", HirType::HirNever, sp);
@@ -1190,7 +1246,7 @@ let flatten_decls = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
         };
       },
       ComptimeFor(cf) => {
-        log_sema_err(SemaErr::Unsupported(cf.span));
+        report_sema_err(c, SemaErr::Unsupported(cf.span), deref(c).pending_detail);
         perform SemaFail::fail(SemaErr::Unsupported(cf.span));
       },
       _ => {},
@@ -1434,7 +1490,7 @@ let module_self_tid = func(c: Mut(Ctx), midx: u32, sp: Span) !{ OomErr, SemaFail
   if has_self {
     return stid;
   }
-  return fail_type(SemaErr::TypeMismatch(sp));
+  return fail_type(c, SemaErr::TypeMismatch(sp));
 };
 
 let named_tid = func(c: Mut(Ctx), e: SymEntry, sp: Span) !{ OomErr, SemaFail } -> TypeId {
@@ -1444,7 +1500,7 @@ let named_tid = func(c: Mut(Ctx), e: SymEntry, sp: Span) !{ OomErr, SemaFail } -
     EnumDef(idx) => enum_tid(c, idx),
     ModuleDef(midx) => module_self_tid(c, midx, sp),
     _ => {
-      fail_type(SemaErr::TypeMismatch(sp))
+      fail_type(c, SemaErr::TypeMismatch(sp))
     },
   };
   return tid;
@@ -1664,7 +1720,7 @@ let type_from_name = func(c: Mut(Ctx), name: Slice(u8), sp: Span) !{ OomErr, Sem
   let tid: TypeId = match found {
     Some(e) => named_tid(c, e, sp),
     None => {
-      fail_type(SemaErr::UnknownIdent(sp))
+      fail_type(c, SemaErr::UnknownIdent(sp))
     },
   };
   return tid;
@@ -1694,8 +1750,7 @@ let path_tid = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r: IdRa
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> TypeId
 {
   if r.len == 0 {
-    diag::emit_span("sema", "EmptyPathTid", text, sp.start as u64);
-    return fail_type(SemaErr::Unsupported(sp));
+    return fail_type(c, SemaErr::Unsupported(sp));
   }
   if r.len >= 2 {
     let seg0: Span = ast.path_segs.get(r.start as u64);
@@ -1730,7 +1785,7 @@ let path_tid = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r: IdRa
           None => {},
         };
         if sub_ok == false {
-          return fail_type(SemaErr::UnknownIdent(sseg));
+          return fail_type(c, SemaErr::UnknownIdent(sseg));
         }
         si = si + 1;
       };
@@ -1749,7 +1804,7 @@ let path_tid = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r: IdRa
         }
         return void_t();
       }
-      return fail_type(SemaErr::UnknownIdent(last_seg));
+      return fail_type(c, SemaErr::UnknownIdent(last_seg));
     }
   }
   let last_name: Slice(u8) = Span::slice(span_at(ast, r), text);
@@ -1769,7 +1824,7 @@ let unit_type = func(c: Mut(Ctx), se: StructExpr, sp: Span) !{ OomErr, SemaFail 
   let tid: TypeId = if se.fields.len == 0 {
     void_t()
   } else {
-    fail_type(SemaErr::Unsupported(sp))
+    fail_type(c, SemaErr::Unsupported(sp))
   };
   return tid;
 };
@@ -2093,12 +2148,12 @@ let resolve_type = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: 
               done = true;
             }
           } else {
-            tid = fail_type(SemaErr::UnknownIdent(f.field));
+            tid = fail_type(c, SemaErr::UnknownIdent(f.field));
             done = true;
           }
         } else {
-          diag::emit_span("sema", "UnsupportedType", text, sp.start as u64);
-          tid = fail_type(SemaErr::Unsupported(sp));
+          sema_note(c, "UnsupportedType");
+          tid = fail_type(c, SemaErr::Unsupported(sp));
           done = true;
         }
       },
@@ -2190,8 +2245,8 @@ let resolve_type = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: 
             }
             done = true;
           } else {
-            diag::emit_span("sema", "UnsupportedCallType", text, sp.start as u64);
-            tid = fail_type(SemaErr::Unsupported(sp));
+            sema_note(c, "UnsupportedCallType");
+            tid = fail_type(c, SemaErr::Unsupported(sp));
             done = true;
           }
         }
@@ -2201,15 +2256,15 @@ let resolve_type = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: 
         done = true;
       },
       _ => {
-        diag::emit_span("sema", "UnsupportedTypeExpr", text, sp.start as u64);
-        tid = fail_type(SemaErr::Unsupported(sp));
+        sema_note(c, "UnsupportedTypeExpr");
+        tid = fail_type(c, SemaErr::Unsupported(sp));
         done = true;
       },
     };
   };
   if (done == false) or (steps >= 64) {
-    diag::emit_span("sema", "UnsupportedTypeDepth", text, sp.start as u64);
-    tid = fail_type(SemaErr::Unsupported(sp));
+    sema_note(c, "UnsupportedTypeDepth");
+    tid = fail_type(c, SemaErr::Unsupported(sp));
   } else {
     while wrappers.len() > 0 {
       let n: u64 = wrappers.len();
@@ -2366,7 +2421,7 @@ let declare_structs = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
   };
 };
 
-let variant_tag = func(ast: Ref(AstModule()), text: Slice(u8), vd: VariantDef, i: u64) !{ SemaFail } -> u64 {
+let variant_tag = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), vd: VariantDef, i: u64) !{ SemaFail } -> u64 {
   let tag: u64 = i;
   match vd.discrim {
     Some(de) => {
@@ -2404,12 +2459,12 @@ let variant_tag = func(ast: Ref(AstModule()), text: Slice(u8), vd: VariantDef, i
               }
             },
             None => {
-              tag = fail_u64(SemaErr::TypeMismatch(vd.span));
+              tag = fail_u64(c, SemaErr::TypeMismatch(vd.span));
             },
           };
         },
         _ => {
-          tag = fail_u64(SemaErr::Unsupported(vd.span));
+          tag = fail_u64(c, SemaErr::Unsupported(vd.span));
         },
       };
     },
@@ -2464,7 +2519,7 @@ let layout_enum = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), idx:
   while i < (ee.variants.len as u64) {
     let vd: VariantDef = ast.variants.get((ee.variants.start as u64) + i);
     let vname: Slice(u8) = Span::slice(vd.name, text);
-    let tag_val: u64 = variant_tag(ast, text, vd, i);
+    let tag_val: u64 = variant_tag(ast, text, c, vd, i);
     let pty: TypeId = void_t();
     let has_payload: bool = false;
     match vd.payload {
@@ -2549,7 +2604,7 @@ let instantiate_generic_type = func(ast: Ref(AstModule()), text: Slice(u8), c: M
     _ => {},
   };
   if has_ld == false {
-    return fail_type(SemaErr::Unsupported(sp));
+    return fail_type(c, SemaErr::Unsupported(sp));
   }
   let gex: Expr = ast.exprs.get(gld.init.idx as u64);
   let has_fe: bool = false;
@@ -2565,10 +2620,10 @@ let instantiate_generic_type = func(ast: Ref(AstModule()), text: Slice(u8), c: M
     _ => {},
   };
   if has_fe == false {
-    return fail_type(SemaErr::Unsupported(sp));
+    return fail_type(c, SemaErr::Unsupported(sp));
   }
   if call.args.len != gfe.params.len {
-    return fail_type(SemaErr::ArityMismatch(sp));
+    return fail_type(c, SemaErr::ArityMismatch(sp));
   }
   let tbase: u64 = deref(c).tid_buf.len();
   let bad_args: bool = false;
@@ -2587,8 +2642,8 @@ let instantiate_generic_type = func(ast: Ref(AstModule()), text: Slice(u8), c: M
   let tcount: u64 = deref(c).tid_buf.len() - tbase;
   if bad_args {
     deref(c).tid_buf.truncate(tbase);
-    diag::emit_span("sema", "GenTyBadArgs", text, sp.start as u64);
-    return fail_type(SemaErr::Unsupported(sp));
+    sema_note(c, "GenTyBadArgs");
+    return fail_type(c, SemaErr::Unsupported(sp));
   }
   let has_cached: bool = false;
   let cached_tid: TypeId = void_t();
@@ -2623,7 +2678,7 @@ let instantiate_generic_type = func(ast: Ref(AstModule()), text: Slice(u8), c: M
     let p: Param = ast.params.get((gfe.params.start as u64) + bi);
     let pname: Slice(u8) = Span::slice(p.name, text);
     let btid: TypeId = deref(c).tid_buf.get(tbase + bi);
-    let bkind: SymKind = SymKind::BuiltinTy { btid };
+    let bkind: SymKind = SymKind::BuiltinTy(btid);
     Scope::define(mut_of(deref(c).type_params), pname, bkind, p.span);
     bi = bi + 1;
   };
@@ -2687,8 +2742,8 @@ let instantiate_generic_type = func(ast: Ref(AstModule()), text: Slice(u8), c: M
   if ret_ok == false {
     Scope::pop_scope(mut_of(deref(c).type_params));
     deref(c).tid_buf.truncate(tbase);
-    diag::emit_span("sema", "GenTyNoRet", text, sp.start as u64);
-    return fail_type(SemaErr::Unsupported(sp));
+    sema_note(c, "GenTyNoRet");
+    return fail_type(c, SemaErr::Unsupported(sp));
   }
   let rnode: Expr = ast.exprs.get(rex.idx as u64);
   match rnode {
@@ -2997,7 +3052,7 @@ let declare_fns = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
             if is_mod_alias == false {
               let sp: Span = ast.decl_spans.get(fd.id as u64);
               let cidx: u32 = deref(c).consts.len() as u32;
-              let cd: ConstDecl = ConstDecl { decl_id: fd.id, is_pub: fd.is_pub or ld.is_pub, evaluated: false, ty: void_t(), val: 0, mod_idx: -1 };
+              let cd: ConstDecl = ConstDecl { decl_id: fd.id, is_pub: fd.is_pub or ld.is_pub, evaluated: false, is_global: false, ty: void_t(), val: 0, mod_idx: -1 };
               deref(c).consts.push(cd);
               let kind: SymKind = SymKind::ConstVal { cidx };
               Scope::define(mut_of(deref(c).globals), cname, kind, sp);
@@ -3045,7 +3100,7 @@ let flatten_mod_decls = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
         };
       },
       ComptimeFor(cf) => {
-        log_sema_err(SemaErr::Unsupported(cf.span));
+        report_sema_err(c, SemaErr::Unsupported(cf.span), deref(c).pending_detail);
         perform SemaFail::fail(SemaErr::Unsupported(cf.span));
       },
       _ => {},
@@ -3261,7 +3316,7 @@ let declare_mod_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
   if has_ex == false {
     let sp: Span = ast.decl_spans.get(fd.id as u64);
     let cidx: u32 = deref(c).consts.len() as u32;
-    let cd: ConstDecl = ConstDecl { decl_id: fd.id, is_pub: fd.is_pub or ld.is_pub, evaluated: false, ty: void_t(), val: 0, mod_idx: midx as i64 };
+    let cd: ConstDecl = ConstDecl { decl_id: fd.id, is_pub: fd.is_pub or ld.is_pub, evaluated: false, is_global: false, ty: void_t(), val: 0, mod_idx: midx as i64 };
     deref(c).consts.push(cd);
     mod_define(c, midx, cname, SymKind::ConstVal { cidx });
   }
@@ -3383,7 +3438,7 @@ let populate_module = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
           Ident(isp) => {
             if eq(mname2, "Self") {
               let atid: TypeId = resolve_type(ast, text, c, ld2.init, msp2);
-              mod_define(c, midx, "Self", SymKind::BuiltinTy { atid });
+              mod_define(c, midx, "Self", SymKind::BuiltinTy(atid));
               let mslot3: Mut(ModuleDefInfo) = deref(c).modules.get_mut(midx as u64);
               deref(mslot3).self_tid = Option(TypeId)::some(atid);
             } else {
@@ -3429,7 +3484,7 @@ let populate_module = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
           Path(_) => {
             if eq(mname2, "Self") {
               let atid2: TypeId = resolve_type(ast, text, c, ld2.init, msp2);
-              mod_define(c, midx, "Self", SymKind::BuiltinTy { atid2 });
+              mod_define(c, midx, "Self", SymKind::BuiltinTy(atid2));
               let mslot4: Mut(ModuleDefInfo) = deref(c).modules.get_mut(midx as u64);
               deref(mslot4).self_tid = Option(TypeId)::some(atid2);
             }
@@ -3448,7 +3503,7 @@ let populate_module = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
           Call(_) => {
             if eq(mname2, "Self") {
               let atid3: TypeId = resolve_type(ast, text, c, ld2.init, msp2);
-              mod_define(c, midx, "Self", SymKind::BuiltinTy { atid3 });
+              mod_define(c, midx, "Self", SymKind::BuiltinTy(atid3));
               let mslot5: Mut(ModuleDefInfo) = deref(c).modules.get_mut(midx as u64);
               deref(mslot5).self_tid = Option(TypeId)::some(atid3);
             } else {
@@ -3819,7 +3874,8 @@ let instantiate_generic_module = func(ast: Ref(AstModule()), text: Slice(u8), c:
   };
   match gex { Func(x) => { gfe = x; }, _ => {}, };
   if call.args.len != gfe.params.len {
-    diag::emit_span("sema", "ArityMismatch", text, sp.start as u64);
+    sema_note(c, "ArityMismatch");
+    report_sema_err(c, SemaErr::ArityMismatch(sp), deref(c).pending_detail);
     perform SemaFail::fail(SemaErr::ArityMismatch(sp));
     return 0;
   }
@@ -3863,7 +3919,7 @@ let instantiate_generic_module = func(ast: Ref(AstModule()), text: Slice(u8), c:
     let p: Param = ast.params.get((gfe.params.start as u64) + bi);
     let pname: Slice(u8) = Span::slice(p.name, text);
     let btid: TypeId = deref(c).tid_buf.get(tbase + bi);
-    let bkind: SymKind = SymKind::BuiltinTy { btid };
+    let bkind: SymKind = SymKind::BuiltinTy(btid);
     Scope::define(mut_of(deref(c).type_params), pname, bkind, p.span);
     bi = bi + 1;
   };
@@ -4012,18 +4068,21 @@ let instantiate_generic_module = func(ast: Ref(AstModule()), text: Slice(u8), c:
             mod_idx: midx
           });
         } else {
-          diag::emit_span("sema", "Unsupported", text, sp.start as u64);
+          sema_note(c, "Unsupported");
+          report_sema_err(c, SemaErr::Unsupported(sp), deref(c).pending_detail);
           perform SemaFail::fail(SemaErr::Unsupported(sp));
         }
         restore_cur_mod(c, had_cm_r, prev_cm_r);
       },
       _ => {
-        diag::emit_span("sema", "Unsupported", text, sp.start as u64);
+        sema_note(c, "Unsupported");
+        report_sema_err(c, SemaErr::Unsupported(sp), deref(c).pending_detail);
         perform SemaFail::fail(SemaErr::Unsupported(sp));
       },
     };
   } else {
-    diag::emit_span("sema", "Unsupported", text, sp.start as u64);
+    sema_note(c, "Unsupported");
+    report_sema_err(c, SemaErr::Unsupported { sp }, deref(c).pending_detail);
     perform SemaFail::fail(SemaErr::Unsupported { sp });
   }
   Scope::pop_scope(mut_of(deref(c).type_params));
@@ -4155,7 +4214,8 @@ let collect_effects = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
       None => {},
     };
     if has_e == false {
-      diag::emit_span("sema", "Unsupported", text, sp.start as u64);
+      sema_note(c, "Unsupported");
+      report_sema_err(c, SemaErr::Unsupported { sp }, deref(c).pending_detail);
       perform SemaFail::fail(SemaErr::Unsupported { sp });
       return;
     }
@@ -4168,7 +4228,8 @@ let collect_effects = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
       j = j + 1;
     };
     if dup {
-      diag::emit_span("sema", "DuplicateSym", text, sp.start as u64);
+      sema_note(c, "DuplicateSym");
+      report_sema_err(c, SemaErr::DuplicateSym { sp }, deref(c).pending_detail);
       perform SemaFail::fail(SemaErr::DuplicateSym { sp });
       return;
     }
@@ -4196,20 +4257,6 @@ let is_pure_const_hir = func(hir: Ref(HirModule), eid: HirExprId) -> bool {
     Cast(cs) => {
       out = is_pure_const_hir(hir, cs.expr);
     },
-    Call(call) => {
-      let callee: HirExpr = HirModule::expr_at(hir, call.callee);
-      let ok: bool = match callee.kind {
-        Fn(_) => true,
-        _ => false,
-      };
-      let i: u64 = 0;
-      while (i < (call.args.len as u64)) and ok {
-        let aid: HirExprId = hir.expr_lists.get((call.args.start as u64) + i);
-        ok = is_pure_const_hir(hir, aid);
-        i = i + 1;
-      };
-      out = ok;
-    },
     _ => {},
   };
   return out;
@@ -4220,10 +4267,13 @@ let const_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cidx:
 {
   ensure_const(ast, text, c, cidx);
   let cd: ConstDecl = deref(c).consts.get(cidx as u64);
+  if cd.is_global {
+    return mk(c, HirExprKind::Global(cd.val as u32), cd.ty, sp);
+  };
   let k: HirExprKind = if same_type(c, cd.ty, c.bool_tid) {
     HirExprKind::BoolConst { cd.val != 0 }
   } else {
-    HirExprKind::IntConst { cd.val as i64 }
+    HirExprKind::IntConst(cd.val as i64)
   };
   return mk(c, k, cd.ty, sp);
 };
@@ -4303,7 +4353,7 @@ let find_variant_or_fail = func(c: Mut(Ctx), eidx: u32, name: Slice(u8), sp: Spa
   let vf: Option(u32) = HirModule::find_variant(ref_of(deref(c).hir), eidx, name);
   return match vf {
     Some(v) => v,
-    None => fail_variant(SemaErr::UnknownIdent(sp)),
+    None => fail_variant(c, SemaErr::UnknownIdent(sp)),
   };
 };
 
@@ -4350,8 +4400,8 @@ let enum_variant_expr = func(text: Slice(u8), c: Mut(Ctx), eidx: u32, vname: Sli
   let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
   let vi: VariantInfo = HirModule::variant_at(ref_of(deref(c).hir), av);
   if vi.has_payload {
-    diag::emit_span("sema", "EnumLitUnsupported", text, sp.start as u64);
-    return fail_at(SemaErr::ArityMismatch(sp));
+    sema_note(c, "EnumLitUnsupported");
+    return fail_at(c, SemaErr::ArityMismatch(sp));
   }
   let empty: Option(HirExprId) = Option(HirExprId)::none();
   return enum_lit_expr(c, eidx, av, empty, sp);
@@ -4363,7 +4413,7 @@ let enum_variant_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut
   let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
   let vi: VariantInfo = HirModule::variant_at(ref_of(deref(c).hir), av);
   if ((call.args.len as u64) != 1) or (vi.has_payload == false) {
-    return fail_at(SemaErr::ArityMismatch(sp));
+    return fail_at(c, SemaErr::ArityMismatch(sp));
   }
   let arg: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(vi.payload_ty));
   let payload: Option(HirExprId) = Option(HirExprId)::some(arg);
@@ -4381,7 +4431,7 @@ let enum_path_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r
       let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
       let vi: VariantInfo = HirModule::variant_at(ref_of(deref(c).hir), av);
       if vi.has_payload {
-        out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+        out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
       } else {
         let empty: Option(HirExprId) = Option(HirExprId)::none();
         out = Option(HirExprId)::some(enum_lit_expr(c, eidx, av, empty, sp));
@@ -4467,8 +4517,8 @@ let enum_struct_lit_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(C
         let vh: HirExprId = check_expr_as(ast, text, c, fi.val, Option(TypeId)::some(vi.payload_ty));
         out = Option(HirExprId)::some(enum_lit_expr(c, eidx, av, Option(HirExprId)::some(vh), sp));
       } else {
-        diag::emit_span("sema", "EnumLitUnsupported", text, sp.start as u64);
-        out = Option(HirExprId)::some(fail_at(SemaErr::Unsupported(sp)));
+        sema_note(c, "EnumLitUnsupported");
+        out = Option(HirExprId)::some(fail_at(c, SemaErr::Unsupported(sp)));
       }
     },
     None => {},
@@ -4518,8 +4568,7 @@ let mod_field_or_fail = func(text: Slice(u8), c: Mut(Ctx), midx: u64, fname: Sli
   }
   let res: HirExprId = out_h;
   if done == false {
-    diag::emit_span("sema", "UnknownIdentField", text, sp.start as u64);
-    res = fail_at(SemaErr::UnknownIdent(sp));
+    res = fail_at(c, SemaErr::UnknownIdent(sp));
   }
   return res;
 };
@@ -4529,7 +4578,7 @@ let addr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), c
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let inner: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let it: TypeId = expr_ty(c, inner);
@@ -4544,7 +4593,7 @@ let ptr_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let inner: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let it: TypeId = expr_ty(c, inner);
@@ -4560,7 +4609,7 @@ let deref_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let inner: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let it: TypeId = expr_ty(c, inner);
@@ -4579,7 +4628,7 @@ let deref_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
       },
     };
     if good == false {
-      out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     } else {
       out = Option(HirExprId)::some(mk(c, HirExprKind::Deref { inner }, inner_ty, sp));
     }
@@ -4592,7 +4641,7 @@ let ptr_offset_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(C
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 2 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let base: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let bt: TypeId = expr_ty(c, base);
@@ -4611,7 +4660,7 @@ let ptr_offset_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(C
       },
     };
     if good == false {
-      out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     } else {
       let idx: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::none());
       let it: TypeId = expr_ty(c, idx);
@@ -4621,7 +4670,7 @@ let ptr_offset_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(C
         _ => false,
       };
       if is_int == false {
-        out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+        out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
       } else {
         let po: HirPtrOffset = HirPtrOffset { base: base, index: idx, elem_size: type_size(c, elem) };
         out = Option(HirExprId)::some(mk(c, HirExprKind::PtrOffset { po }, bt, sp));
@@ -4636,7 +4685,7 @@ let ptr_cast_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 2 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let dst: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
     let val: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::none());
@@ -4651,7 +4700,7 @@ let init_at_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 2 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let dst: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let val: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::none());
@@ -4666,7 +4715,7 @@ let drop_at_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let dst: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let dr: HirDropAt = HirDropAt { dst: dst };
@@ -4680,17 +4729,17 @@ let type_info_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
     ensure_struct_laid_out(ast, text, c, tid);
     let sz: i64 = type_size(c, tid) as i64;
     let al: i64 = type_align(c, tid) as i64;
     let kt: i64 = type_tag(HirModule::type_at(ref_of(deref(c).hir), tid)) as i64;
-    let e_sz: HirExprId = mk(c, HirExprKind::IntConst { sz }, c.u64_tid, sp);
-    let e_al: HirExprId = mk(c, HirExprKind::IntConst { al }, c.u64_tid, sp);
+    let e_sz: HirExprId = mk(c, HirExprKind::IntConst(sz), c.u64_tid, sp);
+    let e_al: HirExprId = mk(c, HirExprKind::IntConst(al), c.u64_tid, sp);
     let e_hd: HirExprId = mk(c, HirExprKind::BoolConst { false }, c.bool_tid, sp);
-    let e_kt: HirExprId = mk(c, HirExprKind::IntConst { kt }, c.u64_tid, sp);
+    let e_kt: HirExprId = mk(c, HirExprKind::IntConst(kt), c.u64_tid, sp);
     let si: StructInfo = HirModule::struct_at(ref_of(deref(c).hir), c.type_info_sidx);
     let fbase: u32 = si.fields.start;
     let istart: u32 = c.hir.inits.len() as u32;
@@ -4709,7 +4758,7 @@ let field_ptr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 2 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let base: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let bt: TypeId = expr_ty(c, base);
@@ -4723,7 +4772,7 @@ let field_ptr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
       _ => {},
     };
     if is_ptr == false {
-      return Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      return Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     }
     let si_opt: Option(u32) = struct_index(c, inner);
     let has_sidx: bool = false;
@@ -4736,7 +4785,7 @@ let field_ptr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
       None => {},
     };
     if has_sidx == false {
-      return Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      return Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     }
     let idx_h: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(c.u64_tid));
     let idx_e: HirExpr = HirModule::expr_at(ref_of(deref(c).hir), idx_h);
@@ -4746,8 +4795,7 @@ let field_ptr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
     };
     let sinfo: StructInfo = HirModule::struct_at(ref_of(deref(c).hir), sidx);
     if fidx_u64 >= (sinfo.fields.len as u64) {
-      diag::emit_span("sema", "UnknownFieldPtr", text, sp.start as u64);
-      return Option(HirExprId)::some(fail_at(SemaErr::UnknownField(sp)));
+      return Option(HirExprId)::some(fail_at(c, SemaErr::UnknownField(sp)));
     }
     let fi: FieldInfo = HirModule::field_at(ref_of(deref(c).hir), sinfo.fields.start + (fidx_u64 as u32));
     let res_ty: TypeId = void_t();
@@ -4767,18 +4815,18 @@ let make_slice_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(C
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 3 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let stid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
     let si: Option(u32) = struct_index(c, stid);
     let has_s: bool = match si { Some(_) => true, None => false };
     let sidx: u32 = match si { Some(v) => v, None => 0 as u32 };
     if has_s == false {
-      out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     } else {
       let sinfo: StructInfo = HirModule::struct_at(ref_of(deref(c).hir), sidx);
       if sinfo.fields.len != 2 {
-        out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+        out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
       } else {
         let f0: FieldInfo = HirModule::field_at(ref_of(deref(c).hir), sinfo.fields.start);
         let f1: FieldInfo = HirModule::field_at(ref_of(deref(c).hir), sinfo.fields.start + (1 as u32));
@@ -4800,10 +4848,10 @@ let null_ref_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let ptid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
-    let zero: HirExprId = mk(c, HirExprKind::IntConst { 0 as i64 }, c.u64_tid, sp);
+    let zero: HirExprId = mk(c, HirExprKind::IntConst(0 as i64), c.u64_tid, sp);
     out = Option(HirExprId)::some(mk(c, HirExprKind::Cast { HirCast { expr: zero, to: ptid } }, ptid, sp));
   }
   return out;
@@ -4814,11 +4862,11 @@ let is_null_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let p_h: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let p_u64: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: p_h, to: c.u64_tid } }, c.u64_tid, sp);
-    let zero: HirExprId = mk(c, HirExprKind::IntConst { 0 as i64 }, c.u64_tid, sp);
+    let zero: HirExprId = mk(c, HirExprKind::IntConst(0 as i64), c.u64_tid, sp);
     out = Option(HirExprId)::some(mk(c, HirExprKind::Binary { HirBinary { op: BinOp::Eq, lhs: p_u64, rhs: zero } }, c.bool_tid, sp));
   }
   return out;
@@ -4843,10 +4891,10 @@ let size_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let sz: u64 = size_of_value(ast, text, c, call, sp);
-    out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst { sz: sz as i64 }, c.u64_tid, sp));
+    out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst(sz as i64), c.u64_tid, sp));
   }
   return out;
 };
@@ -4856,7 +4904,7 @@ let fields_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
     ensure_struct_laid_out(ast, text, c, tid);
@@ -4865,10 +4913,10 @@ let fields_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
       Some(v) => {
         let st: StructInfo = HirModule::struct_at(ref_of(deref(c).hir), v);
         let cnt: i64 = st.fields.len as i64;
-        out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst { sz: cnt }, c.u64_tid, sp));
+        out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst(cnt), c.u64_tid, sp));
       },
       None => {
-        out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+        out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
       },
     };
   }
@@ -4880,20 +4928,20 @@ let align_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
     ensure_struct_laid_out(ast, text, c, tid);
     let av: u64 = type_align(c, tid) as u64;
-    out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst { sz: av as i64 }, c.u64_tid, sp));
+    out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst(av as i64), c.u64_tid, sp));
   }
   return out;
 };
 
 let os_query_intrinsic = func(c: Mut(Ctx), name: Slice(u8), sp: Span) !{ OomErr } -> HirExprId {
-  let got: u64 = ct_os_id();
+  let got: u64 = deref(c).target_os;
   if eq(name, "target_os") {
-    return mk(c, HirExprKind::IntConst { sz: got as i64 }, c.u64_tid, sp);
+    return mk(c, HirExprKind::IntConst(got as i64), c.u64_tid, sp);
   };
   let want: u64 = OS_WINDOWS();
   if eq(name, "is_linux") {
@@ -4905,7 +4953,7 @@ let os_query_intrinsic = func(c: Mut(Ctx), name: Slice(u8), sp: Span) !{ OomErr 
   if eq(name, "is_portable_c99") {
     want = OS_PORTABLE_C99();
   };
-  return mk(c, HirExprKind::BoolConst { b: got == want }, c.bool_tid, sp);
+  return mk(c, HirExprKind::BoolConst(got == want), c.bool_tid, sp);
 };
 
 let init_zero_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
@@ -4913,7 +4961,7 @@ let init_zero_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let dst: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let dt: TypeId = expr_ty(c, dst);
@@ -4991,7 +5039,7 @@ let slice_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
   let out: Option(HirExprId) = Option(HirExprId)::none();
   let nargs: u64 = call.args.len as u64;
   if (nargs != 1) and (nargs != 2) {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let a0: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let t0: TypeId = expr_ty(c, a0);
@@ -5035,7 +5083,7 @@ let slice_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
     let elem_ok: bool = elem.idx != void_t().idx;
     let len_ok: bool = (nargs == 2) or known_len;
     if (elem_ok == false) or (len_ok == false) {
-      out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     } else {
       let rt: TypeId = slice_ty_of(c, elem, is_mut);
       match want {
@@ -5060,10 +5108,10 @@ let slice_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
       let base: HirExprId = a0;
       if is_ptr_arg == false {
         let at: TypeId = intern(c, HirType::Ref { t0 });
-        base = mk(c, HirExprKind::AddrOf { inner: a0 }, at, sp);
+        base = mk(c, HirExprKind::AddrOf(a0), at, sp);
       };
       let ptr_h: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: base, to: ptr_ty } }, ptr_ty, sp);
-      let len_h: HirExprId = mk(c, HirExprKind::IntConst { sz: alen as i64 }, c.u64_tid, sp);
+      let len_h: HirExprId = mk(c, HirExprKind::IntConst(alen as i64), c.u64_tid, sp);
       if nargs == 2 {
         len_h = check_expr_as(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(c.u64_tid));
       };
@@ -5082,14 +5130,14 @@ let fn_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
 {
   let out: Option(HirExprId) = Option(HirExprId)::none();
   if (call.args.len as u64) != 1 {
-    out = Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    out = Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   } else {
     let fh: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
     let ft: TypeId = expr_ty(c, fh);
     let ht: HirType = HirModule::type_at(ref_of(deref(c).hir), ft);
     let is_fn: bool = match ht { Fn(_) => true, _ => false };
     if is_fn == false {
-      out = Option(HirExprId)::some(fail_at(SemaErr::TypeMismatch(sp)));
+      out = Option(HirExprId)::some(fail_at(c, SemaErr::TypeMismatch(sp)));
     } else {
       let rt: TypeId = ft;
       match want {
@@ -5148,7 +5196,10 @@ let intrinsic_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), c
   match nsp {
     Some(ns) => {
       let name: Slice(u8) = Span::slice(ns, text);
-      let bound: bool = sym_bound(ref_of(deref(c).locals), name) or sym_bound(ref_of(deref(c).globals), name);
+      let bound: bool = match lookup_value_sym(c, name) {
+        Some(_) => true,
+        None => false,
+      };
       if bound == false {
         if eq(name, "ref_of") {
           out = addr_intrinsic(ast, text, c, call, sp, false);
@@ -5197,7 +5248,7 @@ let check_match = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), mx: 
     },
   };
   if is_enum == false {
-    return fail_at(SemaErr::TypeMismatch(sp));
+    return fail_at(c, SemaErr::TypeMismatch(sp));
   }
   let sbase: u64 = deref(c).arm_buf.len();
   let res_ty: TypeId = void_t();
@@ -5226,7 +5277,7 @@ let check_match = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), mx: 
         let av: u32 = find_variant_or_fail(c, eidx, vname, nsp);
         let vi: VariantInfo = HirModule::variant_at(ref_of(deref(c).hir), av);
         if vi.has_payload {
-          return fail_at(SemaErr::TypeMismatch(nsp));
+          return fail_at(c, SemaErr::TypeMismatch(nsp));
         }
         tagv = vi.tag_val;
       },
@@ -5254,7 +5305,7 @@ let check_match = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), mx: 
               },
             };
             if is_bind == false {
-              return fail_at(SemaErr::Unsupported(vspan));
+              return fail_at(c, SemaErr::Unsupported(vspan));
             }
             if is_wild == false {
               let name: Slice(u8) = Span::slice(bnm, text);
@@ -5270,7 +5321,7 @@ let check_match = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), mx: 
         };
       },
       Lit(_) => {
-        return fail_at(SemaErr::Unsupported(arm.span));
+        return fail_at(c, SemaErr::Unsupported(arm.span));
       },
     };
     let bwant: Option(TypeId) = if have_res { Option(TypeId)::some(res_ty) } else { Option(TypeId)::none() };
@@ -5340,7 +5391,8 @@ let bind_tp = func(text: Slice(u8), c: Mut(Ctx), tids: Mut(TypeIdVec), bound: Mu
 {
   if deref(bound).get(idx) {
     if same_type(c, deref(tids).get(idx), atid) == false {
-      diag::emit_span("sema", "WitnessTypeConflict", text, sp.start as u64);
+      sema_note(c, "WitnessTypeConflict");
+      report_sema_err(c, SemaErr::TypeMismatch(sp), deref(c).pending_detail);
       perform SemaFail::fail(SemaErr::TypeMismatch(sp));
     }
   } else {
@@ -5641,11 +5693,12 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
   let di: u64 = 0;
   while di < tp_names.len() {
     if tp_bound.get(di) == false {
-      diag::emit_span("sema", "TypeParamUnbound", text, tp_span.get(di).start as u64);
+      sema_note(c, "TypeParamUnbound");
+      report_sema_err(c, SemaErr::MissingWitness(tp_span.get(di)), deref(c).pending_detail);
       perform SemaFail::fail(SemaErr::MissingWitness(tp_span.get(di)));
     }
     let bnm: Slice(u8) = tp_names.get(di);
-    let bkind_tp: SymKind = SymKind::BuiltinTy { btid: tp_tids.get(di) };
+    let bkind_tp: SymKind = SymKind::BuiltinTy(tp_tids.get(di));
     Scope::define(mut_of(deref(c).type_params), bnm, bkind_tp, tp_span.get(di));
     di = di + 1;
   };
@@ -5658,7 +5711,7 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
       let already_tp: bool = match Scope::lookup(ref_of(deref(c).type_params), pname) { Some(_) => true, None => false };
       if already_tp == false {
         let btid: TypeId = deref(c).tid_buf.get(tbase + ti);
-        let bkind: SymKind = SymKind::BuiltinTy { btid };
+        let bkind: SymKind = SymKind::BuiltinTy(btid);
         Scope::define(mut_of(deref(c).type_params), pname, bkind, p.span);
       }
       ti = ti + 1;
@@ -5678,11 +5731,13 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
             self_tid = Option(TypeId)::some(tp_tids.get(0));
           }
         }
-        let ambig_m: Mut(bool) = mut_of(false);
+        let ambig_v: bool = false;
+        let ambig_m: Mut(bool) = mut_of(ambig_v);
         let pick0: Option(u32) = find_witness(ast, text, c, wp.sig_expr, self_tid, ambig_m);
         let pick: Option(u32) = pick0;
         if deref(ambig_m) {
-          diag::emit_span("sema", "AmbiguousWitness", text, wp.span.start as u64);
+          sema_note(c, "AmbiguousWitness");
+          report_sema_err(c, SemaErr::AmbiguousWitness(wp.span), deref(c).pending_detail);
           perform SemaFail::fail(SemaErr::AmbiguousWitness(wp.span));
         } else {
           let missing: bool = match pick0 { Some(_) => false, None => true };
@@ -5701,7 +5756,8 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
               deref(c).active_mods.push(ActiveMod { mi: mi, depth: 1 });
             },
             None => {
-              diag::emit_span("sema", "MissingWitness", text, wp.span.start as u64);
+              sema_note(c, "MissingWitness");
+              report_sema_err(c, SemaErr::MissingWitness(wp.span), deref(c).pending_detail);
               perform SemaFail::fail(SemaErr::MissingWitness(wp.span));
             },
           };
@@ -5848,8 +5904,8 @@ let generic_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
     _ => {},
   };
   if has_ld == false {
-    diag::emit_span("sema", "GenCallNoLd", text, sp.start as u64);
-    return Option(HirExprId)::some(fail_at(SemaErr::Unsupported(sp)));
+    sema_note(c, "GenCallNoLd");
+    return Option(HirExprId)::some(fail_at(c, SemaErr::Unsupported(sp)));
   }
   let gex: Expr = ast.exprs.get(gld.init.idx as u64);
   let has_fe: bool = false;
@@ -5865,12 +5921,12 @@ let generic_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
     _ => {},
   };
   if has_fe == false {
-    diag::emit_span("sema", "GenCallNoFe", text, sp.start as u64);
-    return Option(HirExprId)::some(fail_at(SemaErr::Unsupported(sp)));
+    sema_note(c, "GenCallNoFe");
+    return Option(HirExprId)::some(fail_at(c, SemaErr::Unsupported(sp)));
   }
   let gsp: Span = ast.decl_spans.get(gf.decl_id as u64);
   if (call.args.len as u64) != (gfe.params.len as u64) {
-    return Option(HirExprId)::some(fail_at(SemaErr::ArityMismatch(sp)));
+    return Option(HirExprId)::some(fail_at(c, SemaErr::ArityMismatch(sp)));
   }
   let tbase: u64 = deref(c).tid_buf.len();
   let ebase: u64 = deref(c).expr_buf.len();
@@ -6028,7 +6084,7 @@ let finish_index_expr = func(c: Mut(Ctx), base_h: HirExprId, idx_h: HirExprId, s
     _ => false
   };
   if good == false {
-    return fail_at(SemaErr::TypeMismatch(sp));
+    return fail_at(c, SemaErr::TypeMismatch(sp));
   }
   let res_ptr_ty: TypeId = if is_arr { intern(c, HirType::Mut { elem }) } else { ptr_ty };
   let po: HirPtrOffset = HirPtrOffset { base: ptr_h, index: idx_h, elem_size: type_size(c, elem) };
@@ -6046,7 +6102,7 @@ let try_fn_ptr_call = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
     let fp_idx: u32 = match fpi { Some(v) => v, None => 0 as u32 };
     let fp: FnPtrInfo = deref(c).fn_ptrs.get(fp_idx as u64);
     if (call.args.len as u64) != (fp.params.len as u64) {
-      let err_h: HirExprId = fail_at(SemaErr::ArityMismatch(sp));
+      let err_h: HirExprId = fail_at(c, SemaErr::ArityMismatch(sp));
       out = Option(HirExprId)::some(err_h);
     } else {
       let abase_fp: u64 = deref(c).arg_buf.len();
@@ -6078,7 +6134,13 @@ let try_fn_ptr_call = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
 let check_call_non_ufcs = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> HirExprId
 {
+  if deref(c).failed {
+    return HirExprId { idx: 0 };
+  };
   let cal: HirExprId = check_expr_as(ast, text, c, call.callee, Option(TypeId)::none());
+  if deref(c).failed {
+    return HirExprId { idx: 0 };
+  };
   let ct: TypeId = expr_ty(c, cal);
   let fpo: Option(HirExprId) = try_fn_ptr_call(ast, text, c, cal, ct, call, sp);
   let is_fn_ptr: bool = match fpo { Some(_) => true, None => false };
@@ -6089,8 +6151,8 @@ let check_call_non_ufcs = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
   let fi: Option(u32) = fn_index(c, ct);
   let has_fi: bool = match fi { Some(_) => true, None => false };
   if has_fi == false {
-    diag::emit_span("sema", "UnsupportedCall", text, sp.start as u64);
-    return fail_at(SemaErr::Unsupported(sp));
+    sema_note(c, "UnsupportedCall");
+    return fail_at(c, SemaErr::Unsupported(sp));
   }
   let fidx: u32 = match fi { Some(v) => v, None => 0 as u32 };
   if deref(c).fn_checked.get(fidx as u64) == false {
@@ -6101,14 +6163,14 @@ let check_call_non_ufcs = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ct
   while ei < (eff_rng.len as u64) {
     let eidx: u32 = deref(c).fn_effs.get((eff_rng.start as u64) + ei);
     if eff_allowed(c, eidx) == false {
-      return fail_at(SemaErr::UnhandledEffect(sp));
+      return fail_at(c, SemaErr::UnhandledEffect(sp));
     }
     ei = ei + 1;
   };
   let fnid: HirFnId = HirFnId { idx: fidx };
   let f: HirFn = HirModule::fn_at(ref_of(deref(c).hir), fnid);
   if (call.args.len as u64) != (f.params.len as u64) {
-    return fail_at(SemaErr::ArityMismatch(sp));
+    return fail_at(c, SemaErr::ArityMismatch(sp));
   }
   let abase: u64 = deref(c).arg_buf.len();
   let ai: u64 = 0;
@@ -6170,7 +6232,7 @@ let str_as_slice_expr = func(c: Mut(Ctx), want: Option(TypeId), sidx: u32, rtid:
     return Option(HirExprId)::none();
   }
   let ptr_h: HirExprId = mk(c, HirExprKind::StrLit { sidx }, rtid, sp);
-  let len_h: HirExprId = mk(c, HirExprKind::IntConst { slen as i64 }, c.u64_tid, sp);
+  let len_h: HirExprId = mk(c, HirExprKind::IntConst(slen as i64), c.u64_tid, sp);
   let istart: u32 = c.hir.inits.len() as u32;
   HirModule::add_init(mut_of(deref(c).hir), HirFieldInit { index: sinfo.fields.start, val: ptr_h });
   HirModule::add_init(mut_of(deref(c).hir), HirFieldInit { index: sinfo.fields.start + 1, val: len_h });
@@ -6206,20 +6268,19 @@ let ct_field_value = func(c: Mut(Ctx), want: Option(TypeId), bv: CtBind, f: Fiel
       if eq(fname, "name") {
         str_lit_hir(c, want, fi.name, sp)
       } else if eq(fname, "offset") {
-        mk(c, HirExprKind::IntConst { v: fi.offset as i64 }, c.u64_tid, sp)
+        mk(c, HirExprKind::IntConst(fi.offset as i64), c.u64_tid, sp)
       } else if eq(fname, "size") {
-        mk(c, HirExprKind::IntConst { v: fi.size as i64 }, c.u64_tid, sp)
+        mk(c, HirExprKind::IntConst(fi.size as i64), c.u64_tid, sp)
       } else if eq(fname, "type") {
-        diag::emit_span("sema", "CtTypeValue", text, sp.start as u64);
-        fail_at(SemaErr::Unsupported(sp))
+        sema_note(c, "CtTypeValue");
+        fail_at(c, SemaErr::Unsupported(sp))
       } else {
-        diag::emit_span("sema", "CtFieldUnknown", text, sp.start as u64);
-        fail_at(SemaErr::UnknownField(sp))
+        fail_at(c, SemaErr::UnknownField(sp))
       }
     },
     Int(_) => {
-      diag::emit_span("sema", "CtIntField", text, sp.start as u64);
-      fail_at(SemaErr::TypeMismatch(sp))
+      sema_note(c, "CtIntField");
+      fail_at(c, SemaErr::TypeMismatch(sp))
     },
   };
 };
@@ -6259,6 +6320,9 @@ let check_stmt_range = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
 let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), sid: StmtId)
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> Option(HirStmtId)
 {
+  if deref(c).failed {
+    return Option(HirStmtId)::none();
+  };
   let st: Stmt = ast.stmts.get(sid.idx as u64);
   let ssp: Span = ast.stmt_spans.get(sid.idx as u64);
   let hs: HirStmtId = HirStmtId { idx: 0 };
@@ -6297,8 +6361,8 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
       let val: HirExprId = check_expr_as(ast, text, c, asg.val, Option(TypeId)::some(tt));
       let vt: TypeId = expr_ty(c, val);
       if assign_compat(c, tt, vt) == false {
-        diag::emit_span("sema", "AssignTypeMismatch", text, ssp.start as u64);
-        return Option(HirStmtId)::some(fail_stmt(SemaErr::TypeMismatch(ssp)));
+        sema_note(c, "AssignTypeMismatch");
+        return Option(HirStmtId)::some(fail_stmt(c, SemaErr::TypeMismatch(ssp)));
       }
       hs = HirModule::add_stmt(mut_of(deref(c).hir), HirStmt::Assign { HirAssign { target: target, val: val } });
     },
@@ -6328,7 +6392,8 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
     Break(bs) => {
       let blabel: Option(Span) = bs.label;
       let bval: Option(ExprId) = bs.val;
-      if (match blabel { Some(_) => false, None => true }) {
+      let no_label: bool = match blabel { Some(_) => false, None => true };
+      if no_label {
         match bval {
           Some(be) => {
             let bex: Expr = ast.exprs.get(be.idx as u64);
@@ -6350,8 +6415,8 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
       };
       let depth: i64 = find_loop_depth(c, text, blabel);
       if depth < 0 {
-        diag::emit_span("sema", "BadLoopBreak", text, ssp.start as u64);
-        return Option(HirStmtId)::some(fail_stmt(SemaErr::BadLoopBreak(ssp)));
+        sema_note(c, "BadLoopBreak");
+        return Option(HirStmtId)::some(fail_stmt(c, SemaErr::BadLoopBreak(ssp)));
       };
       let lk: LoopKind = loop_kind_at(c, depth as u32);
       let ores: Option(HirExprId) = Option(HirExprId)::none();
@@ -6368,17 +6433,17 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
       };
       if same_type(c, lk.result_ty, void_t()) {
         if has_val {
-          diag::emit_span("sema", "BreakVoidValue", text, ssp.start as u64);
-          return Option(HirStmtId)::some(fail_stmt(SemaErr::TypeMismatch(ssp)));
+          sema_note(c, "BreakVoidValue");
+          return Option(HirStmtId)::some(fail_stmt(c, SemaErr::TypeMismatch(ssp)));
         }
       } else {
         if has_val == false {
-          diag::emit_span("sema", "BreakNeedsValue", text, ssp.start as u64);
-          return Option(HirStmtId)::some(fail_stmt(SemaErr::TypeMismatch(ssp)));
+          sema_note(c, "BreakNeedsValue");
+          return Option(HirStmtId)::some(fail_stmt(c, SemaErr::TypeMismatch(ssp)));
         };
         if same_type(c, lk.result_ty, vt) == false {
-          diag::emit_span("sema", "BreakTypeMismatch", text, ssp.start as u64);
-          return Option(HirStmtId)::some(fail_stmt(SemaErr::TypeMismatch(ssp)));
+          sema_note(c, "BreakTypeMismatch");
+          return Option(HirStmtId)::some(fail_stmt(c, SemaErr::TypeMismatch(ssp)));
         }
       };
       let item: HirBreak = HirBreak { depth: depth as u32, val: ores };
@@ -6387,15 +6452,15 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
     Continue(cs) => {
       let depth: i64 = find_loop_depth(c, text, cs.label);
       if depth < 0 {
-        diag::emit_span("sema", "BadLoopBreak", text, ssp.start as u64);
-        return Option(HirStmtId)::some(fail_stmt(SemaErr::BadLoopBreak(ssp)));
+        sema_note(c, "BadLoopBreak");
+        return Option(HirStmtId)::some(fail_stmt(c, SemaErr::BadLoopBreak(ssp)));
       };
       let lk: LoopKind = loop_kind_at(c, depth as u32);
       let nargs: u64 = cs.args.len as u64;
       if nargs > 0 {
         if nargs != (lk.param_len as u64) {
-          diag::emit_span("sema", "ContinueArityMismatch", text, ssp.start as u64);
-          return Option(HirStmtId)::some(fail_stmt(SemaErr::ArityMismatch(ssp)));
+          sema_note(c, "ContinueArityMismatch");
+          return Option(HirStmtId)::some(fail_stmt(c, SemaErr::ArityMismatch(ssp)));
         }
       };
       let abase: u64 = deref(c).arg_buf.len();
@@ -6406,8 +6471,8 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
         let ah: HirExprId = check_expr_as(ast, text, c, ae, Option(TypeId)::some(pty));
         let at: TypeId = expr_ty(c, ah);
         if same_type(c, pty, at) == false {
-          diag::emit_span("sema", "ContinueTypeMismatch", text, ssp.start as u64);
-          return Option(HirStmtId)::some(fail_stmt(SemaErr::TypeMismatch(ssp)));
+          sema_note(c, "ContinueTypeMismatch");
+          return Option(HirStmtId)::some(fail_stmt(c, SemaErr::TypeMismatch(ssp)));
         };
         deref(c).arg_buf.push(ah);
         ai = ai + 1;
@@ -6450,16 +6515,16 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
               None => false
             };
             if has_tail {
-              diag::emit_span("sema", "CtBlockTail", text, ssp.start as u64);
-              return Option(HirStmtId)::some(fail_stmt(SemaErr::Unsupported(ssp)));
+              sema_note(c, "CtBlockTail");
+              return Option(HirStmtId)::some(fail_stmt(c, SemaErr::Unsupported(ssp)));
             };
             Scope::push_scope(mut_of(deref(c).locals));
             check_stmt_range(ast, text, c, bb.stmts);
             Scope::pop_scope(mut_of(deref(c).locals));
           },
           _ => {
-            diag::emit_span("sema", "CtBlockExpected", text, ssp.start as u64);
-            return Option(HirStmtId)::some(fail_stmt(SemaErr::Unsupported(ssp)));
+            sema_note(c, "CtBlockExpected");
+            return Option(HirStmtId)::some(fail_stmt(c, SemaErr::Unsupported(ssp)));
           },
         };
       };
@@ -6537,8 +6602,8 @@ let check_field_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
             hid = const_expr(ast, text, c, cidx, sp);
           },
           _ => {
-            diag::emit_span("sema", "ModFieldTypeMismatch", text, sp.start as u64);
-            hid = fail_at(SemaErr::TypeMismatch(sp));
+            sema_note(c, "ModFieldTypeMismatch");
+            hid = fail_at(c, SemaErr::TypeMismatch(sp));
           },
         };
       },
@@ -6562,16 +6627,15 @@ let check_field_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
       let idx: u32 = match si {
         Some(v) => v,
         None => {
-          diag::emit_span("sema", "StructLitNotStruct", text, sp.start as u64);
-          return fail_at(SemaErr::TypeMismatch(sp));
+          sema_note(c, "StructLitNotStruct");
+          return fail_at(c, SemaErr::TypeMismatch(sp));
         },
       };
       let found: Option(u32) = HirModule::find_field(ref_of(deref(c).hir), idx, fname);
       let abs: u32 = match found {
         Some(v) => v,
         None => {
-          diag::emit_span("sema", "UnknownField", text, sp.start as u64);
-          return fail_at(SemaErr::UnknownField(sp));
+          return fail_at(c, SemaErr::UnknownField(sp));
         },
       };
       let info: FieldInfo = HirModule::field_at(ref_of(deref(c).hir), abs);
@@ -6585,6 +6649,9 @@ let check_field_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
 let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId, want: Option(TypeId))
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> HirExprId
 {
+  if deref(c).failed {
+    return HirExprId { idx: 0 };
+  };
   let ex: Expr = ast.exprs.get(e.idx as u64);
   let sp: Span = ast.expr_spans.get(e.idx as u64);
   let hid: HirExprId = HirExprId { idx: 0 };
@@ -6599,10 +6666,10 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
           let parsed: Option(i64) = parse_i64(Span::slice(sp, text));
           match parsed {
             Some(v) => {
-              hid = mk(c, HirExprKind::IntConst { v }, tid, sp);
+              hid = mk(c, HirExprKind::IntConst(v), tid, sp);
             },
             None => {
-              hid = fail_at(SemaErr::TypeMismatch(sp));
+              hid = fail_at(c, SemaErr::TypeMismatch(sp));
             },
           };
         },
@@ -6652,7 +6719,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
             }
           };
           if bad {
-            hid = fail_at(SemaErr::Unsupported(sp));
+            hid = fail_at(c, SemaErr::Unsupported(sp));
           } else {
             buf.push(0);
             let slen: u64 = buf.len() - 1;
@@ -6669,8 +6736,8 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
           }
         },
         _ => {
-          diag::emit_span("sema", "LitUnsupported", text, sp.start as u64);
-          hid = fail_at(SemaErr::Unsupported(sp));
+          sema_note(c, "LitUnsupported");
+          hid = fail_at(c, SemaErr::Unsupported(sp));
         },
       };
     },
@@ -6692,7 +6759,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
               hid = const_expr(ast, text, c, cidx, sp);
             },
             _ => {
-              hid = fail_at(SemaErr::TypeMismatch(sp));
+              hid = fail_at(c, SemaErr::TypeMismatch(sp));
             },
           };
         },
@@ -6713,16 +6780,14 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
             };
             match bv {
               Int(v) => {
-                hid = mk(c, HirExprKind::IntConst { v: v as i64 }, tid_ct, sp);
+                hid = mk(c, HirExprKind::IntConst(v as i64), tid_ct, sp);
               },
               Field(_) => {
-                diag::emit_span("sema", "CtFieldBare", text, sp.start as u64);
-                hid = fail_at(SemaErr::Unsupported(sp));
+                hid = fail_at(c, SemaErr::Unsupported(sp));
               },
             };
           } else {
-            diag::emit_span("sema", "IdentUnknown", text, sp.start as u64);
-            hid = fail_at(SemaErr::UnknownIdent(sp));
+            hid = fail_at(c, SemaErr::UnknownIdent(sp));
           };
         },
       };
@@ -6736,11 +6801,10 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
       if is_enum {
         hid = match pv {
           Some(h) => h,
-          None => fail_at(SemaErr::Unsupported(sp)),
+          None => fail_at(c, SemaErr::Unsupported(sp)),
         };
       } else if r.len == 0 {
-        diag::emit_span("sema", "EmptyPath", text, sp.start as u64);
-        hid = fail_at(SemaErr::Unsupported(sp));
+        hid = fail_at(c, SemaErr::Unsupported(sp));
       } else {
         let found: Option(SymEntry) = resolve_path_sym(ast, text, c, r);
         match found {
@@ -6758,14 +6822,13 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
                 hid = const_expr(ast, text, c, cidx, sp);
               },
               _ => {
-                diag::emit_span("sema", "ModFieldTypeMismatch", text, sp.start as u64);
-                hid = fail_at(SemaErr::TypeMismatch(sp));
+                sema_note(c, "ModFieldTypeMismatch");
+                hid = fail_at(c, SemaErr::TypeMismatch(sp));
               },
             };
           },
           None => {
-            diag::emit_span("sema", "UnknownIdentPath", text, sp.start as u64);
-            hid = fail_at(SemaErr::UnknownIdent(sp));
+            hid = fail_at(c, SemaErr::UnknownIdent(sp));
           },
         };
       }
@@ -6779,7 +6842,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
           if same_type(c, it, c.bool_tid) {
             hid = mk(c, k, c.bool_tid, sp);
           } else {
-            hid = fail_at(SemaErr::TypeMismatch(sp));
+            hid = fail_at(c, SemaErr::TypeMismatch(sp));
           }
         },
         _ => {
@@ -6838,8 +6901,8 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         } else if same_type(c, lt, rt) {
           hid = mk(c, k, lt, sp);
         } else {
-          diag::emit_span("sema", "BinTypeMismatch", text, sp.start as u64);
-          hid = fail_at(SemaErr::TypeMismatch(sp));
+          sema_note(c, "BinTypeMismatch");
+          hid = fail_at(c, SemaErr::TypeMismatch(sp));
         }
       }
     },
@@ -6868,8 +6931,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         None => false
       };
       if has_name == false {
-        diag::emit_span("sema", "SpliceName", text, sp.start as u64);
-        return fail_at(SemaErr::Unsupported(sp));
+        return fail_at(c, SemaErr::Unsupported(sp));
       };
       let fname: Slice(u8) = match name {
         Some(v) => v,
@@ -6879,24 +6941,23 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
       let idx: u32 = match si {
         Some(v) => v,
         None => {
-          diag::emit_span("sema", "StructLitNotStruct", text, sp.start as u64);
-          return fail_at(SemaErr::TypeMismatch(sp));
+          sema_note(c, "StructLitNotStruct");
+          return fail_at(c, SemaErr::TypeMismatch(sp));
         },
       };
       let found: Option(u32) = HirModule::find_field(ref_of(deref(c).hir), idx, fname);
       let abs: u32 = match found {
         Some(v) => v,
         None => {
-          diag::emit_span("sema", "UnknownField", text, sp.start as u64);
-          return fail_at(SemaErr::UnknownField(sp));
+          return fail_at(c, SemaErr::UnknownField(sp));
         },
       };
       let info: FieldInfo = HirModule::field_at(ref_of(deref(c).hir), abs);
       hid = mk(c, HirExprKind::Field { HirField { base: base, struct_idx: idx, field: abs } }, info.ty, sp);
     },
     Range(r) => {
-      diag::emit_span("sema", "RangeOutsideComptimeFor", text, sp.start as u64);
-      hid = fail_at(SemaErr::Unsupported(sp));
+      sema_note(c, "RangeOutsideComptimeFor");
+      hid = fail_at(c, SemaErr::Unsupported(sp));
     },
     Call(call) => {
       let enum_pre: Option(HirExprId) = enum_call_expr(ast, text, c, call, sp);
@@ -6915,7 +6976,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
       if handled {
         hid = match pre {
           Some(h) => h,
-          None => fail_at(SemaErr::Unsupported(sp)),
+          None => fail_at(c, SemaErr::Unsupported(sp)),
         };
       } else {
         let ce_u: Expr = ast.exprs.get(call.callee.idx as u64);
@@ -6963,13 +7024,13 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
               while ei_u < (eff_rng_u.len as u64) {
                 let eidx_u: u32 = deref(c).fn_effs.get((eff_rng_u.start as u64) + ei_u);
                 if eff_allowed(c, eidx_u) == false {
-                  return fail_at(SemaErr::UnhandledEffect(sp));
+                  return fail_at(c, SemaErr::UnhandledEffect(sp));
                 }
                 ei_u = ei_u + 1;
               };
               let f_u: HirFn = HirModule::fn_at(ref_of(deref(c).hir), uf_fid);
               if ((call.args.len as u64) + 1) != (f_u.params.len as u64) {
-                return fail_at(SemaErr::ArityMismatch(sp));
+                return fail_at(c, SemaErr::ArityMismatch(sp));
               }
               let p0_u: HirParam = HirModule::param_at(ref_of(deref(c).hir), f_u.params.start);
               let p0_ht: HirType = HirModule::type_at(ref_of(deref(c).hir), p0_u.ty);
@@ -7032,12 +7093,11 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         None => {},
       };
       if has_e == false {
-        diag::emit_span("sema", "PerformUnknown", text, sp.start as u64);
-        return fail_at(SemaErr::UnknownIdent(sp));
+        return fail_at(c, SemaErr::UnknownIdent(sp));
       }
       let ed: EffectDefInfo = deref(c).effects.get(eidx as u64);
       if eff_allowed(c, eidx) == false {
-        return fail_at(SemaErr::UnhandledEffect(sp));
+        return fail_at(c, SemaErr::UnhandledEffect(sp));
       }
       let op_name: Slice(u8) = Span::slice(pe.op_name, text);
       let op_opt: Option(u32) = find_effect_op(ast, text, c, eidx, op_name);
@@ -7048,16 +7108,15 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         None => {},
       };
       if has_op == false {
-        diag::emit_span("sema", "PerformUnknownOp", text, pe.op_name.start as u64);
-        return fail_at(SemaErr::UnknownIdent(pe.op_name));
+        return fail_at(c, SemaErr::UnknownIdent(pe.op_name));
       }
       let eop: EffectOp = ast.effect_ops.get((ed.ops.start as u64) + (op_idx as u64));
       if (pe.args.len as u64) != (eop.params.len as u64) {
-        return fail_at(SemaErr::ArityMismatch(sp));
+        return fail_at(c, SemaErr::ArityMismatch(sp));
       }
       if ed.has_tp {
         Scope::push_scope(mut_of(deref(c).type_params));
-        Scope::define(mut_of(deref(c).type_params), ed.tp_name, SymKind::BuiltinTy { ed.tp_tid }, sp);
+        Scope::define(mut_of(deref(c).type_params), ed.tp_name, SymKind::BuiltinTy(ed.tp_tid), sp);
       }
       let had_cm_pf: bool = match deref(c).cur_mod { Some(_) => true, None => false };
       let prev_cm_pf: u32 = match deref(c).cur_mod { Some(v) => v, None => 0 as u32 };
@@ -7160,8 +7219,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
       }
       if has_first_e == false {
         deref(c).handled_effs.truncate(hbase);
-        diag::emit_span("sema", "PerformUnknown", text, sp.start as u64);
-        return fail_at(SemaErr::UnknownIdent(sp));
+        return fail_at(c, SemaErr::UnknownIdent(sp));
       }
       let eidx: u32 = first_eidx;
       let ed: EffectDefInfo = deref(c).effects.get(eidx as u64);
@@ -7217,8 +7275,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
             None => {},
           };
           if op_ok == false {
-            diag::emit_span("sema", "HandleUnknownOp", text, ha.op_name.start as u64);
-            return fail_at(SemaErr::UnknownIdent(ha.op_name));
+            return fail_at(c, SemaErr::UnknownIdent(ha.op_name));
           }
           let has_bname: bool = match ha.bind_name { Some(_) => true, None => false };
           let eop: EffectOp = ast.effect_ops.get((arm_ed.ops.start as u64) + (op_idx as u64));
@@ -7226,7 +7283,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
             let op_p: Param = ast.params.get(eop.params.start as u64);
             if arm_ed.has_tp {
               Scope::push_scope(mut_of(deref(c).type_params));
-              Scope::define(mut_of(deref(c).type_params), arm_ed.tp_name, SymKind::BuiltinTy { arm_ed.tp_tid }, sp);
+              Scope::define(mut_of(deref(c).type_params), arm_ed.tp_name, SymKind::BuiltinTy(arm_ed.tp_tid), sp);
             }
             let had_cm_bt: bool = match deref(c).cur_mod { Some(_) => true, None => false };
             let prev_cm_bt: u32 = match deref(c).cur_mod { Some(v) => v, None => 0 as u32 };
@@ -7255,10 +7312,11 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
           },
           None => {},
         };
-        let arm_want: Option(TypeId) = want;
-        if has_res_ty {
-          arm_want = Option(TypeId)::some(res_ty);
-        }
+        let arm_want: Option(TypeId) = if has_res_ty {
+          Option(TypeId)::some(res_ty)
+        } else {
+          want
+        };
         let arm_hid: HirExprId = check_expr_as(ast, text, c, ha.body, arm_want);
         if has_res_ty == false {
           res_ty = expr_ty(c, arm_hid);
@@ -7350,7 +7408,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         let vi: u64 = 0;
         while vi < wl {
           if same_type(c, expr_ty(c, hb.get(vi)), ety) == false {
-            return fail_at(SemaErr::TypeMismatch(sp));
+            return fail_at(c, SemaErr::TypeMismatch(sp));
           }
           vi = vi + 1;
         };
@@ -7394,16 +7452,27 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
             let eh: HirExprId = check_expr_as(ast, text, c, ee, Option(TypeId)::some(tt));
             let et: TypeId = expr_ty(c, eh);
             if same_type(c, tt, et) == false {
-              diag::emit_span("sema", "IfTypeMismatch", text, sp.start as u64);
-              return fail_at(SemaErr::TypeMismatch(sp));
+              let has_w: bool = match want { Some(_) => true, None => false };
+              if (has_w == false) and (deref(c).failed == false) {
+                let then2: HirExprId = check_expr_as(ast, text, c, ifx.then_block, Option(TypeId)::some(et));
+                let tt2: TypeId = expr_ty(c, then2);
+                if (deref(c).failed == false) and same_type(c, tt2, et) {
+                  then_id = then2;
+                  tt = tt2;
+                }
+              }
+            }
+            if same_type(c, tt, et) == false {
+              sema_note(c, "IfTypeMismatch");
+              return fail_at(c, SemaErr::TypeMismatch(sp));
             }
             alt = Option(HirExprId)::some(eh);
             rty = tt;
           },
           None => {
             if same_type(c, tt, void_t()) == false {
-              diag::emit_span("sema", "IfVoidMismatch", text, sp.start as u64);
-              return fail_at(SemaErr::TypeMismatch(sp));
+              sema_note(c, "IfVoidMismatch");
+              return fail_at(c, SemaErr::TypeMismatch(sp));
             }
           },
         };
@@ -7447,7 +7516,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
       if is_enum {
         hid = match epv {
           Some(h) => h,
-          None => fail_at(SemaErr::Unsupported(sp)),
+          None => fail_at(c, SemaErr::Unsupported(sp)),
         };
       } else {
         let tid: TypeId = resolve_type(ast, text, c, sl.ty, sp);
@@ -7455,8 +7524,8 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         let idx: u32 = match si {
           Some(v) => v,
           None => {
-            diag::emit_span("sema", "StructLitNotStruct", text, sp.start as u64);
-            return fail_at(SemaErr::TypeMismatch(sp));
+            sema_note(c, "StructLitNotStruct");
+            return fail_at(c, SemaErr::TypeMismatch(sp));
           },
         };
         let ibase: u64 = deref(c).init_buf.len();
@@ -7469,8 +7538,7 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
             Some(v) => v,
             None => {
               deref(c).init_buf.truncate(ibase);
-              diag::emit_span("sema", "UnknownFieldLit", text, fi.span.start as u64);
-              return fail_at(SemaErr::UnknownField(fi.span));
+              return fail_at(c, SemaErr::UnknownField(fi.span));
             },
           };
           let info: FieldInfo = HirModule::field_at(ref_of(deref(c).hir), abs);
@@ -7512,8 +7580,8 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
         let init: HirExprId = check_expr_as(ast, text, c, lp.init, Option(TypeId)::some(pty));
         let ity: TypeId = expr_ty(c, init);
         if same_type(c, pty, ity) == false {
-          diag::emit_span("sema", "LoopParamTypeMismatch", text, lp.span.start as u64);
-          return fail_at(SemaErr::TypeMismatch(lp.span));
+          sema_note(c, "LoopParamTypeMismatch");
+          return fail_at(c, SemaErr::TypeMismatch(lp.span));
         };
         let pname: Slice(u8) = Span::slice(lp.name, text);
         let lid: HirLocalId = HirModule::add_local(mut_of(deref(c).hir), HirLocal { name: pname, ty: pty });
@@ -7550,8 +7618,8 @@ let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e:
       hid = mk(c, HirExprKind::Loop { hlid }, rty, sp);
     },
     _ => {
-      diag::emit_span("sema", "UnsupportedExpr", text, sp.start as u64);
-      hid = fail_at(SemaErr::Unsupported(sp));
+      sema_note(c, "UnsupportedExpr");
+      hid = fail_at(c, SemaErr::Unsupported(sp));
     },
   };
   return hid;
@@ -7639,7 +7707,7 @@ let check_deferred_mod_inst = func(ast: Ref(AstModule()), text: Slice(u8), c: Mu
     let p: Param = ast.params.get((gfe.params.start as u64) + bi);
     let pname: Slice(u8) = Span::slice(p.name, text);
     let btid: TypeId = deref(c).generic_type_args.get((inst.args_start as u64) + bi);
-    Scope::define(mut_of(deref(c).type_params), pname, SymKind::BuiltinTy { btid }, p.span);
+    Scope::define(mut_of(deref(c).type_params), pname, SymKind::BuiltinTy(btid), p.span);
     bi = bi + 1;
   };
   let has_dm: bool = match gf.def_mod { Some(_) => true, None => false };
@@ -7705,6 +7773,9 @@ let check_deferred_mod_inst = func(ast: Ref(AstModule()), text: Slice(u8), c: Mu
 let ensure_fn_checked = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fidx: u32)
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail }
 {
+  if deref(c).failed {
+    return;
+  };
   let done: bool = deref(c).fn_checked.get(fidx as u64);
   let had_cm_e: bool = match deref(c).cur_mod { Some(_) => true, None => false };
   let prev_cm_e: u32 = match deref(c).cur_mod { Some(v) => v, None => 0 as u32 };
@@ -7944,15 +8015,22 @@ let ensure_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cid
           let v: u64 = 0;
           if is_agg == false {
             v = eval_hir_u64(ref_of(deref(c).hir), init, ity, sp)!;
+          } else {
+            ensure_type_laid_out(ast, text, c, ity);
+            let gname: Slice(u8) = Span::slice(ld.name, text);
+            let gidx: u32 = HirModule::add_global(mut_of(deref(c).hir), HirGlobal { name: gname, size: type_size(c, ity) })!;
+            v = gidx as u64;
           }
           let out: Mut(ConstDecl) = deref(c).consts.get_mut(cidx as u64);
           out.ty = ity;
           out.val = v;
           out.evaluated = true;
+          out.is_global = is_agg;
         }
       },
       _ => {
-        diag::emit_span("sema", "Unsupported", text, sp.start as u64);
+        sema_note(c, "Unsupported");
+        report_sema_err(c, SemaErr::Unsupported(sp), deref(c).pending_detail);
         perform SemaFail::fail(SemaErr::Unsupported(sp));
       },
     };
@@ -7992,7 +8070,7 @@ let apply_uses_and_aliases = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut
           None => {},
         };
         if has_mid == false {
-          diag::emit_span("sema", "UnknownIdent", text, tsp.start as u64);
+          report_sema_err(c, SemaErr::UnknownIdent(tsp), deref(c).pending_detail);
           perform SemaFail::fail(SemaErr::UnknownIdent(tsp));
         } else {
           if u.is_open {
@@ -8020,7 +8098,7 @@ let apply_uses_and_aliases = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut
               None => {},
             };
             if mem_ok == false {
-              diag::emit_span("sema", "UnknownIdent", text, nsp.start as u64);
+              report_sema_err(c, SemaErr::UnknownIdent(nsp), deref(c).pending_detail);
               perform SemaFail::fail(SemaErr::UnknownIdent(nsp));
             }
             nj = nj + 1;
@@ -8050,12 +8128,29 @@ let run = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
   eval_all_consts(ast, text, c)!;
 };
 
+pub let check_module_with_target = func(ast: Ref(AstModule()), text: Slice(u8), target_os: u64)
+  ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> HirModule
+{
+  let c0: Ctx = new_ctx(text);
+  let c: Mut(Ctx) = mut_of(c0);
+  deref(c).target_os = target_os;
+  let ok: bool = handle run(ast, text, c) with {
+    return(_) => true,
+    fail(e) => {
+      report_sema_err(c, e, deref(c).pending_detail);
+      false
+    },
+  };
+  if (ok == false) or deref(c).failed {
+    deref(c).hir.failed = true;
+    perform SemaFail::fail(deref(c).first_err);
+  }
+  let res: HirModule = HirModule::take(mut_of(deref(c).hir));
+  return reloc(res);
+};
+
 pub let check_module = func(ast: Ref(AstModule()), text: Slice(u8))
   ?{ al: Allocator = SystemAlloc } !{ OomErr, SemaFail } -> HirModule
 {
-  let c0: Ctx = new_ctx();
-  let c: Mut(Ctx) = mut_of(c0);
-  run(ast, text, c)!;
-  let res: HirModule = HirModule::take(mut_of(deref(c).hir));
-  return reloc(res);
+  return check_module_with_target(ast, text, default_os())!;
 };

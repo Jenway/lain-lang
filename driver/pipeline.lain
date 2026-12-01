@@ -1,6 +1,7 @@
 let diag = import("std::diag");
 let io = import("std::io");
-use import("std::io")::{ SliceCursor, StdoutSink };
+let os = import("std::os");
+use import("std::io")::{ Sink, SliceCursor, StdoutSink };
 use import("std::mem")::{ SystemAlloc, SystemHandle, OomErr };
 use import("frontend::syntax::span")::{ SourceId };
 use import("frontend::syntax::raw_ast")::{ RawAst, SyntaxFail };
@@ -11,7 +12,8 @@ use import("frontend::expand::expand")::{ expand };
 use import("frontend::ast::model")::{ AstModule };
 use import("frontend::ast::parser")::{ parse, ParseFail, ParseErr };
 use import("frontend::sema::hir")::{ HirModule, SemaFail, SemaErr };
-use import("frontend::sema::types")::{ check_module, sema_err_pos };
+use import("frontend::sema::target")::{ default_os, OS_PORTABLE_C99 };
+use import("frontend::sema::types")::{ check_module, check_module_with_target };
 use import("frontend::lower::emit")::{ lower_module, LowerFail, lower_err_kind, lower_err_pos };
 use import("kernel::ir::model")::{ IrModule, Proc };
 use import("kernel::ir::verify")::{ verify_module, VerifyErr, verify_err_kind };
@@ -21,9 +23,24 @@ use import("kernel::vm::engine")::{ SliceOutcome };
 use import("kernel::vm::sched")::{ Limits, Sched };
 let c99 = import("kernel::backend::c99");
 let cli = import("std::cli");
+let trace = import("std::trace");
 let loader = import("driver::loader");
 let syntax_macros = import("driver::syntax_macros");
 use import("driver::macros")::{ expand_with_macros };
+
+let OutFileState = struct { fp: Mut(u8) };
+let out_file_state: OutFileState = OutFileState { };
+
+let FileSink: Sink = module {
+  pub let write = func(s: Slice(u8)) -> () {
+    let st: Mut(OutFileState) = mut_of(out_file_state);
+    if is_null(deref(st).fp) == false {
+      if s.len > 0 {
+        let _w: u64 = os::c_fwrite(s.ptr, 1, s.len, deref(st).fp) as u64;
+      }
+    }
+  };
+};
 
 pub {
   let RunResult = struct {
@@ -35,9 +52,13 @@ pub {
 
 let do_verify_opt = func(ir: Mut(IrModule)) !{ OomErr, VerifyErr } -> u64 {
   if cli::has_flag("--skip-verify") == false {
+    let tv0: u64 = trace::span_begin();
     verify_module(ir);
+    let _tve: u64 = trace::span_end("verify", "compiler", tv0, 0);
   };
+  let to0: u64 = trace::span_begin();
   optimize_module(ir);
+  let _toe: u64 = trace::span_end("opt", "compiler", to0, 0);
   return 0;
 };
 
@@ -100,7 +121,9 @@ let run_sched_only = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut
 };
 
 let run_after_lower = func(hir: Ref(HirModule), entry: Slice(u8)) !{ OomErr, LowerFail } -> RunResult {
+  let tl0: u64 = trace::span_begin();
   let ir: IrModule = lower_module(hir);
+  let _tle: u64 = trace::span_end("lower", "compiler", tl0, 0);
   let vrc: u64 = run_verify_opt(mut_of(ir));
   let res: RunResult = RunResult { ok: false, stage: 6, value: vrc };
   if vrc == 0 {
@@ -138,26 +161,40 @@ let sema_err_code = func(e: SemaErr) -> u64 {
   };
 };
 
+let run_sema_result = func(hir: Ref(HirModule), text: Slice(u8), entry: Slice(u8)) -> RunResult {
+  if deref(hir).failed {
+    return RunResult { ok: false, stage: 4, value: 1 };
+  }
+  return run_lower_clean(hir, text, entry);
+};
+
 let run_sema_clean = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) -> RunResult {
+  let sm0: u64 = trace::span_begin();
   return handle check_module(ast, text) with {
-    return(hir) => run_lower_clean(ref_of(hir), text, entry),
+    return(hir) => {
+      let _sme: u64 = trace::span_end("sema", "compiler", sm0, 0);
+      run_sema_result(ref_of(hir), text, entry)
+    },
     oom(_) => {
+      let _sme2: u64 = trace::span_end("sema", "compiler", sm0, 0);
       diag::emit_msg("sema", "Out of memory during semantic analysis");
       RunResult { ok: false, stage: 4, value: 1 }
     },
     fail(e) => {
+      let _sme3: u64 = trace::span_end("sema", "compiler", sm0, 0);
       let code: u64 = sema_err_code(e);
       if code == 99999 {
         diag::emit_msg("sema", "Unknown or unmapped SemaErr variant");
       }
-      diag::emit_site(text, sema_err_pos(e));
       RunResult { ok: false, stage: 4, value: code }
     }
   };
 };
 
 let run_after_parse = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8)) !{ OomErr, ParseFail } -> RunResult {
+  let tp0: u64 = trace::span_begin();
   let ast: AstModule() = parse(expanded, text, al)!;
+  let _tpe: u64 = trace::span_end("parse", "compiler", tp0, 0);
   return run_sema_clean(ref_of(ast), text, entry);
 };
 
@@ -182,7 +219,9 @@ let run_parse_clean = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemH
 
 let run_after_expand = func(raw: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8)) !{ OomErr, SyntaxFail, ExpandFail } -> RunResult {
   let _senv: SyntaxEnv = SyntaxEnv::new();
+  let te0: u64 = trace::span_begin();
   let expanded: RawAst() = expand_with_macros(raw, text, al);
+  let _tee: u64 = trace::span_end("expand", "compiler", te0, 0);
   return run_parse_clean(ref_of(expanded), text, al, entry);
 };
 
@@ -198,41 +237,79 @@ let run_after_read = func(text: Slice(u8), entry: Slice(u8)) !{ OomErr, SyntaxFa
   let effective: Slice(u8) = text;
   let load_ok: bool = true;
   if loader::has_import(text) {
+    let tl: u64 = trace::span_begin();
     load_ok = loader::bundle_to_slice(text, mut_of(effective));
+    let _tle: u64 = trace::span_end("loader", "compiler", tl, 0);
   }
   if load_ok == false {
     diag::emit_msg("loader", "Failed to load or bundle import");
     return RunResult { ok: false, stage: 1, value: 3 };
   }
+  let tr: u64 = trace::span_begin();
   let rewritten: Slice(u8) = syntax_macros::rewrite(effective)!;
+  let _tre: u64 = trace::span_end("syntax_macros", "compiler", tr, 0);
   let src: SourceId = SourceId { idx: 0 };
   let cur: SliceCursor = SliceCursor::new(rewritten);
   let al: SystemHandle = SystemAlloc::new();
+  let td: u64 = trace::span_begin();
   let raw: RawAst() = read(src, mut_of(cur), al);
+  let _tde: u64 = trace::span_end("read", "compiler", td, 0);
   return run_expand_clean(ref_of(raw), rewritten, al, entry);
 };
 
-let emit_c99_clean = func(ir: Ref(IrModule), entry: Slice(u8)) -> bool {
-  return handle c99::emit_module(ir, entry) ?{ out: StdoutSink } with {
-    return(v) => v,
+let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+  let portable: bool = (target_os == OS_PORTABLE_C99());
+  if out_path.len > 0 {
+    let fp: Mut(u8) = os::open_file(out_path, "wb");
+    if is_null(fp) {
+      diag::emit_msg("c99", "Failed to open output file");
+      return false;
+    }
+    let st: Mut(OutFileState) = mut_of(out_file_state);
+    deref(st).fp = fp;
+    let ce0: u64 = trace::span_begin();
+    let ok: bool = handle c99::emit_module_for_target(ir, entry, portable) ?{ out: FileSink } with {
+      return(v) => {
+        let _cee: u64 = trace::span_end("c99_emit", "compiler", ce0, 0);
+        v
+      },
+      oom(_) => {
+        let _cee2: u64 = trace::span_end("c99_emit", "compiler", ce0, 0);
+        diag::emit_msg("c99", "Out of memory during C99 emission");
+        false
+      }
+    };
+    let _cl: c_int = os::c_fclose(fp);
+    deref(st).fp = null_ref(Mut(u8));
+    return ok;
+  }
+  let cs0: u64 = trace::span_begin();
+  return handle c99::emit_module_for_target(ir, entry, portable) ?{ out: StdoutSink } with {
+    return(v) => {
+      let _cse: u64 = trace::span_end("c99_emit", "compiler", cs0, 0);
+      v
+    },
     oom(_) => {
+      let _cse2: u64 = trace::span_end("c99_emit", "compiler", cs0, 0);
       diag::emit_msg("c99", "Out of memory during C99 emission");
       false
     }
   };
 };
 
-let c99_after_lower = func(hir: Ref(HirModule), entry: Slice(u8)) !{ OomErr, LowerFail } -> bool {
+let c99_after_lower = func(hir: Ref(HirModule), entry: Slice(u8), out_path: Slice(u8), target_os: u64) !{ OomErr, LowerFail } -> bool {
   let ok: bool = false;
+  let cl0: u64 = trace::span_begin();
   let ir: IrModule = lower_module(hir);
+  let _cle: u64 = trace::span_end("lower", "compiler", cl0, 0);
   if run_verify_opt(mut_of(ir)) == 0 {
-    ok = emit_c99_clean(ref_of(ir), entry);
+    ok = emit_c99_with_target(ref_of(ir), entry, out_path, target_os);
   }
   return ok;
 };
 
-let c99_lower_clean = func(hir: Ref(HirModule), text: Slice(u8), entry: Slice(u8)) -> bool {
-  return handle c99_after_lower(hir, entry) with {
+let c99_lower_clean = func(hir: Ref(HirModule), text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+  return handle c99_after_lower(hir, entry, out_path, target_os) with {
     return(v) => v,
     oom(_) => {
       diag::emit_msg("lower", "Out of memory during lowering");
@@ -245,29 +322,41 @@ let c99_lower_clean = func(hir: Ref(HirModule), text: Slice(u8), entry: Slice(u8
   };
 };
 
-let c99_after_sema = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) !{ OomErr, SemaFail } -> bool {
-  let hir: HirModule = check_module(ast, text)!;
-  return c99_lower_clean(ref_of(hir), text, entry);
+let c99_after_sema = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) !{ OomErr, SemaFail } -> bool {
+  let csm0: u64 = trace::span_begin();
+  let hir: HirModule = check_module_with_target(ast, text, target_os)!;
+  let _csme: u64 = trace::span_end("sema", "compiler", csm0, 0);
+  if hir.failed {
+    return false;
+  }
+  return c99_lower_clean(ref_of(hir), text, entry, out_path, target_os);
 };
 
-let c99_sema_clean = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8)) -> bool {
-  return handle c99_after_sema(ast, text, entry) with {
+let c99_sema_clean = func(ast: Ref(AstModule()), text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+  return handle c99_after_sema(ast, text, entry, out_path, target_os) with {
     return(v) => v,
     oom(_) => {
       diag::emit_msg("sema", "Out of memory during semantic analysis");
       false
     },
-    fail(_) => false
+    fail(e) => {
+      if sema_err_code(e) == 99999 {
+        diag::emit_msg("sema", "Unknown or unmapped SemaErr variant");
+      }
+      false
+    }
   };
 };
 
-let c99_after_parse = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8)) !{ OomErr, ParseFail } -> bool {
+let c99_after_parse = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8), out_path: Slice(u8), target_os: u64) !{ OomErr, ParseFail } -> bool {
+  let cp0: u64 = trace::span_begin();
   let ast: AstModule() = parse(expanded, text, al)!;
-  return c99_sema_clean(ref_of(ast), text, entry);
+  let _cpe: u64 = trace::span_end("parse", "compiler", cp0, 0);
+  return c99_sema_clean(ref_of(ast), text, entry, out_path, target_os);
 };
 
-let c99_parse_clean = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8)) -> bool {
-  return handle c99_after_parse(expanded, text, al, entry) with {
+let c99_parse_clean = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+  return handle c99_after_parse(expanded, text, al, entry, out_path, target_os) with {
     return(v) => v,
     oom(_) => {
       diag::emit_msg("parse", "Out of memory during parsing");
@@ -277,14 +366,16 @@ let c99_parse_clean = func(expanded: Ref(RawAst()), text: Slice(u8), al: SystemH
   };
 };
 
-let c99_after_expand = func(raw: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8)) !{ OomErr, SyntaxFail, ExpandFail } -> bool {
+let c99_after_expand = func(raw: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8), out_path: Slice(u8), target_os: u64) !{ OomErr, SyntaxFail, ExpandFail } -> bool {
   let _senv: SyntaxEnv = SyntaxEnv::new();
+  let cex0: u64 = trace::span_begin();
   let expanded: RawAst() = expand_with_macros(raw, text, al);
-  return c99_parse_clean(ref_of(expanded), text, al, entry);
+  let _cexe: u64 = trace::span_end("expand", "compiler", cex0, 0);
+  return c99_parse_clean(ref_of(expanded), text, al, entry, out_path, target_os);
 };
 
-let c99_expand_clean = func(raw: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8)) -> bool {
-  return handle c99_after_expand(raw, text, al, entry) with {
+let c99_expand_clean = func(raw: Ref(RawAst()), text: Slice(u8), al: SystemHandle, entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+  return handle c99_after_expand(raw, text, al, entry, out_path, target_os) with {
     return(v) => v,
     oom(_) => {
       diag::emit_msg("expand", "Out of memory during macro expansion");
@@ -294,22 +385,28 @@ let c99_expand_clean = func(raw: Ref(RawAst()), text: Slice(u8), al: SystemHandl
   };
 };
 
-let c99_after_read = func(text: Slice(u8), entry: Slice(u8)) !{ OomErr, SyntaxFail } -> bool {
+let c99_after_read = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) !{ OomErr, SyntaxFail } -> bool {
   let effective: Slice(u8) = text;
   let load_ok: bool = true;
   if loader::has_import(text) {
+    let cld0: u64 = trace::span_begin();
     load_ok = loader::bundle_to_slice(text, mut_of(effective));
+    let _clde: u64 = trace::span_end("loader", "compiler", cld0, 0);
   }
   if load_ok == false {
     diag::emit_msg("loader", "Failed to load or bundle import");
     return false;
   }
+  let crw0: u64 = trace::span_begin();
   let rewritten: Slice(u8) = syntax_macros::rewrite(effective)!;
+  let _crwe: u64 = trace::span_end("syntax_macros", "compiler", crw0, 0);
   let src: SourceId = SourceId { idx: 0 };
   let cur: SliceCursor = SliceCursor::new(rewritten);
   let al: SystemHandle = SystemAlloc::new();
+  let crd0: u64 = trace::span_begin();
   let raw: RawAst() = read(src, mut_of(cur), al);
-  return c99_expand_clean(ref_of(raw), rewritten, al, entry);
+  let _crde: u64 = trace::span_end("read", "compiler", crd0, 0);
+  return c99_expand_clean(ref_of(raw), rewritten, al, entry, out_path, target_os);
 };
 pub {
   let run_vm = func(text: Slice(u8), entry: Slice(u8)) -> RunResult {
@@ -320,11 +417,15 @@ pub {
     };
   };
 
-  let emit_c99_stdout = func(text: Slice(u8), entry: Slice(u8)) -> bool {
-    return handle c99_after_read(text, entry) with {
+  let emit_c99_with_opts = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+    return handle c99_after_read(text, entry, out_path, target_os) with {
       return(v) => v,
       oom(_) => false,
       fail(_) => false
     };
+  };
+
+  let emit_c99_stdout = func(text: Slice(u8), entry: Slice(u8)) -> bool {
+    return emit_c99_with_opts(text, entry, "", default_os());
   };
 };
