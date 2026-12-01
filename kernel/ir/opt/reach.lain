@@ -1,0 +1,159 @@
+use import("std::collections")::{ Vec };
+use import("std::str")::{ eq };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Op, Inst, DataSeg, Proc, IrModule };
+
+let find_proc_by_name = func(m: Ref(IrModule), name: Slice(u8)) -> i64 {
+  let i: u64 = 0;
+  let n: u64 = m.procs.len();
+  while i < n {
+    let p: Ref(Proc) = m.procs.get_ref(i);
+    if eq(p.name, name) {
+      return i as i64;
+    }
+    i = i + 1;
+  };
+  return -1 as i64;
+};
+
+pub let prune_unreachable = func(m: Mut(IrModule), entry: Slice(u8)) !{ OomErr } {
+  if entry.len == 0 {
+    return;
+  }
+  let entry_idx: i64 = find_proc_by_name(ref_of(deref(m)), entry);
+  if entry_idx < 0 {
+    return;
+  }
+  let nprocs: u64 = m.procs.len();
+  let ndatas: u64 = m.datas.len();
+  let proc_used: Vec(bool) = Vec(bool)::new();
+  let data_used: Vec(bool) = Vec(bool)::new();
+  let pi: u64 = 0;
+  while pi < nprocs {
+    proc_used.push(false);
+    pi = pi + 1;
+  };
+  let di: u64 = 0;
+  while di < ndatas {
+    data_used.push(false);
+    di = di + 1;
+  };
+
+  let work: Vec(u64) = Vec(u64)::new();
+  proc_used.set(entry_idx as u64, true);
+  work.push(entry_idx as u64);
+
+  let head: u64 = 0;
+  while head < work.len() {
+    let pid: u64 = work.get(head);
+    head = head + 1;
+    let p: Ref(Proc) = m.procs.get_ref(pid);
+    if p.is_extern == false {
+      let pc: u64 = 0;
+      let ninst: u64 = p.insts.len();
+      while pc < ninst {
+        let ins: Ref(Inst) = p.insts.get_ref(pc);
+        if ins.op == Op::Call {
+          if (ins.a < nprocs) and (proc_used.get(ins.a) == false) {
+            proc_used.set(ins.a, true);
+            work.push(ins.a);
+          }
+        } else if ins.op == Op::SymAddr {
+          if ins.aux == 1 {
+            if (ins.a < nprocs) and (proc_used.get(ins.a) == false) {
+              proc_used.set(ins.a, true);
+              work.push(ins.a);
+            }
+          } else {
+            if ins.a < ndatas {
+              data_used.set(ins.a, true);
+            }
+          }
+        }
+        pc = pc + 1;
+      };
+    }
+  };
+
+  let proc_remap: Vec(u64) = Vec(u64)::new();
+  let data_remap: Vec(u64) = Vec(u64)::new();
+  let new_procs: Vec(Proc) = Vec(Proc)::new();
+  let new_datas: Vec(DataSeg) = Vec(DataSeg)::new();
+
+  let old_procs: Vec(Proc) = m.procs.take();
+  let i: u64 = 0;
+  while i < nprocs {
+    let sp: Mut(Proc) = old_procs.get_mut(i);
+    if proc_used.get(i) {
+      let moved: Proc = Proc {
+        name: sp.name,
+        link_name: sp.link_name,
+        is_extern: sp.is_extern,
+        is_pure: sp.is_pure,
+        ret_ty: sp.ret_ty,
+        params: sp.params.take(),
+        insts: sp.insts.take(),
+        call_args: sp.call_args.take(),
+        axioms: sp.axioms.take(),
+        val_count: sp.val_count
+      };
+      proc_remap.push(new_procs.len());
+      new_procs.push(reloc(moved));
+    } else {
+      proc_remap.push(0);
+    }
+    i = i + 1;
+  };
+
+  let old_datas: Vec(DataSeg) = m.datas.take();
+  let j: u64 = 0;
+  while j < ndatas {
+    let sd: Mut(DataSeg) = old_datas.get_mut(j);
+    if data_used.get(j) {
+      let moved_d: DataSeg = DataSeg {
+        name: sd.name,
+        mutable: sd.mutable,
+        align: sd.align,
+        bytes: sd.bytes.take()
+      };
+      data_remap.push(new_datas.len());
+      new_datas.push(reloc(moved_d));
+    } else {
+      data_remap.push(0);
+    }
+    j = j + 1;
+  };
+
+  let k: u64 = 0;
+  let kept_procs: u64 = new_procs.len();
+  while k < kept_procs {
+    let kp: Mut(Proc) = new_procs.get_mut(k);
+    if kp.is_extern == false {
+      let pc: u64 = 0;
+      let ninst: u64 = kp.insts.len();
+      while pc < ninst {
+        let ins: Mut(Inst) = kp.insts.get_mut(pc);
+        if ins.op == Op::Call {
+          if ins.a < nprocs {
+            ins.a = proc_remap.get(ins.a);
+          }
+        } else if ins.op == Op::SymAddr {
+          if ins.aux == 1 {
+            if ins.a < nprocs {
+              ins.a = proc_remap.get(ins.a);
+            }
+          } else {
+            if ins.a < ndatas {
+              ins.a = data_remap.get(ins.a);
+            }
+          }
+        }
+        pc = pc + 1;
+      };
+    }
+    k = k + 1;
+  };
+
+  m.procs = reloc(new_procs);
+  m.datas = reloc(new_datas);
+};
