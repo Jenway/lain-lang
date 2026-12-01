@@ -3,9 +3,12 @@ let fs = import("std::fs");
 let os = import("std::os");
 let cli = import("std::cli");
 let str = import("std::str");
+let trace = import("std::trace");
 use import("std::mem")::{ OomErr };
 use import("std::collections")::{ Vec };
-use import("driver::pipeline")::{ RunResult, run_vm, emit_c99_stdout };
+use import("std::option")::{ Option };
+use import("frontend::sema::target")::{ default_os, parse_os };
+use import("driver::pipeline")::{ RunResult, run_vm, emit_c99_stdout, emit_c99_with_opts };
 
 let check_case = func(label: Slice(u8), src: Slice(u8), expected: u64) -> u64 {
   let r: RunResult = run_vm(src, "main");
@@ -152,7 +155,7 @@ let run_self_tests = func() -> i64 {
 };
 
 let print_usage = func() {
-  io::println("usage: lainc_v2 [--test] | <source.lain> [--entry <name>] [--c99 | --run] [--skip-verify] [--help]");
+  io::println("usage: lainc_v2 [--test] | <source.lain> [--entry <name>] [--c99] [--out <file.c>] [--target <windows|linux|macos|portable_c99>] [--opt] [--run] [--skip-verify] [--trace <trace.json>] [--help]");
 };
 
 let read_source_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
@@ -201,7 +204,7 @@ let stage_name = func(stage: u64) -> Slice(u8) {
   return "unknown";
 };
 
-let run_file_inner = func(src_path: Slice(u8), entry_name: Slice(u8), want_run: bool) !{ OomErr } -> i64 {
+let run_file_inner = func(src_path: Slice(u8), entry_name: Slice(u8), want_run: bool, out_path: Slice(u8), target_os: u64) !{ OomErr } -> i64 {
   let src_buf: Vec(u8) = Vec(u8)::new();
   let rc: i64 = 1;
   if read_source_file(src_path, mut_of(src_buf)) == false {
@@ -223,7 +226,7 @@ let run_file_inner = func(src_path: Slice(u8), entry_name: Slice(u8), want_run: 
         io::println_u64(r.value);
       }
     } else {
-      let ok: bool = emit_c99_stdout(src_bytes, entry_name);
+      let ok: bool = emit_c99_with_opts(src_bytes, entry_name, out_path, target_os);
       if ok {
         rc = 0;
       } else {
@@ -245,6 +248,10 @@ let main = func() -> i64 {
   let has_src: bool = false;
   let src_path: Slice(u8) = "";
   let entry_name: Slice(u8) = "main";
+  let has_trace: bool = false;
+  let trace_path: Slice(u8) = "";
+  let out_path: Slice(u8) = "";
+  let target_os: u64 = default_os();
   let i: u64 = 1;
   while i < argc {
     let a: cli::OptSlice.Opt = cli::arg(i);
@@ -261,6 +268,33 @@ let main = func() -> i64 {
     } else if str::eq(s, "--c99") {
       want_run = false;
       i = i + 1;
+    } else if str::eq(s, "--out") and ((i + 1) < argc) {
+      let oa: cli::OptSlice.Opt = cli::arg(i + 1);
+      out_path = cli::OptSlice.unwrap_or(oa, "");
+      want_run = false;
+      i = i + 2;
+    } else if str::eq(s, "--out") {
+      print_usage();
+      return 1;
+    } else if str::eq(s, "--target") and ((i + 1) < argc) {
+      let ta: cli::OptSlice.Opt = cli::arg(i + 1);
+      let tname: Slice(u8) = cli::OptSlice.unwrap_or(ta, "");
+      let tid: Option(u64) = parse_os(tname);
+      match tid {
+        Some(v) => {
+          target_os = v;
+        },
+        None => {
+          print_usage();
+          return 1;
+        },
+      };
+      i = i + 2;
+    } else if str::eq(s, "--target") {
+      print_usage();
+      return 1;
+    } else if str::eq(s, "--opt") {
+      i = i + 1;
     } else if str::eq(s, "--skip-verify") {
       i = i + 1;
     } else if str::eq(s, "--entry") and ((i + 1) < argc) {
@@ -268,6 +302,17 @@ let main = func() -> i64 {
       entry_name = cli::OptSlice.unwrap_or(ea, "main");
       i = i + 2;
     } else if str::eq(s, "--entry") {
+      print_usage();
+      return 1;
+    } else if str::eq(s, "--trace") and ((i + 1) < argc) {
+      let ta: cli::OptSlice.Opt = cli::arg(i + 1);
+      trace_path = cli::OptSlice.unwrap_or(ta, "");
+      has_trace = trace_path.len > 0;
+      if has_trace {
+        trace::trace_enable(1);
+      }
+      i = i + 2;
+    } else if str::eq(s, "--trace") {
       print_usage();
       return 1;
     } else if has_src == false {
@@ -290,8 +335,18 @@ let main = func() -> i64 {
     print_usage();
     return 1;
   }
-  return handle run_file_inner(src_path, entry_name, want_run) with {
+  let rc: i64 = handle run_file_inner(src_path, entry_name, want_run, out_path, target_os) with {
     return(v) => v,
     oom(_) => 1
   };
+  if has_trace {
+    let tbuf: MutSlice(u8) = os::alloc_slice(512 * 1024);
+    if tbuf.len > 0 {
+      let tlen: u64 = trace::trace_dump(tbuf);
+      let tslice: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), tbuf.ptr), tlen);
+      let _w: bool = fs::write_bytes(trace_path, tslice);
+      os::free_slice(tbuf);
+    }
+  }
+  return rc;
 };

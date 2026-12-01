@@ -8,7 +8,7 @@ use import("frontend::sema::hir")::{
   HirModule, HirType, IntInfo, TypeId, HirFn, HirFnId, HirParam, HirLocal, HirLocalId,
   HirExprId, HirStmtId, HirRange, HirExpr, HirExprKind, HirStmt, HirFieldInit, HirArrayRepeat,
   HirArrayLit, HirBinary, HirCall, HirIf, HirWhile, HirLoop, HirBreak, HirContinue, FieldInfo, StructInfo,
-  EnumInfo, VariantInfo, HirMatchArm, HirPerform, HirHandleArm, HirHandle
+  EnumInfo, VariantInfo, HirMatchArm, HirPerform, HirHandleArm, HirHandle, HirGlobal
 };
 use import("frontend::lower::mono")::{ MonoTable };
 use import("frontend::lower::drop")::{ DropTracker };
@@ -644,6 +644,9 @@ let address_of = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> V
       }
       return out.val;
     },
+    Global(gidx) => {
+      return ctx.pb.sym_data(DataId { id: (ctx.hir.str_lit_count() as u64) + (gidx as u64) });
+    },
     IntConst(_) => {
       let sz: u64 = agg_bytes(ctx.hir, e.ty);
       let count: u64 = if sz == 0 { 8 } else { sz };
@@ -921,6 +924,10 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       let sv: ValId = ctx.pb.sym_data(DataId { id: sidx as u64 });
       return parse_val(sv);
     },
+    Global(gidx) => {
+      let gv: ValId = ctx.pb.sym_data(DataId { id: (ctx.hir.str_lit_count() as u64) + (gidx as u64) });
+      return parse_val(gv);
+    },
     AddrOf(inner) => {
       let av: ValId = address_of(ctx, inner);
       return parse_val(av);
@@ -1115,8 +1122,17 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
         let a_out: EmitOut = lower_expr(ctx, a_expr);
         if a_out.diverged == false {
           let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
-          let a_ty: Ty = expr_ty(ctx.hir, a_expr);
-          ctx.pb.store(a_ty, a_out.val, p_ptr, 8);
+          let ae: HirExpr = ctx.hir.expr_at(a_expr);
+          let abytes: u64 = agg_bytes(ctx.hir, ae.ty);
+          if abytes > 0 {
+            let copy_sz: u64 = if abytes > 112 { 112 } else { abytes };
+            let dst_buf: ValId = ctx.pb.lea(eptr, none_val(), 1, 16);
+            copy_agg(ctx, dst_buf, a_out.val, copy_sz);
+            ctx.pb.store(Ty::Addr, dst_buf, p_ptr, 8);
+          } else {
+            let a_ty: Ty = expr_ty(ctx.hir, a_expr);
+            ctx.pb.store(a_ty, a_out.val, p_ptr, 8);
+          }
         }
       }
       let rty: Ty = expr_ty(ctx.hir, eid);
@@ -1249,9 +1265,17 @@ let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> E
       if lout.diverged {
         return diverge();
       }
-      let lty: Ty = local_ty(ctx.hir, l.local);
+      let loc: HirLocal = ctx.hir.local_at(l.local);
+      let asz: u64 = agg_bytes(ctx.hir, loc.ty);
       let laddr: ValId = ctx.slots.get(l.local.idx as u64);
-      ctx.pb.store(lty, lout.val, laddr, 8);
+      if asz > 0 {
+        let buf: ValId = ctx.pb.alloca(Ty::Bits { 8 }, asz);
+        copy_agg(ctx, buf, lout.val, asz);
+        ctx.pb.store(Ty::Addr, buf, laddr, 8);
+      } else {
+        let lty: Ty = ty_of(ctx.hir, loc.ty);
+        ctx.pb.store(lty, lout.val, laddr, 8);
+      }
       ctx.drops.track(l.local);
       return parse_val(none_val());
     },
@@ -1472,6 +1496,23 @@ let emit_str_datas = func(hir: Ref(HirModule), ib: Mut(IrBuilder)) !{ OomErr } {
   };
 };
 
+let emit_global_datas = func(hir: Ref(HirModule), ib: Mut(IrBuilder)) !{ OomErr } {
+  let n: u32 = hir.global_count();
+  let i: u32 = 0;
+  while i < n {
+    let g: HirGlobal = hir.global_at(i);
+    let sz: u32 = if g.size == 0 { 1 as u32 } else { g.size };
+    let bytes: Vec(u8) = Vec(u8)::new();
+    let k: u32 = 0;
+    while k < sz {
+      bytes.push(0 as u8);
+      k = k + 1;
+    };
+    let _did: DataId = ib.add_data("glob", true, 8, reloc(bytes));
+    i = i + 1;
+  };
+};
+
 let lower_checked_fns = func(hir: Ref(HirModule), mono: Mut(MonoTable), ib: Mut(IrBuilder)) !{ OomErr, LowerFail } {
   let n: u32 = hir.fn_count();
   let i: u32 = 0;
@@ -1537,9 +1578,10 @@ pub let lower_module = func(hir: Ref(HirModule)) !{ OomErr, LowerFail } -> IrMod
   let ib0: IrBuilder = IrBuilder::new();
   let ib: Mut(IrBuilder) = mut_of(ib0);
   emit_str_datas(hir, ib);
+  emit_global_datas(hir, ib);
   let eb: Vec(u8) = Vec(u8)::new();
   let ei: u64 = 0;
-  while ei < 16 {
+  while ei < 128 {
     eb.push(0);
     ei = ei + 1;
   };
@@ -1581,6 +1623,7 @@ pub let lower_eval_expr = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: 
   let ib0: IrBuilder = IrBuilder::new();
   let ib: Mut(IrBuilder) = mut_of(ib0);
   emit_str_datas(hir, ib);
+  emit_global_datas(hir, ib);
   let mono0: MonoTable = MonoTable::new();
   let mono: Mut(MonoTable) = mut_of(mono0);
   lower_checked_fns(hir, mono, ib);
