@@ -1,0 +1,389 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom };
+
+// Write-once scalar Alloca promotion:
+// Promotes top-level scalar Alloca slots that have exactly 1 top-level Store,
+// zero escaping uses (no Lea, Call arg, Return, Yield, Break, etc.),
+// and all Loads occurring strictly after that single Store with matching width.
+pub let promote_write_once_allocas = func(p: Mut(Proc)) !{ OomErr } -> u64 {
+  let n: u64 = p.insts.len();
+  if n == 0 { return 0; }
+  let vc: u64 = p.val_count;
+
+  let is_scalar_alloca: Vec(bool) = Vec(bool)::new();
+  let alloca_pc: Vec(u64) = Vec(u64)::new();
+  let store_count: Vec(u64) = Vec(u64)::new();
+  let store_pc: Vec(u64) = Vec(u64)::new();
+  let store_val: Vec(u64) = Vec(u64)::new();
+  let store_ty_bytes: Vec(u64) = Vec(u64)::new();
+  let escaped: Vec(bool) = Vec(bool)::new();
+
+  let vi: u64 = 0;
+  while vi <= vc {
+    is_scalar_alloca.push(false);
+    alloca_pc.push(0);
+    store_count.push(0);
+    store_pc.push(0);
+    store_val.push(0);
+    store_ty_bytes.push(0);
+    escaped.push(false);
+    vi = vi + 1;
+  };
+
+  let depth: u64 = 0;
+  let pc: u64 = 0;
+  while pc < n {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    let op: Op = ins.op;
+    if (op == Op::If) or (op == Op::Loop) or (op == Op::Switch) {
+      depth = depth + 1;
+    } else if (op == Op::EndIf) or (op == Op::EndLoop) or (op == Op::EndSwitch) {
+      if depth > 0 { depth = depth - 1; }
+    } else if op == Op::Alloca {
+      let bytes: u64 = ins.imm * ins.ty.bytes();
+      if (depth == 0) and (bytes > 0) and (bytes <= 8) and (ins.dst > 0) and (ins.dst <= vc) {
+        is_scalar_alloca.set(ins.dst, true);
+        alloca_pc.set(ins.dst, pc);
+      }
+    } else if op == Op::Store {
+      let ptr: u64 = ins.b;
+      if (ptr > 0) and (ptr <= vc) and is_scalar_alloca.get(ptr) {
+        if (depth == 0) and (store_count.get(ptr) == 0) {
+          store_count.set(ptr, 1);
+          store_pc.set(ptr, pc);
+          store_val.set(ptr, ins.a);
+          store_ty_bytes.set(ptr, ins.ty.bytes());
+        } else {
+          escaped.set(ptr, true);
+        }
+      }
+      if (ins.a > 0) and (ins.a <= vc) {
+        escaped.set(ins.a, true);
+      }
+    } else if op == Op::Load {
+      let ptr: u64 = ins.a;
+      if (ptr > 0) and (ptr <= vc) and is_scalar_alloca.get(ptr) {
+        if (store_count.get(ptr) != 1) or (pc <= store_pc.get(ptr)) or (ins.ty.bytes() != store_ty_bytes.get(ptr)) {
+          escaped.set(ptr, true);
+        }
+      }
+    } else {
+      if (ins.a > 0) and (ins.a <= vc) and (op != Op::Call) and (op != Op::SymAddr) and (op != Op::Else) and (op != Op::EndLoop) and (op != Op::Break) and (op != Op::Continue) and (op != Op::Loop) {
+        escaped.set(ins.a, true);
+      }
+      if (ins.b > 0) and (ins.b <= vc) and (op != Op::Call) and (op != Op::CallIndirect) and (op != Op::If) and (op != Op::Loop) and (op != Op::Switch) {
+        escaped.set(ins.b, true);
+      }
+      if (op == Op::Call) or (op == Op::CallIndirect) {
+        let ai: u64 = 0;
+        while ai < ins.c {
+          let av: u64 = p.call_args.get(ins.b + ai);
+          if (av > 0) and (av <= vc) {
+            escaped.set(av, true);
+          }
+          ai = ai + 1;
+        };
+      }
+    }
+    pc = pc + 1;
+  };
+
+  let changed: u64 = 0;
+  let k: u64 = 0;
+  while k < n {
+    let ins: Mut(Inst) = p.insts.get_mut(k);
+    if ins.op == Op::Load {
+      let ptr: u64 = ins.a;
+      if (ptr > 0) and (ptr <= vc) and is_scalar_alloca.get(ptr) and (store_count.get(ptr) == 1) and (escaped.get(ptr) == false) {
+        ins.op = Op::Bitcast;
+        ins.a = store_val.get(ptr);
+        ins.imm = 0;
+        changed = changed + 1;
+      }
+    }
+    k = k + 1;
+  };
+
+  let slot: u64 = 1;
+  while slot <= vc {
+    if is_scalar_alloca.get(slot) and (store_count.get(slot) == 1) and (escaped.get(slot) == false) {
+      let apc: u64 = alloca_pc.get(slot);
+      let spc: u64 = store_pc.get(slot);
+      let ains: Mut(Inst) = p.insts.get_mut(apc);
+      ains.op = Op::Const;
+      ains.dst = 0;
+      ains.a = 0;
+      ains.b = 0;
+      ains.imm = 0;
+      let sins: Mut(Inst) = p.insts.get_mut(spc);
+      sins.op = Op::Const;
+      sins.dst = 0;
+      sins.a = 0;
+      sins.b = 0;
+      sins.imm = 0;
+      changed = changed + 2;
+    }
+    slot = slot + 1;
+  };
+  return changed;
+};
+
+// Eliminates redundant Store(Const(0), alloca_or_lea) immediately following a zero-initialized Alloca
+// before any Load, Call, or control-flow split.
+pub let eliminate_zero_init_stores = func(p: Mut(Proc)) !{ OomErr } -> u64 {
+  let n: u64 = p.insts.len();
+  if n == 0 { return 0; }
+  let vc: u64 = p.val_count;
+
+  let is_zero_const: Vec(bool) = Vec(bool)::new();
+  let is_fresh_alloca: Vec(bool) = Vec(bool)::new();
+  let lea_base: Vec(u64) = Vec(u64)::new();
+  let vi: u64 = 0;
+  while vi <= vc {
+    is_zero_const.push(false);
+    is_fresh_alloca.push(false);
+    lea_base.push(0);
+    vi = vi + 1;
+  };
+
+  let removed: u64 = 0;
+  let pc: u64 = 0;
+  while pc < n {
+    let ins: Mut(Inst) = p.insts.get_mut(pc);
+    let op: Op = ins.op;
+    if (op == Op::Const) and (ins.dst > 0) and (ins.dst <= vc) and (ins.imm == 0) {
+      is_zero_const.set(ins.dst, true);
+    } else if (op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) {
+      is_fresh_alloca.set(ins.dst, true);
+    } else if (op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) {
+      let base: u64 = ins.a;
+      if (base > 0) and (base <= vc) {
+        if is_fresh_alloca.get(base) {
+          lea_base.set(ins.dst, base);
+        } else if lea_base.get(base) != 0 {
+          lea_base.set(ins.dst, lea_base.get(base));
+        }
+      }
+    } else if op == Op::Store {
+      let ptr: u64 = ins.b;
+      let val: u64 = ins.a;
+      let root: u64 = 0;
+      if (ptr > 0) and (ptr <= vc) {
+        if is_fresh_alloca.get(ptr) {
+          root = ptr;
+        } else {
+          root = lea_base.get(ptr);
+        }
+      }
+      if (root != 0) and is_fresh_alloca.get(root) {
+        if (val > 0) and (val <= vc) and is_zero_const.get(val) {
+          ins.op = Op::Const;
+          ins.dst = 0;
+          ins.a = 0;
+          ins.b = 0;
+          ins.imm = 0;
+          removed = removed + 1;
+        } else {
+          // Once a non-zero store happens, keep later stores conservative.
+          is_fresh_alloca.set(root, false);
+        }
+      }
+    } else if (op == Op::Load) or (op == Op::Call) or (op == Op::CallIndirect) or (op == Op::If) or (op == Op::Else) or (op == Op::Loop) or (op == Op::Switch) {
+      // Conservative barrier: any read, call, or branch ends the fresh-alloca window.
+      let k: u64 = 0;
+      while k <= vc {
+        is_fresh_alloca.set(k, false);
+        k = k + 1;
+      };
+    }
+    pc = pc + 1;
+  };
+  return removed;
+};
+
+let MemCacheEntry = struct {
+  root: u64,
+  off: u64,
+  bytes: u64,
+  val: u64,
+  is_ro: bool,
+  is_noalias: bool
+};
+
+// Axiom-driven Store-to-Load forwarding & ReadOnly Load-to-Load CSE.
+// ReadOnly(Ref(T)) entries survive across Call instructions; NoAlias(Mut(T)) and
+// local Alloca entries survive stores to distinct known NoAlias/Alloca bases.
+pub let forward_axiom_mem = func(p: Mut(Proc)) !{ OomErr } -> u64 {
+  let n: u64 = p.insts.len();
+  if n == 0 { return 0; }
+  let vc: u64 = p.val_count;
+
+  let is_ro: Vec(bool) = Vec(bool)::new();
+  let is_noalias: Vec(bool) = Vec(bool)::new();
+  let is_local: Vec(bool) = Vec(bool)::new();
+  let ptr_root: Vec(u64) = Vec(u64)::new();
+  let ptr_off: Vec(u64) = Vec(u64)::new();
+  let ptr_valid: Vec(bool) = Vec(bool)::new();
+
+  let vi: u64 = 0;
+  while vi <= vc {
+    is_ro.push(false);
+    is_noalias.push(false);
+    is_local.push(false);
+    ptr_root.push(vi);
+    ptr_off.push(0);
+    ptr_valid.push(false);
+    vi = vi + 1;
+  };
+
+  let ai: u64 = 0;
+  let an: u64 = p.axioms.len();
+  while ai < an {
+    match p.axioms.get(ai) {
+      ReadOnly(vid) => {
+        if (vid > 0) and (vid <= vc) {
+          is_ro.set(vid, true);
+          ptr_valid.set(vid, true);
+        }
+      },
+      NoAlias(vid) => {
+        if (vid > 0) and (vid <= vc) {
+          is_noalias.set(vid, true);
+          ptr_valid.set(vid, true);
+        }
+      },
+      _ => {},
+    };
+    ai = ai + 1;
+  };
+
+  let cache: Vec(MemCacheEntry) = Vec(MemCacheEntry)::new();
+  let changed: u64 = 0;
+  let pc: u64 = 0;
+  while pc < n {
+    let ins: Mut(Inst) = p.insts.get_mut(pc);
+    let op: Op = ins.op;
+    if op == Op::Alloca {
+      if (ins.dst > 0) and (ins.dst <= vc) {
+        is_local.set(ins.dst, true);
+        is_noalias.set(ins.dst, true);
+        ptr_valid.set(ins.dst, true);
+      }
+    } else if op == Op::Lea {
+      if (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and (ins.b == 0) {
+        if ptr_valid.get(ins.a) {
+          let r: u64 = ptr_root.get(ins.a);
+          ptr_root.set(ins.dst, r);
+          ptr_off.set(ins.dst, ptr_off.get(ins.a) + ins.imm);
+          ptr_valid.set(ins.dst, true);
+          if is_ro.get(ins.a) { is_ro.set(ins.dst, true); }
+          if is_noalias.get(ins.a) { is_noalias.set(ins.dst, true); }
+          if is_local.get(ins.a) { is_local.set(ins.dst, true); }
+        }
+      }
+    } else if op == Op::Bitcast {
+      if (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) {
+        if ptr_valid.get(ins.a) {
+          ptr_root.set(ins.dst, ptr_root.get(ins.a));
+          ptr_off.set(ins.dst, ptr_off.get(ins.a));
+          ptr_valid.set(ins.dst, true);
+          if is_ro.get(ins.a) { is_ro.set(ins.dst, true); }
+          if is_noalias.get(ins.a) { is_noalias.set(ins.dst, true); }
+          if is_local.get(ins.a) { is_local.set(ins.dst, true); }
+        }
+      }
+    } else if op == Op::Load {
+      let ptr: u64 = ins.a;
+      let bytes: u64 = ins.ty.bytes();
+      if (ptr > 0) and (ptr <= vc) and ptr_valid.get(ptr) and (ins.dst > 0) and (ins.dst <= vc) {
+        let r: u64 = ptr_root.get(ptr);
+        let o: u64 = ptr_off.get(ptr);
+        let hit: u64 = 0;
+        let ci: u64 = cache.len();
+        while ci > 0 {
+          ci = ci - 1;
+          let ce: MemCacheEntry = cache.get(ci);
+          if (ce.root == r) and (ce.off == o) and (ce.bytes == bytes) {
+            hit = ce.val;
+            ci = 0;
+          }
+        };
+        if hit != 0 {
+          ins.op = Op::Bitcast;
+          ins.a = hit;
+          ins.imm = 0;
+          changed = changed + 1;
+        } else {
+          cache.push(MemCacheEntry {
+            root: r,
+            off: o,
+            bytes: bytes,
+            val: ins.dst,
+            is_ro: is_ro.get(ptr),
+            is_noalias: is_noalias.get(ptr)
+          });
+        }
+      }
+    } else if op == Op::Store {
+      let ptr: u64 = ins.b;
+      let val: u64 = ins.a;
+      let bytes: u64 = ins.ty.bytes();
+      let st_root: u64 = if (ptr > 0) and (ptr <= vc) and ptr_valid.get(ptr) { ptr_root.get(ptr) } else { 0 };
+      let st_off: u64 = if st_root != 0 { ptr_off.get(ptr) } else { 0 };
+      let st_noalias: bool = (st_root != 0) and is_noalias.get(ptr);
+
+      // Invalidate aliasing cache entries (ReadOnly entries never alias a Store!).
+      let kept: Vec(MemCacheEntry) = Vec(MemCacheEntry)::new();
+      let ci: u64 = 0;
+      let cn: u64 = cache.len();
+      while ci < cn {
+        let ce: MemCacheEntry = cache.get(ci);
+        let keep: bool = false;
+        if ce.is_ro {
+          keep = true;
+        } else if st_noalias and ce.is_noalias {
+          if ce.root != st_root {
+            keep = true;
+          } else if (ce.off + ce.bytes <= st_off) or (st_off + bytes <= ce.off) {
+            keep = true;
+          }
+        }
+        if keep {
+          kept.push(ce);
+        }
+        ci = ci + 1;
+      };
+      cache = reloc(kept);
+      if (st_root != 0) and (val > 0) and (val <= vc) {
+        cache.push(MemCacheEntry {
+          root: st_root,
+          off: st_off,
+          bytes: bytes,
+          val: val,
+          is_ro: false,
+          is_noalias: st_noalias
+        });
+      }
+    } else if (op == Op::Call) or (op == Op::CallIndirect) {
+      // Keep ReadOnly entries across calls!
+      let kept: Vec(MemCacheEntry) = Vec(MemCacheEntry)::new();
+      let ci: u64 = 0;
+      let cn: u64 = cache.len();
+      while ci < cn {
+        let ce: MemCacheEntry = cache.get(ci);
+        if ce.is_ro {
+          kept.push(ce);
+        }
+        ci = ci + 1;
+      };
+      cache = reloc(kept);
+    } else if (op == Op::If) or (op == Op::Else) or (op == Op::EndIf) or (op == Op::Loop) or (op == Op::EndLoop) or (op == Op::Switch) or (op == Op::Case) or (op == Op::Default) or (op == Op::EndSwitch) {
+      while cache.len() > 0 {
+        cache.pop();
+      };
+    }
+    pc = pc + 1;
+  };
+  return changed;
+};
