@@ -545,16 +545,15 @@ let loop_entry_of = func(ctx: Mut(Ctx), depth: u32) !{ OomErr, LowerFail } -> Lo
 
 let lower_break = func(ctx: Mut(Ctx), bk: HirBreak) !{ OomErr, LowerFail } -> EmitOut {
   let ent: LoopEntry = loop_entry_of(ctx, bk.depth);
-  let bval: ValId = none_val();
-  match bk.val {
+  let bval: ValId = match bk.val {
     Some(vid) => {
       let vout: EmitOut = lower_expr(ctx, vid);
       if vout.diverged {
         return diverge();
       };
-      bval = vout.val;
+      vout.val
     },
-    None => {},
+    None => none_val(),
   };
   ctx.pb.emit_break(ent.tok, bval);
   return diverge();
@@ -769,6 +768,18 @@ let lower_call = func(ctx: Mut(Ctx), c: HirCall, rty: Ty, span: Span) !{ OomErr,
             }
           }
           if div {
+            return diverge();
+          }
+          let hf: HirFn = ctx.hir.fn_at(fid);
+          let hrt: HirType = ctx.hir.type_at(hf.ret_ty);
+          let ret_never: bool = match hrt { HirNever => true, _ => false };
+          if ret_never {
+            let fn_rt: Ty = ctx.pb.proc.ret_ty;
+            if is_void_ty(fn_rt) {
+              ctx.pb.emit_ret(none_val());
+            } else {
+              ctx.pb.emit_ret(ctx.pb.const_bits(fn_rt, 0));
+            }
             return diverge();
           }
           return parse_val(rv);
@@ -1046,6 +1057,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       let valued: bool = is_void_ty(rty) == false;
       let sw0: SwitchToken = ctx.pb.begin_switch(sel_val, Ty::Bits { 64 }, rty);
       let sw: Mut(SwitchToken) = mut_of(sw0);
+      let all_div: bool = mx.arms.len > 0;
       let i: u32 = 0;
       while i < mx.arms.len {
         let arm: HirMatchArm = ctx.hir.match_arm_in(mx.arms, i);
@@ -1075,10 +1087,11 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
         if (bout.diverged == false) and valued {
           ctx.pb.emit_yield(bout.val);
         }
+        all_div = all_div and bout.diverged;
         i = i + 1;
       };
       let res: ValId = ctx.pb.end_switch(deref(sw));
-      return parse_val(res);
+      return EmitOut { val: res, diverged: all_div };
     },
     Cast(cs) => {
       let cinner: EmitOut = lower_expr(ctx, cs.expr);
@@ -1114,7 +1127,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       return parse_val(rout.val);
     },
     Perform(p) => {
-      let eptr: ValId = ctx.pb.sym_data(deref(ctx).eff_data);
+      let eptr: ValId = ctx.pb.sym_data(ctx.eff_data);
       let tag_v: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, eff_tag(p.eff_idx, p.op_idx));
       ctx.pb.store(Ty::Bits { 64 }, tag_v, eptr, 8);
       if p.args.len > 0 {
@@ -1135,15 +1148,16 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
           }
         }
       }
-      let rty: Ty = expr_ty(ctx.hir, eid);
-      let valued: bool = is_void_ty(rty) == false;
-      if valued == false {
-        return parse_val(none_val());
+      let fn_rt: Ty = ctx.pb.proc.ret_ty;
+      if is_void_ty(fn_rt) {
+        ctx.pb.emit_ret(none_val());
+      } else {
+        ctx.pb.emit_ret(ctx.pb.const_bits(fn_rt, 0));
       }
-      return parse_val(ctx.pb.const_bits(rty, 0));
+      return diverge();
     },
     Handle(h) => {
-      let eptr: ValId = ctx.pb.sym_data(deref(ctx).eff_data);
+      let eptr: ValId = ctx.pb.sym_data(ctx.eff_data);
       let pl_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
       let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
       let saved_tag: ValId = ctx.pb.load(Ty::Bits { 64 }, eptr, 8);
@@ -1305,9 +1319,9 @@ let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> E
           if out.diverged {
             return diverge();
           }
-          match deref(ctx).cur_sret {
+          match ctx.cur_sret {
             Some(dst) => {
-              copy_agg(ctx, dst, out.val, deref(ctx).cur_sret_bytes);
+              copy_agg(ctx, dst, out.val, ctx.cur_sret_bytes);
               ctx.pb.emit_ret(none_val());
             },
             None => {
@@ -1400,16 +1414,16 @@ let bind_params = func(ctx: Mut(Ctx), f: HirFn, has_sret: bool) !{ OomErr } {
 
 let finish_proc = func(ctx: Mut(Ctx)) -> Proc {
   let out: Proc = Proc {
-    name: deref(ctx).pb.proc.name,
-    link_name: deref(ctx).pb.proc.link_name,
-    is_extern: deref(ctx).pb.proc.is_extern,
-    is_pure: deref(ctx).pb.proc.is_pure,
-    ret_ty: deref(ctx).pb.proc.ret_ty,
-    params: deref(ctx).pb.proc.params.take(),
-    insts: deref(ctx).pb.proc.insts.take(),
-    call_args: deref(ctx).pb.proc.call_args.take(),
-    axioms: deref(ctx).pb.proc.axioms.take(),
-    val_count: deref(ctx).pb.proc.val_count
+    name: ctx.pb.proc.name,
+    link_name: ctx.pb.proc.link_name,
+    is_extern: ctx.pb.proc.is_extern,
+    is_pure: ctx.pb.proc.is_pure,
+    ret_ty: ctx.pb.proc.ret_ty,
+    params: ctx.pb.proc.params.take(),
+    insts: ctx.pb.proc.insts.take(),
+    call_args: ctx.pb.proc.call_args.take(),
+    axioms: ctx.pb.proc.axioms.take(),
+    val_count: ctx.pb.proc.val_count
   };
   return reloc(out);
 };
@@ -1433,7 +1447,7 @@ let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data:
   };
   let ctx: Mut(Ctx) = mut_of(c0);
   if has_sret {
-    deref(ctx).cur_sret = Option(ValId)::some(ctx.pb.param(0));
+    ctx.cur_sret = Option(ValId)::some(ctx.pb.param(0));
   }
   alloc_slots(ctx, f);
   bind_params(ctx, f, has_sret);
@@ -1442,7 +1456,7 @@ let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data:
   if body.diverged == false {
     if has_sret {
       if body.val.id != 0 {
-        match deref(ctx).cur_sret {
+        match ctx.cur_sret {
           Some(dst) => { copy_agg(ctx, dst, body.val, sret_sz); },
           None => {},
         };
@@ -1613,8 +1627,8 @@ pub let lower_module = func(hir: Ref(HirModule)) !{ OomErr, LowerFail } -> IrMod
     j = j + 1;
   };
   let out: IrModule = IrModule::Self {
-    datas: deref(ib).ir.datas.take(),
-    procs: deref(ib).ir.procs.take()
+    datas: ib.ir.datas.take(),
+    procs: ib.ir.procs.take()
   };
   return reloc(out);
 };
@@ -1630,8 +1644,8 @@ pub let lower_eval_expr = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: 
   let entry_proc: Proc = lower_entry(hir, mono, expr_id, ret_ty, entry_name);
   ib.add_proc(reloc(entry_proc));
   let out: IrModule = IrModule::Self {
-    datas: deref(ib).ir.datas.take(),
-    procs: deref(ib).ir.procs.take()
+    datas: ib.ir.datas.take(),
+    procs: ib.ir.procs.take()
   };
   return reloc(out);
 };
