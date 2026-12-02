@@ -92,3 +92,19 @@
 ### 10. `lain_lsp` 与 Zed 扩展持续完善
 - `lain_lsp`：补齐 `textDocument/references`（查找引用）、`textDocument/rename`、以及接入 `sema` 完整类型错误诊断（目前仅含 `reader` 词法诊断）
 - `editors/zed-lain/`：将 Zed 编译产物（`extension.wasm`、`grammars/`）从 git 跟踪中移出并加入 `.gitignore`，补全 `highlights.scm` / `outline.scm` 细节
+
+---
+
+## P4：C99 后端去 libc 化与 `is_extern` ABI 边界
+
+### 11. `kernel/backend/c99.lain` 进一步瘦身（只保留 `<stdint.h>`）
+- **去包装与去头文件**：将 `lain_ext_*`（14 个 `is_c_wrapped_extern` 包装函数）与 `LainArena`（`g_lain_arena`）从 `c99.lain` preamble 移出，交由 `std/os` / `std/mem` 像 `std/time.lain` 一样自行用 `@extern(abi = "C", ...)` + `comptime if` 管理，最终使 C99 后端仅依赖 freestanding 的 `<stdint.h>`（不再无条件 `#include <stdlib.h>` / `<string.h>` / `<stdio.h>`，也可顺带消除 Windows 下 `fopen` 弃用警告）。
+- **`is_extern` 32 位 `c_int` 符号扩展陷阱与应对**：
+  - 当前 `c99.lain` 将所有 `Bits(_)` 统一映射为 `uint64_t`。若某 POSIX/C 函数（如 `open`/`read`/`fseek`）返回 32 位 `int` 的 `-1`（`0xFFFFFFFF`），在 x86_64/ARM64 上写 32 位寄存器会清零高 32 位，使 64 位寄存器呈 `0x00000000FFFFFFFF`（`4294967295`）。按 `extern uint64_t` 接收后若直接 `(fd as i64) < 0` 会误判为正数（`false`）。
+  - 后续在 `c99.lain` 的 `is_extern` 边界需将 32 位整型（`c_int`）映射为 `int32_t`/`uint32_t`（由 C 编译器完成符号扩展），并在需要严格原型/LTO/CFI 兼容时将 `Addr` 在 `is_extern` 边界映射为无类型的 `void *`（无需为 LAINIR 引入 `typedptr`）。
+
+### 12. 循环内 `Op::Alloca` 生命周期与逃逸约束（VM / C99 / Sema 一致性）
+- **问题本质**：循环体局部变量的地址（`ref_of` / `mut_of` / `ptr_of`）语义上仅在单次迭代块内有效。
+  - **C99 后端**：已移除运行时堆 `LainArena`，循环内 `Op::Alloca` 统一使用函数栈数组并在每次迭代 `Op::Alloca` 处通过 `lain_memset` 清零，实现零堆分配。
+  - **Sema 后续约束**：需补充块级/区域逃逸检查，禁止将循环内局部变量的 `Ref`/`Mut` 写入外部容器或跨迭代存活变量；若用户确需跨越迭代保存不透明指针，必须显式通过 `Allocator`（如 `ChunkArena`/`SystemAlloc`）分配。
+  - **Lain-VM 严格检查讨论**：目前 [kernel/vm/engine.lain](file:///d:/codeFiles/lain-lang/kernel/vm/engine.lain#L176-L181) 在 `Op::Alloca` 时通过 `vs.grow_accessible(tcb.stack_seg, bytes)` 线性增长栈段并在 `Op::Return` 时回收。为与单轮迭代生命周期语义完全对齐并防止循环涨栈，后续可在 `Op::Loop` / `Op::EndLoop`（以及 `Br` / `Continue` 回边）处保存并回退 `stack_seg` 水位，使跨迭代保留栈指针的错误访问在 VM 中立即触发越界/悬垂 trap。
