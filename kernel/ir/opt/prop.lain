@@ -1,7 +1,7 @@
 use import("std::collections")::{ Vec };
 use import("std::option")::{ Option };
 use import("std::mem")::{ OomErr };
-use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, DerefBound, RangeBound, AlignBound };
 
 let ConstFact = struct {
   val_id: u64,
@@ -526,26 +526,45 @@ pub let propagate_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
   let marks: Vec(u64) = Vec(u64)::new();
   let if_unreach_stacks: Vec(i64) = Vec(i64)::new();
   let def_pc: Vec(i64) = Vec(i64)::new();
+  let def_cnt: Vec(u64) = Vec(u64)::new();
   let vi: u64 = 0;
   while vi <= p.val_count {
     def_pc.push(-1 as i64);
+    def_cnt.push(0);
     vi = vi + 1;
+  };
+  let pi: u64 = 1;
+  while (pi <= p.params.len()) and (pi <= p.val_count) {
+    def_cnt.set(pi, 1);
+    pi = pi + 1;
   };
 
   let changed: u64 = 0;
   let pc: u64 = 0;
   let n: u64 = p.insts.len();
   while pc < n {
+    let dins: Ref(Inst) = p.insts.get_ref(pc);
+    if (dins.dst > 0) and (dins.dst <= p.val_count) {
+      def_cnt.set(dins.dst, def_cnt.get(dins.dst) + 1);
+    }
+    pc = pc + 1;
+  };
+  pc = 0;
+  while pc < n {
     changed = changed + rewrite_op_uses(p, pc, ref_of(facts));
     let ins: Mut(Inst) = p.insts.get_mut(pc);
     let op: Op = ins.op;
+    let single_def: bool = (ins.dst > 0) and (ins.dst <= p.val_count) and (def_cnt.get(ins.dst) == 1);
     if (ins.dst > 0) and (ins.dst <= p.val_count) {
       def_pc.set(ins.dst, pc as i64);
     }
     if op == Op::Const {
-      facts.push_const(ins.dst, ins.imm);
+      if single_def {
+        facts.push_const(ins.dst, ins.imm);
+      }
     } else if op == Op::Bitcast {
-      if (ins.dst != 0) and (ins.a != 0) {
+      let src_single: bool = (ins.a > 0) and (ins.a <= p.val_count) and (def_cnt.get(ins.a) == 1);
+      if single_def and src_single {
         facts.push_copy(ins.dst, ins.a);
       }
     } else if op == Op::Lea {
@@ -553,7 +572,10 @@ pub let propagate_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
         ins.op = Op::Bitcast;
         ins.b = 0;
         ins.c = 0;
-        facts.push_copy(ins.dst, ins.a);
+        let src_single2: bool = (ins.a > 0) and (ins.a <= p.val_count) and (def_cnt.get(ins.a) == 1);
+        if single_def and src_single2 {
+          facts.push_copy(ins.dst, ins.a);
+        }
         changed = changed + 1;
       }
     } else if op == Op::Assume {
@@ -592,7 +614,6 @@ pub let propagate_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
         Some(u) => {
           // If one branch ended in #unreachable, its negated condition holds unconditionally afterwards!
           if u >= 0 {
-            let cond_val: u64 = ins.a;
             // Find matching If by scanning backwards if needed (stored via marks? No, find_matching_if):
             let depth_s: u64 = 0;
             let k: u64 = pc;
@@ -631,14 +652,15 @@ pub let propagate_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
           ins.imm = v;
           ins.a = 0;
           ins.b = 0;
-          facts.push_const(ins.dst, v);
+          if single_def { facts.push_const(ins.dst, v); }
           changed = changed + 1;
         },
         AsCopy(s) => {
           ins.op = Op::Bitcast;
           ins.a = s;
           ins.b = 0;
-          facts.push_copy(ins.dst, s);
+          let s_single: bool = (s > 0) and (s <= p.val_count) and (def_cnt.get(s) == 1);
+          if single_def and s_single { facts.push_copy(ins.dst, s); }
           changed = changed + 1;
         },
         NoChange => {},
@@ -758,9 +780,23 @@ pub let renumber_proc = func(p: Mut(Proc)) !{ OomErr } {
     match ax {
       NoAlias(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::NoAlias { remap.get(v) }); } },
       ReadOnly(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::ReadOnly { remap.get(v) }); } },
+      Dereferenceable(db) => {
+        if db.val_id <= p.val_count {
+          p.axioms.set(axi, MemAxiom::Dereferenceable { DerefBound { val_id: remap.get(db.val_id), bytes: db.bytes } });
+        }
+      },
       NonNull(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::NonNull { remap.get(v) }); } },
+      Align(ab) => {
+        if ab.val_id <= p.val_count {
+          p.axioms.set(axi, MemAxiom::Align { AlignBound { val_id: remap.get(ab.val_id), align: ab.align } });
+        }
+      },
+      Range(rb) => {
+        if rb.val_id <= p.val_count {
+          p.axioms.set(axi, MemAxiom::Range { RangeBound { val_id: remap.get(rb.val_id), min: rb.min, max: rb.max } });
+        }
+      },
       NonZero(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::NonZero { remap.get(v) }); } },
-      _ => {},
     };
     axi = axi + 1;
   };
