@@ -1,14 +1,19 @@
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
+let exec = import("std::execution");
+let pool = import("std::pool");
+let os = import("std::os");
+let str = import("std::str");
 use import("std::option")::{ Option };
 use import("std::err")::{ Fail };
-use import("frontend::syntax::span")::{ Span };
+use import("frontend::syntax::span")::{ Span, SourceId };
 use import("frontend::ast::model")::{ UnOp, BinOp };
 use import("frontend::sema::hir")::{
   HirModule, HirType, IntInfo, TypeId, HirFn, HirFnId, HirParam, HirLocal, HirLocalId,
   HirExprId, HirStmtId, HirRange, HirExpr, HirExprKind, HirStmt, HirFieldInit, HirArrayRepeat,
   HirArrayLit, HirBinary, HirCall, HirIf, HirWhile, HirLoop, HirBreak, HirContinue, FieldInfo, StructInfo,
-  EnumInfo, VariantInfo, HirMatchArm, HirPerform, HirHandleArm, HirHandle, HirGlobal
+  EnumInfo, VariantInfo, HirMatchArm, HirPerform, HirHandleArm, HirHandle, HirGlobal, SimdInfo, SimdOpKind, HirSimdOp,
+  HirContextRead, HirContextBind, HirContextBlock
 };
 use import("frontend::lower::mono")::{ MonoTable };
 use import("frontend::lower::drop")::{ DropTracker };
@@ -73,7 +78,13 @@ let Ctx = struct {
   loops: LoopEntryVec,
   cur_sret: Option(ValId),
   cur_sret_bytes: u64,
-  eff_data: DataId
+  eff_data: DataId,
+  resume_pids: Ref(Vec(u32)),
+  local_base: u32
+};
+
+let slot_idx = func(ctx: Mut(Ctx), lid: HirLocalId) -> u64 {
+  return (lid.idx - ctx.local_base) as u64;
 };
 
 let none_val = func() -> ValId {
@@ -165,6 +176,7 @@ let ty_of = func(h: Ref(HirModule), t: TypeId) -> Ty {  let ht: HirType = h.type
     Mut(_) => Ty::Addr,
     Struct(_) => Ty::Addr,
     Array(_) => Ty::Addr,
+    Simd(si) => Ty::Vec { (si.size * 8) as u16 },
     Fn(_) => Ty::Addr,
     FnPtr(_) => Ty::Addr,
     Enum(idx) => {
@@ -531,6 +543,7 @@ let lower_loop = func(ctx: Mut(Ctx), lp: HirLoop) !{ OomErr, LowerFail } -> Emit
   };
   ctx.loops.truncate(ctx.loops.len() - 1);
   let lv: ValId = ctx.pb.end_loop(tok);
+  slots.deinit();
   return parse_val(lv);
 };
 
@@ -582,19 +595,22 @@ let lower_continue = func(ctx: Mut(Ctx), cnt: HirContinue) !{ OomErr, LowerFail 
     bi = bi + 1;
   };
   if div {
+    vals.deinit();
     return diverge();
   };
   ctx.pb.emit_continue(ent.tok);
+  vals.deinit();
   return diverge();
 };
 
 let local_slot = func(ctx: Mut(Ctx), lid: HirLocalId) !{ OomErr } -> ValId {
-  let s: ValId = ctx.slots.get(lid.idx as u64);
+  let si: u64 = slot_idx(ctx, lid);
+  let s: ValId = ctx.slots.get(si);
   if s.id == 0 {
     let t: Ty = local_ty(ctx.hir, lid);
     let bytes: u64 = slot_bytes(t);
     let addr: ValId = ctx.pb.alloca(Ty::Bits { 8 }, bytes);
-    ctx.slots.set(lid.idx as u64, addr);
+    ctx.slots.set(si, addr);
     return addr;
   }
   return s;
@@ -727,8 +743,10 @@ let lower_call_indirect = func(ctx: Mut(Ctx), c: HirCall, rty: Ty) !{ OomErr, Lo
     rv = ctx.pb.call_indirect(fn_out.val, view, rty, false);
   }
   if div {
+    args.deinit();
     return diverge();
   }
+  args.deinit();
   return parse_val(rv);
 };
 
@@ -768,8 +786,10 @@ let lower_call = func(ctx: Mut(Ctx), c: HirCall, rty: Ty, span: Span) !{ OomErr,
             }
           }
           if div {
+            args.deinit();
             return diverge();
           }
+          args.deinit();
           let hf: HirFn = ctx.hir.fn_at(fid);
           let hrt: HirType = ctx.hir.type_at(hf.ret_ty);
           let ret_never: bool = match hrt { HirNever => true, _ => false };
@@ -947,9 +967,144 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       ctx.pb.assume(cout.val);
       return parse_val(none_val());
     },
+    ContextRead(cr) => {
+      let sl_cnt: u64 = ctx.hir.str_lit_count() as u64;
+      let val_ptr: ValId = ctx.pb.sym_data(DataId { id: sl_cnt + (cr.val_global as u64) });
+      let init_ptr: ValId = ctx.pb.sym_data(DataId { id: sl_cnt + (cr.init_global as u64) });
+      let is_init: ValId = ctx.pb.load(Ty::Bits { 8 }, init_ptr, 1);
+      let zero8: ValId = ctx.pb.const_bits(Ty::Bits { 8 }, 0);
+      let need_init: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 8 }, is_init, zero8);
+      let ift0: IfToken = ctx.pb.begin_if(need_init, Ty::Void);
+      let dout: EmitOut = lower_expr(ctx, cr.default_expr);
+      if dout.diverged == false {
+        let asz: u64 = agg_bytes(ctx.hir, e.ty);
+        if asz > 0 {
+          copy_agg(ctx, val_ptr, dout.val, asz);
+        } else {
+          ctx.pb.store(rty, dout.val, val_ptr, 8);
+        }
+        let one8: ValId = ctx.pb.const_bits(Ty::Bits { 8 }, 1);
+        ctx.pb.store(Ty::Bits { 8 }, one8, init_ptr, 1);
+      }
+      ctx.pb.end_if(mut_of(ift0));
+      let asz2: u64 = agg_bytes(ctx.hir, e.ty);
+      if asz2 > 0 {
+        let out_buf: ValId = ctx.pb.alloca(Ty::Bits { 8 }, asz2);
+        copy_agg(ctx, out_buf, val_ptr, asz2);
+        return parse_val(out_buf);
+      }
+      return parse_val(ctx.pb.load(rty, val_ptr, 8));
+    },
+    ContextBlock(cb) => {
+      let sl_cnt: u64 = ctx.hir.str_lit_count() as u64;
+      let bn: u64 = cb.binds.len as u64;
+      let saved_inits: Vec(ValId) = Vec(ValId)::new();
+      let saved_vals: Vec(ValId) = Vec(ValId)::new();
+      let new_vals: Vec(ValId) = Vec(ValId)::new();
+      let new_szs: Vec(u64) = Vec(u64)::new();
+      let new_tys: Vec(Ty) = Vec(Ty)::new();
+      let bi: u64 = 0;
+      let diverged_init: bool = false;
+      while (bi < bn) and (diverged_init == false) {
+        let b: HirContextBind = ctx.hir.ctx_bind_at(cb.binds.start + (bi as u32));
+        let vout: EmitOut = lower_expr(ctx, b.val_expr);
+        if vout.diverged {
+          diverged_init = true;
+        } else {
+          let ve: HirExpr = ctx.hir.expr_at(b.val_expr);
+          new_vals.push(vout.val);
+          new_szs.push(agg_bytes(ctx.hir, ve.ty));
+          new_tys.push(ty_of(ctx.hir, ve.ty));
+        }
+        bi = bi + 1;
+      };
+      if diverged_init {
+        saved_inits.deinit();
+        saved_vals.deinit();
+        new_vals.deinit();
+        new_szs.deinit();
+        new_tys.deinit();
+        return diverge();
+      }
+      let bi2: u64 = 0;
+      while bi2 < bn {
+        let b2: HirContextBind = ctx.hir.ctx_bind_at(cb.binds.start + (bi2 as u32));
+        let val_ptr2: ValId = ctx.pb.sym_data(DataId { id: sl_cnt + (b2.val_global as u64) });
+        let init_ptr2: ValId = ctx.pb.sym_data(DataId { id: sl_cnt + (b2.init_global as u64) });
+        let old_init: ValId = ctx.pb.load(Ty::Bits { 8 }, init_ptr2, 1);
+        saved_inits.push(old_init);
+        let asz_b: u64 = new_szs.get(bi2);
+        if asz_b > 0 {
+          let old_buf: ValId = ctx.pb.alloca(Ty::Bits { 8 }, asz_b);
+          copy_agg(ctx, old_buf, val_ptr2, asz_b);
+          saved_vals.push(old_buf);
+          copy_agg(ctx, val_ptr2, new_vals.get(bi2), asz_b);
+        } else {
+          let bty: Ty = new_tys.get(bi2);
+          let old_v: ValId = ctx.pb.load(bty, val_ptr2, 8);
+          saved_vals.push(old_v);
+          ctx.pb.store(bty, new_vals.get(bi2), val_ptr2, 8);
+        }
+        let one8_2: ValId = ctx.pb.const_bits(Ty::Bits { 8 }, 1);
+        ctx.pb.store(Ty::Bits { 8 }, one8_2, init_ptr2, 1);
+        bi2 = bi2 + 1;
+      };
+      let bout: EmitOut = lower_expr(ctx, cb.body);
+      let ri: u64 = bn;
+      while ri > 0 {
+        ri = ri - 1;
+        let b3: HirContextBind = ctx.hir.ctx_bind_at(cb.binds.start + (ri as u32));
+        let val_ptr3: ValId = ctx.pb.sym_data(DataId { id: sl_cnt + (b3.val_global as u64) });
+        let init_ptr3: ValId = ctx.pb.sym_data(DataId { id: sl_cnt + (b3.init_global as u64) });
+        let asz_r: u64 = new_szs.get(ri);
+        if asz_r > 0 {
+          copy_agg(ctx, val_ptr3, saved_vals.get(ri), asz_r);
+        } else {
+          ctx.pb.store(new_tys.get(ri), saved_vals.get(ri), val_ptr3, 8);
+        }
+        ctx.pb.store(Ty::Bits { 8 }, saved_inits.get(ri), init_ptr3, 1);
+      };
+      saved_inits.deinit();
+      saved_vals.deinit();
+      new_vals.deinit();
+      new_szs.deinit();
+      new_tys.deinit();
+      return bout;
+    },
     Unreachable => {
       ctx.pb.emit_unreachable();
       return diverge();
+    },
+    SimdOp(so) => {
+      let a_out: EmitOut = lower_expr(ctx, so.a);
+      if a_out.diverged {
+        return diverge();
+      }
+      let vt: Ty = Ty::Vec { 128 as u16 };
+      if so.kind == SimdOpKind::SplatU8x16 {
+        return parse_val(ctx.pb.emit_vec_splat(vt, a_out.val, 8));
+      }
+      if so.kind == SimdOpKind::LoadU8x16 {
+        return parse_val(ctx.pb.emit_vec_load(vt, a_out.val, 16));
+      }
+      if so.kind == SimdOpKind::CtzU32 {
+        return parse_val(ctx.pb.emit_ctz(a_out.val));
+      }
+      let b_out: EmitOut = lower_expr(ctx, so.b);
+      if b_out.diverged {
+        return diverge();
+      }
+      if so.kind == SimdOpKind::EqMaskU8x16 {
+        return parse_val(ctx.pb.emit_vec_eq_mask(a_out.val, b_out.val, 8));
+      }
+      let vop: Op = if so.kind == SimdOpKind::AndU8x16 {
+        Op::VecAnd
+      } else if so.kind == SimdOpKind::OrU8x16 {
+        Op::VecOr
+      } else {
+        Op::VecXor
+      };
+      return parse_val(ctx.pb.emit_vec_bin(vop, vt, a_out.val, b_out.val));
     },
     AddrOf(inner) => {
       let av: ValId = address_of(ctx, inner);
@@ -1138,44 +1293,117 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
       };
       return parse_val(rout.val);
     },
+    Resume(val_id) => {
+      let vout: EmitOut = lower_expr(ctx, val_id);
+      if vout.diverged {
+        return diverge();
+      }
+      let vty: Ty = expr_ty(ctx.hir, val_id);
+      let r64: ValId = if is_void_ty(vty) {
+        ctx.pb.const_bits(Ty::Bits { 64 }, 0)
+      } else {
+        cast_value(ctx, vty, Ty::Bits { 64 }, false, vout.val)
+      };
+      ctx.pb.emit_ret(r64);
+      return diverge();
+    },
     Perform(p) => {
       let eptr: ValId = ctx.pb.sym_data(ctx.eff_data);
       let tag_v: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, eff_tag(p.eff_idx, p.op_idx));
-      ctx.pb.store(Ty::Bits { 64 }, tag_v, eptr, 8);
-      if p.args.len > 0 {
-        let a_expr: HirExprId = ctx.hir.expr_in(p.args, 0);
-        let a_out: EmitOut = lower_expr(ctx, a_expr);
-        if a_out.diverged == false {
-          let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
+      let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+      let a_vals: ValVec = ValVec::new();
+      let ak: u32 = 0;
+      while ak < 4 {
+        if ak < p.args.len {
+          let a_expr: HirExprId = ctx.hir.expr_in(p.args, ak);
+          let a_out: EmitOut = lower_expr(ctx, a_expr);
+          if a_out.diverged {
+            a_vals.deinit();
+            return diverge();
+          }
+          let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8 + ((ak as u64) * 8));
           let ae: HirExpr = ctx.hir.expr_at(a_expr);
           let abytes: u64 = agg_bytes(ctx.hir, ae.ty);
-          if abytes > 0 {
-            let copy_sz: u64 = if abytes > 112 { 112 } else { abytes };
-            let dst_buf: ValId = ctx.pb.lea(eptr, none_val(), 1, 16);
+          if (ak == 0) and (abytes > 0) {
+            let copy_sz: u64 = if abytes > 192 { 192 } else { abytes };
+            let dst_buf: ValId = ctx.pb.lea(eptr, none_val(), 1, 64);
             copy_agg(ctx, dst_buf, a_out.val, copy_sz);
             ctx.pb.store(Ty::Addr, dst_buf, p_ptr, 8);
+            a_vals.push(cast_value(ctx, Ty::Addr, Ty::Bits { 64 }, false, dst_buf));
           } else {
             let a_ty: Ty = expr_ty(ctx.hir, a_expr);
             ctx.pb.store(a_ty, a_out.val, p_ptr, 8);
+            a_vals.push(cast_value(ctx, a_ty, Ty::Bits { 64 }, false, a_out.val));
           }
+        } else {
+          a_vals.push(zero64);
         }
+        ak = ak + 1;
+      };
+      let hfn_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 40);
+      let htag_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 48);
+      let cur_hfn: ValId = ctx.pb.load(Ty::Addr, hfn_ptr, 8);
+      let cur_htag: ValId = ctx.pb.load(Ty::Bits { 64 }, htag_ptr, 8);
+      let is_tag: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, cur_htag, tag_v);
+      let hfn_i: ValId = cast_value(ctx, Ty::Addr, Ty::Bits { 64 }, false, cur_hfn);
+      let has_fn: ValId = ctx.pb.binop(Op::Ne, Ty::Bits { 64 }, hfn_i, zero64);
+      let is_res: ValId = ctx.pb.binop(Op::And, Ty::Bits { 1 }, is_tag, has_fn);
+      let prty: Ty = expr_ty(ctx.hir, eid);
+      let p_ift0: IfToken = ctx.pb.begin_if(is_res, prty);
+      let p_ift: Mut(IfToken) = mut_of(p_ift0);
+      let view4: Slice(ValId) = a_vals.as_slice();
+      let rv64: ValId = ctx.pb.call_indirect(cur_hfn, view4, Ty::Bits { 64 }, false);
+      a_vals.deinit();
+      if is_void_ty(prty) == false {
+        let rval: ValId = cast_value(ctx, Ty::Bits { 64 }, prty, false, rv64);
+        ctx.pb.emit_yield(rval);
       }
+      ctx.pb.begin_else(p_ift);
+      ctx.pb.store(Ty::Bits { 64 }, tag_v, eptr, 8);
       let fn_rt: Ty = ctx.pb.proc.ret_ty;
       if is_void_ty(fn_rt) {
         ctx.pb.emit_ret(none_val());
       } else {
         ctx.pb.emit_ret(ctx.pb.const_bits(fn_rt, 0));
       }
-      return diverge();
+      let pres: ValId = ctx.pb.end_if(deref(p_ift));
+      if is_void_ty(prty) {
+        return parse_val(none_val());
+      }
+      return parse_val(pres);
     },
     Handle(h) => {
       let eptr: ValId = ctx.pb.sym_data(ctx.eff_data);
       let pl_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
+      let hfn_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 40);
+      let htag_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 48);
       let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
       let saved_tag: ValId = ctx.pb.load(Ty::Bits { 64 }, eptr, 8);
       let saved_pl: ValId = ctx.pb.load(Ty::Bits { 64 }, pl_ptr, 8);
+      let saved_hfn: ValId = ctx.pb.load(Ty::Addr, hfn_ptr, 8);
+      let saved_htag: ValId = ctx.pb.load(Ty::Bits { 64 }, htag_ptr, 8);
+      let has_res_arm: bool = false;
+      let res_arm_i: u32 = 0;
+      while (res_arm_i < h.arms.len) and (has_res_arm == false) {
+        let r_arm: HirHandleArm = ctx.hir.handle_arm_at(h.arms.start + res_arm_i);
+        if r_arm.has_resume {
+          let r_pid: u32 = ctx.resume_pids.get((h.arms.start + res_arm_i) as u64);
+          if r_pid > 0 {
+            let p_addr: ValId = ctx.pb.sym_proc(ProcId { id: r_pid as u64 });
+            let r_tag: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, eff_tag(r_arm.eff_idx, r_arm.op_idx));
+            ctx.pb.store(Ty::Addr, p_addr, hfn_ptr, 8);
+            ctx.pb.store(Ty::Bits { 64 }, r_tag, htag_ptr, 8);
+            has_res_arm = true;
+          }
+        }
+        res_arm_i = res_arm_i + 1;
+      };
       ctx.pb.store(Ty::Bits { 64 }, zero64, eptr, 8);
       let bout: EmitOut = lower_expr(ctx, h.body);
+      if has_res_arm {
+        ctx.pb.store(Ty::Addr, saved_hfn, hfn_ptr, 8);
+        ctx.pb.store(Ty::Bits { 64 }, saved_htag, htag_ptr, 8);
+      }
       let cur_tag: ValId = ctx.pb.load(Ty::Bits { 64 }, eptr, 8);
       let is_ok: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, cur_tag, zero64);
       let rty: Ty = expr_ty(ctx.hir, eid);
@@ -1199,7 +1427,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
           Some(lid) => {
             let lty: Ty = local_ty(ctx.hir, lid);
             if is_void_ty(lty) == false {
-              let slot: ValId = ctx.slots.get(lid.idx as u64);
+              let slot: ValId = ctx.slots.get(slot_idx(ctx, lid));
               ctx.pb.store(lty, bout.val, slot, 8);
             }
           },
@@ -1258,17 +1486,17 @@ let lower_handle_arms = func(ctx: Mut(Ctx), h: HirHandle, eptr: ValId, cur_tag: 
   let tok: Mut(IfToken) = mut_of(tok0);
   let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
   ctx.pb.store(Ty::Bits { 64 }, zero64, eptr, 8);
-  match arm.bind_local {
-    Some(lid) => {
-      let lty: Ty = local_ty(ctx.hir, lid);
-      if is_void_ty(lty) == false {
-        let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8);
-        let pv: ValId = ctx.pb.load(lty, p_ptr, align_of(lty));
-        let slot: ValId = ctx.slots.get(lid.idx as u64);
-        ctx.pb.store(lty, pv, slot, 8);
-      }
-    },
-    None => {},
+  let bk: u32 = 0;
+  while (bk < arm.binds.len) and (bk < 4) {
+    let lid: HirLocalId = ctx.hir.handle_bind_at(arm.binds.start + bk);
+    let lty: Ty = local_ty(ctx.hir, lid);
+    if is_void_ty(lty) == false {
+      let p_ptr: ValId = ctx.pb.lea(eptr, none_val(), 1, 8 + ((bk as u64) * 8));
+      let pv: ValId = ctx.pb.load(lty, p_ptr, align_of(lty));
+      let slot: ValId = ctx.slots.get(slot_idx(ctx, lid));
+      ctx.pb.store(lty, pv, slot, 8);
+    }
+    bk = bk + 1;
   };
   let aout: EmitOut = lower_expr(ctx, arm.body);
   if (aout.diverged == false) and valued {
@@ -1293,7 +1521,14 @@ let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> E
       }
       let loc: HirLocal = ctx.hir.local_at(l.local);
       let asz: u64 = agg_bytes(ctx.hir, loc.ty);
-      let laddr: ValId = ctx.slots.get(l.local.idx as u64);
+      let si: u64 = slot_idx(ctx, l.local);
+      let laddr: ValId = ctx.slots.get(si);
+      if laddr.id == 0 {
+        let sty: Ty = if asz > 0 { Ty::Addr } else { ty_of(ctx.hir, loc.ty) };
+        laddr = ctx.pb.alloca(sty, 1);
+        let slot_dst: Mut(ValId) = ctx.slots.get_mut(si);
+        deref(slot_dst) = laddr;
+      }
       if asz > 0 {
         let buf: ValId = ctx.pb.alloca(Ty::Bits { 8 }, asz);
         copy_agg(ctx, buf, lout.val, asz);
@@ -1393,7 +1628,7 @@ let lower_block = func(ctx: Mut(Ctx), bid: HirExprId) !{ OomErr, LowerFail } -> 
 };
 
 let alloc_slots = func(ctx: Mut(Ctx), f: HirFn) !{ OomErr } {
-  let total: u64 = ctx.hir.local_count() as u64;
+  let total: u64 = f.locals.len as u64;
   let i: u64 = 0;
   while i < total {
     ctx.slots.push(none_val());
@@ -1405,7 +1640,7 @@ let alloc_slots = func(ctx: Mut(Ctx), f: HirFn) !{ OomErr } {
     let t: Ty = local_ty(ctx.hir, lid);
     let bytes: u64 = slot_bytes(t);
     let addr: ValId = ctx.pb.alloca(Ty::Bits { 8 }, bytes);
-    ctx.slots.set(lid.idx as u64, addr);
+    ctx.slots.set(k as u64, addr);
     k = k + 1;
   };
 };
@@ -1417,7 +1652,7 @@ let bind_params = func(ctx: Mut(Ctx), f: HirFn, has_sret: bool) !{ OomErr } {
     let pty: Ty = ty_of(ctx.hir, p.ty);
     let pidx: u64 = if has_sret { (k + 1) as u64 } else { k as u64 };
     let pv: ValId = ctx.pb.param(pidx);
-    let paddr: ValId = ctx.slots.get(p.local.idx as u64);
+    let paddr: ValId = ctx.slots.get(slot_idx(ctx, p.local));
     ctx.pb.store(pty, pv, paddr, 8);
     ctx.drops.track(p.local);
     k = k + 1;
@@ -1437,10 +1672,13 @@ let finish_proc = func(ctx: Mut(Ctx)) -> Proc {
     axioms: ctx.pb.proc.axioms.take(),
     val_count: ctx.pb.proc.val_count
   };
+  ctx.slots.deinit();
+  ctx.drops.deinit();
+  ctx.loops.deinit();
   return reloc(out);
 };
 
-let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data: DataId) !{ OomErr, LowerFail } -> Proc {
+let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data: DataId, resume_pids: Ref(Vec(u32))) !{ OomErr, LowerFail } -> Proc {
   let sret_sz: u64 = agg_bytes(h, f.ret_ty);
   let has_sret: bool = sret_sz > 0;
   let rt: Ty = if has_sret { Ty::Void } else { ty_of(h, f.ret_ty) };
@@ -1455,7 +1693,9 @@ let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data:
     loops: LoopEntryVec::new(),
     cur_sret: Option(ValId)::none(),
     cur_sret_bytes: sret_sz,
-    eff_data: eff_data
+    eff_data: eff_data,
+    resume_pids: resume_pids,
+    local_base: f.locals.start
   };
   let ctx: Mut(Ctx) = mut_of(c0);
   if has_sret {
@@ -1497,7 +1737,7 @@ let lower_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, eff_data:
   return finish_proc(ctx);
 };
 
-let lower_stub_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn) !{ OomErr } -> Proc {
+let lower_stub_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn, resume_pids: Ref(Vec(u32))) !{ OomErr } -> Proc {
   let sret_sz: u64 = agg_bytes(h, f.ret_ty);
   let has_sret: bool = sret_sz > 0;
   let rt: Ty = if has_sret { Ty::Void } else { ty_of(h, f.ret_ty) };
@@ -1512,10 +1752,61 @@ let lower_stub_fn = func(h: Ref(HirModule), mono: Ref(MonoTable), f: HirFn) !{ O
     loops: LoopEntryVec::new(),
     cur_sret: Option(ValId)::none(),
     cur_sret_bytes: 0,
-    eff_data: DataId { id: 0 }
+    eff_data: DataId { id: 0 },
+    resume_pids: resume_pids,
+    local_base: 0
   };
   let ctx: Mut(Ctx) = mut_of(c0);
   ctx.pb.emit_unreachable();
+  return finish_proc(ctx);
+};
+
+let lower_resume_arm_proc = func(h: Ref(HirModule), mono: Ref(MonoTable), eff_data: DataId, resume_pids: Ref(Vec(u32)), arm: HirHandleArm) !{ OomErr, LowerFail } -> Proc {
+  let ptys: TyVec = TyVec::new();
+  let pi: u64 = 0;
+  while pi < 4 {
+    ptys.push(Ty::Bits { 64 });
+    pi = pi + 1;
+  };
+  let c0: Ctx = Ctx {
+    hir: h,
+    mono: mono,
+    span: arm.span,
+    pb: ProcBuilder::new("__eff_resume", reloc(ptys), Ty::Bits { 64 }),
+    slots: ValVec::new(),
+    drops: DropTracker::new(),
+    loops: LoopEntryVec::new(),
+    cur_sret: Option(ValId)::none(),
+    cur_sret_bytes: 0,
+    eff_data: eff_data,
+    resume_pids: resume_pids,
+    local_base: 0
+  };
+  let ctx: Mut(Ctx) = mut_of(c0);
+  let total: u64 = h.local_count() as u64;
+  let k: u64 = 0;
+  while k < total {
+    ctx.slots.push(none_val());
+    k = k + 1;
+  };
+  let bk: u32 = 0;
+  while (bk < arm.binds.len) and (bk < 4) {
+    let lid: HirLocalId = h.handle_bind_at(arm.binds.start + bk);
+    let lty: Ty = local_ty(h, lid);
+    if is_void_ty(lty) == false {
+      let slot: ValId = ctx.pb.alloca(lty, 1);
+      let slot_dst: Mut(ValId) = ctx.slots.get_mut(lid.idx as u64);
+      deref(slot_dst) = slot;
+      let pval: ValId = ctx.pb.param(bk as u64);
+      let cval: ValId = cast_value(ctx, Ty::Bits { 64 }, lty, false, pval);
+      ctx.pb.store(lty, cval, slot, align_of(lty));
+    }
+    bk = bk + 1;
+  };
+  let out: EmitOut = lower_expr(ctx, arm.body);
+  if out.diverged == false {
+    ctx.pb.emit_ret(ctx.pb.const_bits(Ty::Bits { 64 }, 0));
+  }
   return finish_proc(ctx);
 };
 
@@ -1548,12 +1839,13 @@ let emit_global_datas = func(hir: Ref(HirModule), ib: Mut(IrBuilder)) !{ OomErr 
       bytes.push(0 as u8);
       k = k + 1;
     };
-    let _did: DataId = ib.add_data("glob", true, 8, reloc(bytes));
+    let _did: DataId = ib.add_data(g.name, true, 8, reloc(bytes));
     i = i + 1;
   };
 };
 
 let lower_checked_fns = func(hir: Ref(HirModule), mono: Mut(MonoTable), ib: Mut(IrBuilder)) !{ OomErr, LowerFail } {
+  let empty_rp: Vec(u32) = Vec(u32)::new();
   let n: u32 = hir.fn_count();
   let i: u32 = 0;
   while i < n {
@@ -1568,11 +1860,11 @@ let lower_checked_fns = func(hir: Ref(HirModule), mono: Mut(MonoTable), ib: Mut(
     let f: HirFn = hir.fn_at(fid2);
     let checked: bool = f.body.idx != 0;
     if checked {
-      let body_proc: Proc = lower_fn(hir, mono, f, DataId { id: 0 });
+      let body_proc: Proc = lower_fn(hir, mono, f, DataId { id: 0 }, ref_of(empty_rp));
       let body_pid: ProcId = ib.add_proc(reloc(body_proc));
       mono.register(fid2, body_pid);
     } else {
-      let stub_proc: Proc = lower_stub_fn(hir, mono, f);
+      let stub_proc: Proc = lower_stub_fn(hir, mono, f, ref_of(empty_rp));
       let stub_pid: ProcId = ib.add_proc(reloc(stub_proc));
       mono.register(fid2, stub_pid);
     }
@@ -1581,6 +1873,7 @@ let lower_checked_fns = func(hir: Ref(HirModule), mono: Mut(MonoTable), ib: Mut(
 };
 
 let lower_entry = func(hir: Ref(HirModule), mono: Mut(MonoTable), expr_id: HirExprId, ret_ty: TypeId, entry_name: Slice(u8)) !{ OomErr, LowerFail } -> Proc {
+  let empty_rp: Vec(u32) = Vec(u32)::new();
   let rt: Ty = ty_of(hir, ret_ty);
   let e: HirExpr = hir.expr_at(expr_id);
   let c0: Ctx = Ctx {
@@ -1593,7 +1886,9 @@ let lower_entry = func(hir: Ref(HirModule), mono: Mut(MonoTable), expr_id: HirEx
     loops: LoopEntryVec::new(),
     cur_sret: Option(ValId)::none(),
     cur_sret_bytes: 0,
-    eff_data: DataId { id: 0 }
+    eff_data: DataId { id: 0 },
+    resume_pids: ref_of(empty_rp),
+    local_base: 0
   };
   let ctx: Mut(Ctx) = mut_of(c0);
   let total: u64 = hir.local_count() as u64;
@@ -1614,14 +1909,197 @@ let lower_entry = func(hir: Ref(HirModule), mono: Mut(MonoTable), expr_id: HirEx
   return finish_proc(ctx);
 };
 
-pub let lower_module = func(hir: Ref(HirModule)) !{ OomErr, LowerFail } -> IrModule {
+let LowerCtx = struct {
+  hir: Ref(HirModule),
+  mono: Mut(MonoTable),
+  ir: Mut(IrModule),
+  eff_data: DataId,
+  resume_pids: Ref(Vec(u32)),
+  n: u32,
+  chunk: u32,
+  ooms: Array(u64, 8),
+  errs: Array(u64, 8),
+  err_vals: Vec(LowerErr)
+};
+
+let lower_chunk_work = func(idx: u64, raw: Mut(u8)) {
+  let ctx: Mut(LowerCtx) = ptr_cast(Mut(LowerCtx), raw);
+  let hir: Ref(HirModule) = ctx.hir;
+  let mono: Mut(MonoTable) = ctx.mono;
+  let ir: Mut(IrModule) = ctx.ir;
+  let eff_data: DataId = ctx.eff_data;
+  let resume_pids: Ref(Vec(u32)) = ctx.resume_pids;
+  let st: u32 = (idx as u32) * ctx.chunk;
+  let en: u32 = st + ctx.chunk;
+  if en > ctx.n { en = ctx.n; }
+  let i: u32 = st;
+  while i < en {
+    let f: HirFn = hir.fn_at(HirFnId { idx: i });
+    if f.is_extern == false {
+      let rc: u64 = handle lower_fn(hir, mono, f, eff_data, resume_pids) with {
+        return(p) => {
+          let dst: Mut(Proc) = ir.procs.get_mut(i as u64);
+          deref(dst) = reloc(p);
+          0
+        },
+        oom(_) => 1,
+        fail(e) => {
+          let ev: Mut(LowerErr) = ctx.err_vals.get_mut(idx);
+          deref(ev) = e;
+          2
+        }
+      };
+      if rc == 1 {
+        ctx.ooms[idx] = 1;
+        return;
+      }
+      if rc == 2 {
+        ctx.errs[idx] = 1;
+        return;
+      }
+    }
+    i = i + 1;
+  };
+};
+
+let lower_procs_with = func(hir: Ref(HirModule), mono: Mut(MonoTable), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), sched: Mut(Sc::Self))
+  ?{ Sc: exec::Scheduler }
+  !{ OomErr, LowerFail, Sc::Effects }
+{
+  let n: u32 = hir.fn_count();
+  if n == (0 as u32) {
+    return;
+  }
+  let workers: u32 = 8 as u32;
+  let chunk: u32 = (n + workers - (1 as u32)) / workers;
+  let dummy_err: LowerErr = LowerErr::UnsupportedExpr(Span { src: SourceId { idx: 0 }, start: 0, end: 0 });
+  let err_vals: Vec(LowerErr) = Vec(LowerErr)::new();
+  let ei: u64 = 0;
+  while ei < (workers as u64) {
+    err_vals.push(dummy_err);
+    ei = ei + 1;
+  };
+  let ctx: LowerCtx = LowerCtx {
+    hir: hir,
+    mono: mono,
+    ir: ir,
+    eff_data: eff_data,
+    resume_pids: resume_pids,
+    n: n,
+    chunk: chunk,
+    ooms: [0; 8],
+    errs: [0; 8],
+    err_vals: reloc(err_vals)
+  };
+  exec::bulk(sched, workers as u64, ptr_cast(Mut(u8), mut_of(ctx)), lower_chunk_work);
+  let ci: u64 = 0;
+  while ci < (workers as u64) {
+    if ctx.ooms[ci] != 0 {
+      ctx.err_vals.deinit();
+      perform OomErr::oom(0);
+    }
+    if ctx.errs[ci] != 0 {
+      let ev_out: LowerErr = ctx.err_vals.get(ci);
+      ctx.err_vals.deinit();
+      perform LowerFail::fail(ev_out);
+    }
+    ci = ci + 1;
+  };
+  ctx.err_vals.deinit();
+};
+
+comptime if is_portable_c99() {
+  let lower_procs_impl = func(hir: Ref(HirModule), mono: Mut(MonoTable), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32))) !{ OomErr, LowerFail } {
+    let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
+    lower_procs_with(hir, mono, ir, eff_data, resume_pids, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+  };
+  let lower_procs_on_pool = func(hir: Ref(HirModule), mono: Mut(MonoTable), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), _p: Mut(pool::ThreadPool)) !{ OomErr, LowerFail } {
+    let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
+    lower_procs_with(hir, mono, ir, eff_data, resume_pids, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+  };
+} else {
+  let lower_procs_impl = func(hir: Ref(HirModule), mono: Mut(MonoTable), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32))) !{ OomErr, LowerFail } {
+    if hir.fn_count() < (128 as u32) {
+      let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
+      lower_procs_with(hir, mono, ir, eff_data, resume_pids, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    } else {
+      let p: Mut(pool::ThreadPool) = pool::pool_new(8, 16);
+      let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+      lower_procs_with(hir, mono, ir, eff_data, resume_pids, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+      pool::pool_shutdown(p);
+    }
+  };
+  let lower_procs_on_pool = func(hir: Ref(HirModule), mono: Mut(MonoTable), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), p: Mut(pool::ThreadPool)) !{ OomErr, LowerFail } {
+    if hir.fn_count() < (128 as u32) {
+      let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
+      lower_procs_with(hir, mono, ir, eff_data, resume_pids, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    } else {
+      let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+      lower_procs_with(hir, mono, ir, eff_data, resume_pids, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+    }
+  };
+};
+
+let is_mangled_export = func(name: Slice(u8)) -> bool {
+  if name.len < 7 { return false; }
+  return (name[0] == 108) and (name[1] == 97) and (name[2] == 105) and (name[3] == 110) and (name[4] == 95) and (name[5] == 95);
+};
+
+let is_exportable_pub_name = func(name: Slice(u8)) -> bool {
+  if name.len == 0 { return false; }
+  if str::eq(name, "main") { return false; }
+  if (name.len >= 6) and (name[0] == 95) and (name[1] == 95) and (name[2] == 105) and (name[3] == 109) and (name[4] == 112) and (name[5] == 95) {
+    return false;
+  }
+  let i: u64 = 0;
+  while i < name.len {
+    let c: u8 = name[i];
+    if (c == 36) or (c == 60) or (c == 62) or (c == 40) or (c == 41) or (c == 32) {
+      return false;
+    }
+    i = i + 1;
+  };
+  return true;
+};
+
+let make_export_link_name = func(prefix: Slice(u8), name: Slice(u8)) !{ OomErr } -> Slice(u8) {
+  let out: Vec(u8) = Vec(u8)::new();
+  let i: u64 = 0;
+  while i < prefix.len {
+    out.push(prefix[i]);
+    i = i + 1;
+  };
+  out.push(95);
+  out.push(95);
+  let j: u64 = 0;
+  while j < name.len {
+    let c: u8 = name[j];
+    if (c == 58) or (c == 46) {
+      out.push(95);
+    } else {
+      out.push(c);
+    }
+    j = j + 1;
+  };
+  let sl: Slice(u8) = out.as_slice();
+  let ms: MutSlice(u8) = os::alloc_slice(sl.len);
+  let k: u64 = 0;
+  while k < sl.len {
+    ms[k] = sl[k];
+    k = k + 1;
+  };
+  out.deinit();
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), ms.len);
+};
+
+let lower_module_core = func(hir: Ref(HirModule), mod_prefix: Slice(u8), use_pool: bool, p: Mut(pool::ThreadPool)) !{ OomErr, LowerFail } -> IrModule {
   let ib0: IrBuilder = IrBuilder::new();
   let ib: Mut(IrBuilder) = mut_of(ib0);
   emit_str_datas(hir, ib);
   emit_global_datas(hir, ib);
   let eb: Vec(u8) = Vec(u8)::new();
   let ei: u64 = 0;
-  while ei < 128 {
+  while ei < 256 {
     eb.push(0);
     ei = ei + 1;
   };
@@ -1641,22 +2119,78 @@ pub let lower_module = func(hir: Ref(HirModule)) !{ OomErr, LowerFail } -> IrMod
     let fid2: HirFnId = HirFnId { idx: j };
     let f: HirFn = hir.fn_at(fid2);
     if f.is_extern {
-      let ptys: TyVec = param_tys(hir, f, false);
-      let rt: Ty = ty_of(hir, f.ret_ty);
+      let ex_sret: bool = is_mangled_export(f.link_name) and (agg_bytes(hir, f.ret_ty) > 0);
+      let ptys: TyVec = param_tys(hir, f, ex_sret);
+      let rt: Ty = if ex_sret { Ty::Void } else { ty_of(hir, f.ret_ty) };
       let got_ex: ProcId = ib.declare_extern(f.name, f.link_name, reloc(ptys), rt);
       mono.register(fid2, got_ex);
     } else {
-      let proc_val: Proc = lower_fn(hir, mono, f, eff_data);
-      let got: ProcId = ib.add_proc(reloc(proc_val));
-      mono.register(fid2, got);
+      let _got: ProcId = ib.add_proc(Proc {
+        name: f.name,
+        link_name: f.link_name,
+        is_extern: false,
+        is_pure: false,
+        ret_ty: Ty::Void,
+        params: Vec(Ty)::new(),
+        insts: Vec(Inst)::new(),
+        call_args: Vec(u64)::new(),
+        axioms: Vec(MemAxiom)::new(),
+        val_count: 0
+      });
     }
     j = j + 1;
+  };
+  let resume_pids: Vec(u32) = Vec(u32)::new();
+  let arm_n: u32 = hir.handle_arms.len() as u32;
+  let arm_i: u32 = 0;
+  while arm_i < arm_n {
+    let harm: HirHandleArm = hir.handle_arm_at(arm_i);
+    if harm.has_resume {
+      let rproc: Proc = lower_resume_arm_proc(hir, mono, eff_data, ref_of(resume_pids), harm);
+      let rpid: ProcId = ib.add_proc(reloc(rproc));
+      resume_pids.push(rpid.id as u32);
+    } else {
+      resume_pids.push(0 as u32);
+    }
+    arm_i = arm_i + 1;
+  };
+  if use_pool {
+    lower_procs_on_pool(hir, mono, ib.as_mut(), eff_data, ref_of(resume_pids), p);
+  } else {
+    lower_procs_impl(hir, mono, ib.as_mut(), eff_data, ref_of(resume_pids));
+  }
+  let pi_ex: u32 = 0;
+  while pi_ex < n {
+    let f_ex: HirFn = hir.fn_at(HirFnId { idx: pi_ex });
+    if (f_ex.is_extern == false) and str::eq(f_ex.link_name, "__top__") {
+      let p_mut: Mut(Proc) = ib.ir.procs.get_mut(pi_ex as u64);
+      if (mod_prefix.len > 0) and is_exportable_pub_name(f_ex.name) {
+        p_mut.link_name = make_export_link_name(mod_prefix, f_ex.name);
+      } else {
+        p_mut.link_name = f_ex.name;
+      }
+    }
+    pi_ex = pi_ex + 1;
   };
   let out: IrModule = IrModule::Self {
     datas: ib.ir.datas.take(),
     procs: ib.ir.procs.take()
   };
+  mono.deinit();
+  resume_pids.deinit();
   return reloc(out);
+};
+
+pub let lower_module = func(hir: Ref(HirModule)) !{ OomErr, LowerFail } -> IrModule {
+  return lower_module_core(hir, "", false, ptr_cast(Mut(pool::ThreadPool), 0));
+};
+
+pub let lower_module_with_pool = func(hir: Ref(HirModule), p: Mut(pool::ThreadPool)) !{ OomErr, LowerFail } -> IrModule {
+  return lower_module_core(hir, "", true, p);
+};
+
+pub let lower_module_with_prefix = func(hir: Ref(HirModule), mod_prefix: Slice(u8), use_pool: bool, p: Mut(pool::ThreadPool)) !{ OomErr, LowerFail } -> IrModule {
+  return lower_module_core(hir, mod_prefix, use_pool, p);
 };
 
 pub let lower_eval_expr = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, entry_name: Slice(u8)) !{ OomErr, LowerFail } -> IrModule {
@@ -1673,5 +2207,6 @@ pub let lower_eval_expr = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: 
     datas: ib.ir.datas.take(),
     procs: ib.ir.procs.take()
   };
+  mono.deinit();
   return reloc(out);
 };

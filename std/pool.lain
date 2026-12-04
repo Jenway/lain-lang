@@ -43,7 +43,8 @@ let new_word_cell = func() -> Mut(u64) {
 };
 
 let task_at = func(p: Mut(ThreadPool), at: u64) -> Mut(Task) {
-  return p.tasks + at * size_of(Task);
+  let raw: Mut(u8) = ptr_cast(Mut(u8), p.tasks);
+  return ptr_cast(Mut(Task), raw + at * size_of(Task));
 };
 
 let thread_at = func(p: Mut(ThreadPool), at: u64) -> Mut(thread.Thread) {
@@ -69,9 +70,10 @@ let pending_dec = func(p: Mut(ThreadPool)) -> u64 {
 let pool_worker = func(arg: Mut(u8)) -> c_uint {
   let p: Mut(ThreadPool) = ptr_cast(Mut(ThreadPool), arg);
   let work: Fn((Mut(u8)) -> u64) = noop_work;
-  let warg: Mut(u8) = null_bytes();
+  let warg: u64 = 0;
   let has: u64 = 0;
   let done: u64 = 0;
+  let idle_spins: u64 = 0;
   while done == 0 {
     has = 0;
     sync.spin_lock(p.lock);
@@ -79,14 +81,15 @@ let pool_worker = func(arg: Mut(u8)) -> c_uint {
       let at: u64 = p.head;
       let slot: Mut(Task) = task_at(p, at);
       work = slot.work;
-      warg = slot.arg;
+      warg = slot.arg as u64;
       p.head = advance(p, at);
       p.count = p.count - 1;
       has = 1;
     }
     sync.spin_unlock(p.lock);
     if has == 1 {
-      work(warg);
+      idle_spins = 0;
+      work(ptr_cast(Mut(u8), warg));
       pending_dec(p);
     } else {
       let stopping: u64 = sync.atomic_u64_load(p.stop, sync.MemOrder.Acquire as u64);
@@ -97,10 +100,15 @@ let pool_worker = func(arg: Mut(u8)) -> c_uint {
         if left == 0 {
           done = 1;
         } else {
-          thread.sleep_ms(1);
+          thread.sleep_ms(0);
         }
       } else {
-        thread.sleep_ms(1);
+        if idle_spins < 64 {
+          idle_spins = idle_spins + 1;
+          thread.sleep_ms(0);
+        } else {
+          thread.sleep_ms(1);
+        }
       }
     }
   };
@@ -157,12 +165,18 @@ pub let pool_submit = func(p: Mut(ThreadPool), work: Fn((Mut(u8)) -> u64), arg: 
 
 pub let pool_wait_all = func(p: Mut(ThreadPool)) -> u64 {
   let done: u64 = 0;
+  let spins: u64 = 0;
   while done == 0 {
     let n: u64 = sync.atomic_u64_load(p.pending, sync.MemOrder.Acquire as u64);
     if n == 0 {
       done = 1;
     } else {
-      thread.sleep_ms(1);
+      if spins < 256 {
+        spins = spins + 1;
+        thread.sleep_ms(0);
+      } else {
+        thread.sleep_ms(1);
+      }
     }
   };
   return 0;

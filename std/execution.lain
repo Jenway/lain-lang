@@ -1,0 +1,547 @@
+let pool = import("std::pool");
+let sync = import("std::sync");
+let thread = import("std::thread");
+
+// 调度器契约：声明调度器状态类型、效果行与提交工作项接口
+pub let Scheduler = sig {
+  pub let Self: Type;
+  pub let Effects: EffectRow;
+  pub let schedule: Fn((Mut(Self), Fn((Mut(u8)) -> u64), Mut(u8)) -> bool !{ Effects });
+};
+
+// 参数化 Sender(T) 契约：零堆分配、可静态单态化的异步/延迟计算抽象
+pub let Sender = func(T: Type) -> Sig {
+  return sig {
+    pub let Self: Type;
+    pub let Effects: EffectRow;
+    pub let start: Fn((
+      Mut(Self),
+      Mut(u8),
+      Fn((Mut(u8), T) -> ()),
+      Fn((Mut(u8), u64) -> ())
+    ) -> () !{ Effects });
+  };
+};
+
+// 协作式挂起效应：可配合 handle ... with { suspend() => resume() } 在事件循环中让出并恢复
+pub let Yield = effect {
+  op suspend() -> ();
+};
+
+// 内联调度器：同步在当前线程执行，Effects = !{}
+pub let InlineScheduler = module {
+  pub let Self = struct { _unused: u8 };
+  pub let Effects = !{};
+
+  pub let make = func() -> Self {
+    return Self { _unused: 0 };
+  };
+
+  pub let schedule = func(s: Mut(Self), work: Fn((Mut(u8)) -> u64), ctx: Mut(u8)) -> bool {
+    let _: u64 = work(ctx);
+    return true;
+  };
+};
+
+// 线程池调度器：将工作项投递到 ThreadPool 并发执行，Effects = !{}
+pub let PoolScheduler = module {
+  pub let Self = struct {
+    pool: Mut(pool::ThreadPool)
+  };
+  pub let Effects = !{};
+
+  pub let make = func(p: Mut(pool::ThreadPool)) -> Self {
+    return Self { pool: p };
+  };
+
+  pub let schedule = func(s: Mut(Self), work: Fn((Mut(u8)) -> u64), ctx: Mut(u8)) -> bool {
+    return pool::pool_submit(s.pool, work, ctx);
+  };
+};
+
+// Just(T)：立即产生常量/给定值的 Sender，Effects = !{}
+pub let Just = func(T: Type) -> Module {
+  return module {
+    pub let Self = struct {
+      val: T
+    };
+    pub let Effects = !{};
+
+    pub let make = func(v: T) -> Self {
+      return Self { val: v };
+    };
+
+    pub let start = func(
+      s: Mut(Self),
+      ctx: Mut(u8),
+      on_val: Fn((Mut(u8), T) -> ()),
+      on_err: Fn((Mut(u8), u64) -> ())
+    ) {
+      on_val(ctx, s.val);
+    };
+  };
+};
+
+// Then(Prev, T, U)：串接前驱 Sender(T) 与纯转换函数 Fn((T) -> U)，并向上透传 Prev::Effects
+pub let Then = func(Prev: Module, T: Type, U: Type) -> Module {
+  return module {
+    let Bridge = struct {
+      f: Fn((T) -> U),
+      outer_ctx: Mut(u8),
+      outer_val: Fn((Mut(u8), U) -> ()),
+      outer_err: Fn((Mut(u8), u64) -> ())
+    };
+
+    pub let Self = struct {
+      prev: Prev::Self,
+      f: Fn((T) -> U),
+      bridge: Bridge
+    };
+    pub let Effects = !{ Prev::Effects };
+
+    let on_prev_val = func(raw: Mut(u8), v: T) {
+      let b: Mut(Bridge) = ptr_cast(Mut(Bridge), raw);
+      let out: U = (b.f)(v);
+      (b.outer_val)(b.outer_ctx, out);
+    };
+
+    let on_prev_err = func(raw: Mut(u8), err: u64) {
+      let b: Mut(Bridge) = ptr_cast(Mut(Bridge), raw);
+      (b.outer_err)(b.outer_ctx, err);
+    };
+
+    let dummy_val = func(_a: Mut(u8), _b: U) {};
+    let dummy_err = func(_a: Mut(u8), _b: u64) {};
+
+    pub let make = func(p: Prev::Self, f: Fn((T) -> U)) -> Self {
+      return Self {
+        prev: p,
+        f: f,
+        bridge: Bridge {
+          f: f,
+          outer_ctx: ptr_cast(Mut(u8), 0),
+          outer_val: dummy_val,
+          outer_err: dummy_err
+        }
+      };
+    };
+
+    pub let start = func(
+      s: Mut(Self),
+      ctx: Mut(u8),
+      on_val: Fn((Mut(u8), U) -> ()),
+      on_err: Fn((Mut(u8), u64) -> ())
+    ) !{ Prev::Effects } {
+      s.bridge.f = s.f;
+      s.bridge.outer_ctx = ctx;
+      s.bridge.outer_val = on_val;
+      s.bridge.outer_err = on_err;
+      Prev::start(mut_of(s.prev), ptr_cast(Mut(u8), mut_of(s.bridge)), on_prev_val, on_prev_err);
+    };
+  };
+};
+
+// On(Sched, Prev, T)：将前驱 Sender(T) 切换到指定调度器 Sched 上执行
+pub let On = func(Sched: Module, Prev: Module, T: Type) -> Module {
+  return module {
+    let Dispatch = struct {
+      prev_ptr: Mut(Prev::Self),
+      outer_ctx: Mut(u8),
+      outer_val: Fn((Mut(u8), T) -> ()),
+      outer_err: Fn((Mut(u8), u64) -> ())
+    };
+
+    pub let Self = struct {
+      sched: Mut(Sched::Self),
+      prev: Prev::Self,
+      disp: Dispatch
+    };
+    pub let Effects = !{ Sched::Effects, Prev::Effects };
+
+    let run_prev = func(raw: Mut(u8)) -> u64 !{ Prev::Effects } {
+      let d: Mut(Dispatch) = ptr_cast(Mut(Dispatch), raw);
+      Prev::start(d.prev_ptr, d.outer_ctx, d.outer_val, d.outer_err);
+      return 0;
+    };
+
+    let dummy_val = func(_a: Mut(u8), _b: T) {};
+    let dummy_err = func(_a: Mut(u8), _b: u64) {};
+
+    pub let make = func(sched: Mut(Sched::Self), p: Prev::Self) -> Self {
+      return Self {
+        sched: sched,
+        prev: p,
+        disp: Dispatch {
+          prev_ptr: ptr_cast(Mut(Prev::Self), 0),
+          outer_ctx: ptr_cast(Mut(u8), 0),
+          outer_val: dummy_val,
+          outer_err: dummy_err
+        }
+      };
+    };
+
+    pub let start = func(
+      s: Mut(Self),
+      ctx: Mut(u8),
+      on_val: Fn((Mut(u8), T) -> ()),
+      on_err: Fn((Mut(u8), u64) -> ())
+    ) !{ Sched::Effects, Prev::Effects } {
+      s.disp.prev_ptr = mut_of(s.prev);
+      s.disp.outer_ctx = ctx;
+      s.disp.outer_val = on_val;
+      s.disp.outer_err = on_err;
+      let ok: bool = Sched::schedule(s.sched, run_prev, ptr_cast(Mut(u8), mut_of(s.disp)));
+      if ok == false {
+        on_err(ctx, 1);
+      }
+    };
+  };
+};
+
+let WaitState = func(T: Type) -> Module {
+  return module {
+    pub let Self = struct {
+      done: sync::AtomicU64,
+      has_err: bool,
+      val: T
+    };
+
+    pub let on_val = func(raw: Mut(u8), v: T) {
+      let p: Mut(Self) = ptr_cast(Mut(Self), raw);
+      p.val = v;
+      sync::atomic_u64_store(mut_of(p.done), 1, sync::MemOrder::Release as u64);
+    };
+
+    pub let on_err = func(raw: Mut(u8), _: u64) {
+      let p: Mut(Self) = ptr_cast(Mut(Self), raw);
+      p.has_err = true;
+      sync::atomic_u64_store(mut_of(p.done), 1, sync::MemOrder::Release as u64);
+    };
+  };
+};
+
+// sync_wait：在当前线程阻塞等待任意 Sender(T) 完成，并透传其效果行
+pub let sync_wait = func(T: Type, s: Mut(S::Self), fallback: T)
+  ?{ S: Sender(T) }
+  !{ S::Effects }
+  -> T
+{
+  let st: WaitState(T)::Self = WaitState(T)::Self {
+    done: sync::atomic_u64_new(0),
+    has_err: false,
+    val: fallback
+  };
+  S::start(s, ptr_cast(Mut(u8), mut_of(st)), WaitState(T)::on_val, WaitState(T)::on_err);
+  while sync::atomic_u64_load(mut_of(st.done), sync::MemOrder::Acquire as u64) == 0 {
+    thread::sleep_ms(0);
+  };
+  return st.val;
+};
+
+let BulkItem = struct {
+  idx: u64,
+  user_ctx: Mut(u8),
+  work: Fn((u64, Mut(u8)) -> ()),
+  rem: Mut(sync::AtomicU64)
+};
+
+let bulk_trampoline = func(raw: Mut(u8)) -> u64 {
+  let item: Mut(BulkItem) = ptr_cast(Mut(BulkItem), raw);
+  (item.work)(item.idx, item.user_ctx);
+  let _: u64 = sync::atomic_u64_add(item.rem, 0 - 1, sync::MemOrder::Release as u64);
+  return 0;
+};
+
+let dummy_bulk_work = func(_i: u64, _c: Mut(u8)) {};
+
+// bulk：在任意 Scheduler 上批量扇出 0..n 个索引任务并等待全部完成（分批每批最多 64 个，零堆分配）
+pub let bulk = func(sched: Mut(Sc::Self), n: u64, user_ctx: Mut(u8), work: Fn((u64, Mut(u8)) -> ()))
+  ?{ Sc: Scheduler }
+  !{ Sc::Effects }
+{
+  if n == 0 {
+    return;
+  }
+  let rem: sync::AtomicU64 = sync::atomic_u64_new(0);
+  let items: Array(BulkItem, 64) = [
+    BulkItem { idx: 0, user_ctx: user_ctx, work: dummy_bulk_work, rem: mut_of(rem) };
+    64
+  ];
+  let base: u64 = 0;
+  while base < n {
+    let batch: u64 = n - base;
+    if batch > 64 {
+      batch = 64;
+    }
+    sync::atomic_u64_store(mut_of(rem), batch, sync::MemOrder::Release as u64);
+    let i: u64 = 0;
+    while i < batch {
+      items[i].idx = base + i;
+      items[i].user_ctx = user_ctx;
+      items[i].work = work;
+      items[i].rem = mut_of(rem);
+      let ok: bool = Sc::schedule(sched, bulk_trampoline, ptr_cast(Mut(u8), mut_of(items[i])));
+      if ok == false {
+        work(base + i, user_ctx);
+        let _: u64 = sync::atomic_u64_add(mut_of(rem), 0 - 1, sync::MemOrder::Release as u64);
+      }
+      i = i + 1;
+    };
+    while sync::atomic_u64_load(mut_of(rem), sync::MemOrder::Acquire as u64) > 0 {
+      thread::sleep_ms(0);
+    };
+    base = base + batch;
+  };
+};
+
+// Pair(A, B)：用于 WhenAll2 汇合两路并发结果
+pub let Pair = func(A: Type, B: Type) -> Module {
+  return module {
+    pub let Self = struct {
+      first: A,
+      second: B
+    };
+  };
+};
+
+// ThenEnv(Prev, Env, T, U)：带类型化环境指针 Mut(Env) 的映射组合子，零堆分配替代隐式捕获闭包
+pub let ThenEnv = func(Prev: Module, Env: Type, T: Type, U: Type) -> Module {
+  return module {
+    let Bridge = struct {
+      env: Mut(Env),
+      f: Fn((Mut(Env), T) -> U),
+      outer_ctx: Mut(u8),
+      outer_val: Fn((Mut(u8), U) -> ()),
+      outer_err: Fn((Mut(u8), u64) -> ())
+    };
+
+    pub let Self = struct {
+      prev: Prev::Self,
+      env: Mut(Env),
+      f: Fn((Mut(Env), T) -> U),
+      bridge: Bridge
+    };
+    pub let Effects = !{ Prev::Effects };
+
+    let on_prev_val = func(raw: Mut(u8), v: T) {
+      let b: Mut(Bridge) = ptr_cast(Mut(Bridge), raw);
+      let out: U = (b.f)(b.env, v);
+      (b.outer_val)(b.outer_ctx, out);
+    };
+
+    let on_prev_err = func(raw: Mut(u8), err: u64) {
+      let b: Mut(Bridge) = ptr_cast(Mut(Bridge), raw);
+      (b.outer_err)(b.outer_ctx, err);
+    };
+
+    let dummy_val = func(_a: Mut(u8), _b: U) {};
+    let dummy_err = func(_a: Mut(u8), _b: u64) {};
+
+    pub let make = func(p: Prev::Self, env: Mut(Env), f: Fn((Mut(Env), T) -> U)) -> Self {
+      return Self {
+        prev: p,
+        env: env,
+        f: f,
+        bridge: Bridge {
+          env: env,
+          f: f,
+          outer_ctx: ptr_cast(Mut(u8), 0),
+          outer_val: dummy_val,
+          outer_err: dummy_err
+        }
+      };
+    };
+
+    pub let start = func(
+      s: Mut(Self),
+      ctx: Mut(u8),
+      on_val: Fn((Mut(u8), U) -> ()),
+      on_err: Fn((Mut(u8), u64) -> ())
+    ) !{ Prev::Effects } {
+      s.bridge.env = s.env;
+      s.bridge.f = s.f;
+      s.bridge.outer_ctx = ctx;
+      s.bridge.outer_val = on_val;
+      s.bridge.outer_err = on_err;
+      Prev::start(mut_of(s.prev), ptr_cast(Mut(u8), mut_of(s.bridge)), on_prev_val, on_prev_err);
+    };
+  };
+};
+
+// UponError(Prev, T)：将前驱错误码映射为恢复值 T
+pub let UponError = func(Prev: Module, T: Type) -> Module {
+  return module {
+    let Bridge = struct {
+      h: Fn((u64) -> T),
+      outer_ctx: Mut(u8),
+      outer_val: Fn((Mut(u8), T) -> ())
+    };
+
+    pub let Self = struct {
+      prev: Prev::Self,
+      h: Fn((u64) -> T),
+      bridge: Bridge
+    };
+    pub let Effects = !{ Prev::Effects };
+
+    let on_prev_val = func(raw: Mut(u8), v: T) {
+      let b: Mut(Bridge) = ptr_cast(Mut(Bridge), raw);
+      (b.outer_val)(b.outer_ctx, v);
+    };
+
+    let on_prev_err = func(raw: Mut(u8), err: u64) {
+      let b: Mut(Bridge) = ptr_cast(Mut(Bridge), raw);
+      let recovered: T = (b.h)(err);
+      (b.outer_val)(b.outer_ctx, recovered);
+    };
+
+    let dummy_val = func(_a: Mut(u8), _b: T) {};
+
+    pub let make = func(p: Prev::Self, h: Fn((u64) -> T)) -> Self {
+      return Self {
+        prev: p,
+        h: h,
+        bridge: Bridge {
+          h: h,
+          outer_ctx: ptr_cast(Mut(u8), 0),
+          outer_val: dummy_val
+        }
+      };
+    };
+
+    pub let start = func(
+      s: Mut(Self),
+      ctx: Mut(u8),
+      on_val: Fn((Mut(u8), T) -> ()),
+      _on_err: Fn((Mut(u8), u64) -> ())
+    ) !{ Prev::Effects } {
+      s.bridge.h = s.h;
+      s.bridge.outer_ctx = ctx;
+      s.bridge.outer_val = on_val;
+      Prev::start(mut_of(s.prev), ptr_cast(Mut(u8), mut_of(s.bridge)), on_prev_val, on_prev_err);
+    };
+  };
+};
+
+// WhenAll2(Sched, A, B, TA, TB)：将两路 Sender 并发扇出到 Sched 并汇合返回 Pair(TA, TB)::Self
+pub let WhenAll2 = func(Sched: Module, A: Module, B: Module, TA: Type, TB: Type) -> Module {
+  return module {
+    let JoinState = struct {
+      rem: sync::AtomicU64,
+      has_err: sync::AtomicU64,
+      err_code: u64,
+      va: TA,
+      vb: TB,
+      a_ptr: Mut(A::Self),
+      b_ptr: Mut(B::Self),
+      outer_ctx: Mut(u8),
+      outer_val: Fn((Mut(u8), Pair(TA, TB)::Self) -> ()),
+      outer_err: Fn((Mut(u8), u64) -> ())
+    };
+
+    pub let Self = struct {
+      sched: Mut(Sched::Self),
+      a: A::Self,
+      b: B::Self,
+      st: JoinState
+    };
+    pub let Effects = !{ Sched::Effects, A::Effects, B::Effects };
+
+    let finish_one = func(j: Mut(JoinState)) {
+      let prev: u64 = sync::atomic_u64_add(mut_of(j.rem), 0 - 1, sync::MemOrder::AcqRel as u64);
+      if prev == 1 {
+        if sync::atomic_u64_load(mut_of(j.has_err), sync::MemOrder::Acquire as u64) != 0 {
+          (j.outer_err)(j.outer_ctx, j.err_code);
+        } else {
+          let out: Pair(TA, TB)::Self = Pair(TA, TB)::Self { first: j.va, second: j.vb };
+          (j.outer_val)(j.outer_ctx, out);
+        }
+      }
+    };
+
+    let on_a_val = func(raw: Mut(u8), v: TA) {
+      let j: Mut(JoinState) = ptr_cast(Mut(JoinState), raw);
+      j.va = v;
+      finish_one(j);
+    };
+
+    let on_a_err = func(raw: Mut(u8), err: u64) {
+      let j: Mut(JoinState) = ptr_cast(Mut(JoinState), raw);
+      j.err_code = err;
+      sync::atomic_u64_store(mut_of(j.has_err), 1, sync::MemOrder::Release as u64);
+      finish_one(j);
+    };
+
+    let on_b_val = func(raw: Mut(u8), v: TB) {
+      let j: Mut(JoinState) = ptr_cast(Mut(JoinState), raw);
+      j.vb = v;
+      finish_one(j);
+    };
+
+    let on_b_err = func(raw: Mut(u8), err: u64) {
+      let j: Mut(JoinState) = ptr_cast(Mut(JoinState), raw);
+      j.err_code = err;
+      sync::atomic_u64_store(mut_of(j.has_err), 1, sync::MemOrder::Release as u64);
+      finish_one(j);
+    };
+
+    let run_a = func(raw: Mut(u8)) -> u64 !{ A::Effects } {
+      let j: Mut(JoinState) = ptr_cast(Mut(JoinState), raw);
+      A::start(j.a_ptr, raw, on_a_val, on_a_err);
+      return 0;
+    };
+
+    let run_b = func(raw: Mut(u8)) -> u64 !{ B::Effects } {
+      let j: Mut(JoinState) = ptr_cast(Mut(JoinState), raw);
+      B::start(j.b_ptr, raw, on_b_val, on_b_err);
+      return 0;
+    };
+
+    let dummy_val = func(_a: Mut(u8), _b: Pair(TA, TB)::Self) {};
+    let dummy_err = func(_a: Mut(u8), _b: u64) {};
+
+    pub let make = func(sched: Mut(Sched::Self), a: A::Self, b: B::Self, def_a: TA, def_b: TB) -> Self {
+      return Self {
+        sched: sched,
+        a: a,
+        b: b,
+        st: JoinState {
+          rem: sync::atomic_u64_new(2),
+          has_err: sync::atomic_u64_new(0),
+          err_code: 0,
+          va: def_a,
+          vb: def_b,
+          a_ptr: ptr_cast(Mut(A::Self), 0),
+          b_ptr: ptr_cast(Mut(B::Self), 0),
+          outer_ctx: ptr_cast(Mut(u8), 0),
+          outer_val: dummy_val,
+          outer_err: dummy_err
+        }
+      };
+    };
+
+    pub let start = func(
+      s: Mut(Self),
+      ctx: Mut(u8),
+      on_val: Fn((Mut(u8), Pair(TA, TB)::Self) -> ()),
+      on_err: Fn((Mut(u8), u64) -> ())
+    ) !{ Sched::Effects, A::Effects, B::Effects } {
+      sync::atomic_u64_store(mut_of(s.st.rem), 2, sync::MemOrder::Release as u64);
+      sync::atomic_u64_store(mut_of(s.st.has_err), 0, sync::MemOrder::Release as u64);
+      s.st.a_ptr = mut_of(s.a);
+      s.st.b_ptr = mut_of(s.b);
+      s.st.outer_ctx = ctx;
+      s.st.outer_val = on_val;
+      s.st.outer_err = on_err;
+      let jraw: Mut(u8) = ptr_cast(Mut(u8), mut_of(s.st));
+      let ok_a: bool = Sched::schedule(s.sched, run_a, jraw);
+      if ok_a == false {
+        A::start(mut_of(s.a), jraw, on_a_val, on_a_err);
+      }
+      let ok_b: bool = Sched::schedule(s.sched, run_b, jraw);
+      if ok_b == false {
+        B::start(mut_of(s.b), jraw, on_b_val, on_b_err);
+      }
+    };
+  };
+};
