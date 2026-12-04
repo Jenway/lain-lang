@@ -1,5 +1,5 @@
 use import("std::collections")::{ Vec };
-use import("std::mem")::{ OomErr };
+use import("std::mem")::{ OomErr, UnifiedAlloc, AllocHandle };
 use import("std::option")::{ Option };
 use import("std::err")::{ Fail };
 use import("std::str")::{ eq };
@@ -74,6 +74,13 @@ pub {
     align: u32
   };
 
+  let SimdInfo = struct {
+    elem: TypeId,
+    lanes: u16,
+    size: u32,
+    align: u32
+  };
+
   let HirType = enum {
     Void
     Bool
@@ -86,6 +93,7 @@ pub {
     Fn(u32)
     FnPtr(u32)
     Array(ArrayInfo)
+    Simd(SimdInfo)
     HirNever
     TypeMeta
   };
@@ -226,9 +234,11 @@ pub {
 
   let HirHandleArm = struct {
     is_return: bool,
+    has_resume: bool,
     eff_idx: u32,
     op_idx: u32,
     bind_local: Option(HirLocalId),
+    binds: HirRange,
     body: HirExprId,
     span: Span
   };
@@ -274,6 +284,39 @@ pub {
     size: u32
   };
 
+  let SimdOpKind = enum(u8) {
+    SplatU8x16 = 0,
+    LoadU8x16 = 1,
+    EqMaskU8x16 = 2,
+    AndU8x16 = 3,
+    OrU8x16 = 4,
+    XorU8x16 = 5,
+    CtzU32 = 6
+  };
+
+  let HirSimdOp = struct {
+    kind: SimdOpKind,
+    a: HirExprId,
+    b: HirExprId
+  };
+
+  let HirContextRead = struct {
+    val_global: u32,
+    init_global: u32,
+    default_expr: HirExprId
+  };
+
+  let HirContextBind = struct {
+    val_global: u32,
+    init_global: u32,
+    val_expr: HirExprId
+  };
+
+  let HirContextBlock = struct {
+    binds: HirRange,
+    body: HirExprId
+  };
+
   let HirExprKind = enum {
     IntConst(i64)
     BoolConst(bool)
@@ -305,6 +348,10 @@ pub {
     Loop(HirLoopId)
     Global(u32)
     Assume(HirExprId)
+    Resume(HirExprId)
+    SimdOp(HirSimdOp)
+    ContextRead(HirContextRead)
+    ContextBlock(HirContextBlock)
     Unreachable
   };
 
@@ -373,6 +420,7 @@ pub let HirModule = module {
   let ByteVec = Vec(u8);
   let LoopVec = Vec(HirLoop);
   let GlobalVec = Vec(HirGlobal);
+  let CtxBindVec = Vec(HirContextBind);
 
   pub {
     let Self = struct {
@@ -391,38 +439,71 @@ pub let HirModule = module {
       variants: VariantVec,
       match_arms: MatchArmVec,
       handle_arms: HandleArmVec,
+      handle_binds: LocalIdVec,
       str_lits: StrLitVec,
       str_bytes: ByteVec,
       loop_locals: LocalIdVec,
       loops: LoopVec,
       globals: GlobalVec,
+      ctx_binds: CtxBindVec,
       failed: bool
     };
 
-    let new = func() -> Self {
+    let with_alloc = func(a: AllocHandle.Self) -> Self {
       return Self {
-        types: TypeVec::new(),
-        structs: StructVec::new(),
-        fields: FieldVec::new(),
-        fns: FnVec::new(),
-        params: ParamVec::new(),
-        locals: LocalVec::new(),
-        exprs: ExprVec::new(),
-        stmts: StmtVec::new(),
-        expr_lists: ExprIdVec::new(),
-        stmt_lists: StmtIdVec::new(),
-        inits: InitVec::new(),
-        enums: EnumVec::new(),
-        variants: VariantVec::new(),
-        match_arms: MatchArmVec::new(),
-        handle_arms: HandleArmVec::new(),
-        str_lits: StrLitVec::new(),
-        str_bytes: ByteVec::new(),
-        loop_locals: LocalIdVec::new(),
-        loops: LoopVec::new(),
-        globals: GlobalVec::new(),
+        types: TypeVec::with_alloc(a),
+        structs: StructVec::with_alloc(a),
+        fields: FieldVec::with_alloc(a),
+        fns: FnVec::with_alloc(a),
+        params: ParamVec::with_alloc(a),
+        locals: LocalVec::with_alloc(a),
+        exprs: ExprVec::with_alloc(a),
+        stmts: StmtVec::with_alloc(a),
+        expr_lists: ExprIdVec::with_alloc(a),
+        stmt_lists: StmtIdVec::with_alloc(a),
+        inits: InitVec::with_alloc(a),
+        enums: EnumVec::with_alloc(a),
+        variants: VariantVec::with_alloc(a),
+        match_arms: MatchArmVec::with_alloc(a),
+        handle_arms: HandleArmVec::with_alloc(a),
+        handle_binds: LocalIdVec::with_alloc(a),
+        str_lits: StrLitVec::with_alloc(a),
+        str_bytes: ByteVec::with_alloc(a),
+        loop_locals: LocalIdVec::with_alloc(a),
+        loops: LoopVec::with_alloc(a),
+        globals: GlobalVec::with_alloc(a),
+        ctx_binds: CtxBindVec::with_alloc(a),
         failed: false
       };
+    };
+
+    let new = func() -> Self {
+      return with_alloc(UnifiedAlloc::new());
+    };
+
+    let deinit = func(h: Mut(Self)) {
+      h.types.deinit();
+      h.structs.deinit();
+      h.fields.deinit();
+      h.fns.deinit();
+      h.params.deinit();
+      h.locals.deinit();
+      h.exprs.deinit();
+      h.stmts.deinit();
+      h.expr_lists.deinit();
+      h.stmt_lists.deinit();
+      h.inits.deinit();
+      h.enums.deinit();
+      h.variants.deinit();
+      h.match_arms.deinit();
+      h.handle_arms.deinit();
+      h.handle_binds.deinit();
+      h.str_lits.deinit();
+      h.str_bytes.deinit();
+      h.loop_locals.deinit();
+      h.loops.deinit();
+      h.globals.deinit();
+      h.ctx_binds.deinit();
     };
 
     let type_count = func(h: Ref(Self)) -> u32 {
@@ -737,6 +818,26 @@ pub let HirModule = module {
       return h.handle_arms.get(idx as u64);
     };
 
+    let add_handle_bind = func(h: Mut(Self), lid: HirLocalId) !{ OomErr } -> u32 {
+      let id: u32 = h.handle_binds.len() as u32;
+      h.handle_binds.push(lid);
+      return id;
+    };
+
+    let handle_bind_at = func(h: Ref(Self), idx: u32) -> HirLocalId {
+      return h.handle_binds.get(idx as u64);
+    };
+
+    let add_ctx_bind = func(h: Mut(Self), b: HirContextBind) !{ OomErr } -> u32 {
+      let id: u32 = h.ctx_binds.len() as u32;
+      h.ctx_binds.push(b);
+      return id;
+    };
+
+    let ctx_bind_at = func(h: Ref(Self), idx: u32) -> HirContextBind {
+      return h.ctx_binds.get(idx as u64);
+    };
+
     let take = func(h: Mut(Self)) -> Self {
       let out0: Self = Self {
         types: deref(h).types.take(),
@@ -754,11 +855,13 @@ pub let HirModule = module {
         variants: deref(h).variants.take(),
         match_arms: deref(h).match_arms.take(),
         handle_arms: deref(h).handle_arms.take(),
+        handle_binds: deref(h).handle_binds.take(),
         str_lits: deref(h).str_lits.take(),
         str_bytes: deref(h).str_bytes.take(),
         loop_locals: deref(h).loop_locals.take(),
         loops: deref(h).loops.take(),
         globals: deref(h).globals.take(),
+        ctx_binds: deref(h).ctx_binds.take(),
         failed: deref(h).failed
       };
       return reloc(out0);

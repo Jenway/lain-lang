@@ -1,6 +1,6 @@
 let diag = import("std::diag");
 use import("std::collections")::{ Vec };
-use import("std::mem")::{ Allocator, SystemAlloc, OomErr, align_up };
+use import("std::mem")::{ Allocator, SystemAlloc, UnifiedAlloc, AllocHandle, OomErr, align_up };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq, parse_i64 };
 use import("frontend::syntax::span")::{ Span, SourceId };
@@ -13,7 +13,7 @@ use import("frontend::ast::model")::{
 };
 use import("frontend::sema::hir")::{
   HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirStmtId, HirRange,
-  SemaErr, SemaErrKind, SemaFail, IntInfo, ArrayInfo, HirType, FieldInfo, StructInfo, HirParam, HirLocal,
+  SemaErr, SemaErrKind, SemaFail, IntInfo, ArrayInfo, SimdInfo, HirType, FieldInfo, StructInfo, HirParam, HirLocal,
   HirUnary, HirBinary, HirCall, HirIf, HirBlock, HirField, HirFieldInit,
   HirStructLit, HirCast, HirExprKind, HirExpr, HirLet, HirAssign, HirWhile,
   HirStmt, HirFn, VariantInfo, EnumInfo, HirEnumLit, HirMatchArm, HirMatch,
@@ -39,6 +39,9 @@ pub {
     is_pub: bool,
     evaluated: bool,
     is_global: bool,
+    has_effs: bool,
+    eff_start: u32,
+    eff_len: u32,
     ty: TypeId,
     val: u64,
     mod_idx: i64
@@ -79,7 +82,10 @@ pub {
 
   let SigDefInfo = struct {
     name: Slice(u8),
-    items: IdRange
+    items: IdRange,
+    tp_start: u32,
+    tp_len: u32,
+    def_mod: Option(u32)
   };
 
   let ActiveMod = struct {
@@ -111,12 +117,18 @@ pub {
   let FnPtrInfo = struct {
     params: HirRange,
     ret: TypeId,
-    pad: u32
+    effs: HirRange
   };
 
   let StructExprInfo = struct {
     expr: ExprId,
     mod_idx: i64
+  };
+
+  let InstIndex = struct {
+    buckets: Vec(u32),
+    next: Vec(u32),
+    hashes: Vec(u64)
   };
 
   let LoopKind = struct {
@@ -158,6 +170,20 @@ pub {
     Fields(CtFields)
   };
 
+  let ContextDefInfo = struct {
+    name: Slice(u8),
+    ty: TypeId,
+    default_expr: HirExprId,
+    val_global: u32,
+    init_global: u32,
+    def_mod: Option(u32)
+  };
+
+  let ConstCtxEntry = struct {
+    ctx_idx: u32,
+    val_expr: HirExprId
+  };
+
   let Ctx = struct {
     hir: HirModule,
     globals: Scope,
@@ -172,9 +198,15 @@ pub {
     generic_fn_insts: Vec(GenericFnInst),
     generic_ty_insts: Vec(GenericTyInst),
     generic_mod_insts: Vec(GenericModInst),
+    gfn_index: InstIndex,
+    gty_index: InstIndex,
+    gmod_index: InstIndex,
     generic_type_args: Vec(TypeId),
     modules: Vec(ModuleDefInfo),
     mod_syms: Vec(SymEntry),
+    mod_sym_buckets: Vec(u32),
+    mod_sym_next: Vec(u32),
+    mod_sym_hashes: Vec(u64),
     sigs: Vec(SigDefInfo),
     effects: Vec(EffectDefInfo),
     eff_insts: Vec(EffInst),
@@ -206,8 +238,25 @@ pub {
     cur_ret: TypeId,
     cur_mod: Option(u32),
     active_mods: Vec(ActiveMod),
+    contexts: Vec(ContextDefInfo),
+    const_ctxs: Vec(ConstCtxEntry),
     fn_ptrs: Vec(FnPtrInfo),
     fn_ptr_params: TypeIdVec,
+    fn_ptr_effs: Vec(u32),
+    fptr_eff_buf: Vec(u32),
+    const_effs: Vec(u32),
+    sig_tp_names: Vec(Span),
+    sig_tp_tids: Vec(TypeId),
+    resume_ret_tid: Option(TypeId),
+    resume_used: bool,
+    ty_buckets: Vec(u32),
+    ty_next: Vec(u32),
+    ty_hashes: Vec(u64),
+    slice_cache: Vec(u32),
+    mut_slice_cache: Vec(u32),
+    fptr_buckets: Vec(u32),
+    fptr_next: Vec(u32),
+    fptr_hashes: Vec(u64),
     struct_exprs: Vec(StructExprInfo),
     enum_exprs: Vec(StructExprInfo),
     loop_stack: Vec(LoopKind),
@@ -218,7 +267,8 @@ pub {
     first_err: SemaErr,
     src_text: Slice(u8),
     pending_detail: Slice(u8),
-    target_os: u64
+    target_os: u64,
+    alloc: AllocHandle.Self
   };
 };
 
@@ -230,19 +280,67 @@ pub let void_t = func() -> TypeId {
   return TypeId { idx: 0 };
 };
 
+let hash_mod_sym = func(midx: u32, name: Slice(u8)) -> u64 {
+  let h: u64 = ((midx as u64) + 1) * 0x9e3779b97f4a7c15;
+  let i: u64 = 0;
+  while i < name.len {
+    h = (h ^ (name[i] as u64)) * 0x100000001b3;
+    i = i + 1;
+  };
+  return h;
+};
+
+let rehash_mod_syms = func(c: Mut(Ctx), new_cap: u64) !{ OomErr } {
+  c.mod_sym_buckets.truncate(0);
+  let bi: u64 = 0;
+  while bi < new_cap {
+    c.mod_sym_buckets.push(0);
+    bi = bi + 1;
+  };
+  let mask: u64 = new_cap - 1;
+  let n: u64 = c.mod_sym_next.len();
+  let i: u64 = 0;
+  while i < n {
+    let b: u64 = c.mod_sym_hashes.get(i) & mask;
+    let head: u32 = c.mod_sym_buckets.get(b);
+    c.mod_sym_next.set(i, head);
+    c.mod_sym_buckets.set(b, (i + 1) as u32);
+    i = i + 1;
+  };
+};
+
 pub let mod_define = func(c: Mut(Ctx), midx: u32, name: Slice(u8), kind: SymKind) ?{ al: Allocator = SystemAlloc } !{ OomErr } {
+  let idx: u32 = c.mod_syms.len() as u32;
   c.mod_syms.push(SymEntry { name: name, kind: kind, depth: midx, pad: 0 });
+  let h: u64 = hash_mod_sym(midx, name);
+  if c.mod_sym_buckets.len() == 0 {
+    rehash_mod_syms(c, 256);
+  } else if (c.mod_syms.len() * 2) >= c.mod_sym_buckets.len() {
+    rehash_mod_syms(c, c.mod_sym_buckets.len() * 2);
+  }
+  let b: u64 = h & (c.mod_sym_buckets.len() - 1);
+  let head: u32 = c.mod_sym_buckets.get(b);
+  c.mod_sym_hashes.push(h);
+  c.mod_sym_next.push(head);
+  c.mod_sym_buckets.set(b, idx + 1);
 };
 
 pub let mod_lookup = func(c: Mut(Ctx), midx: u32, name: Slice(u8)) -> Option(SymEntry) {
-  let n: u64 = c.mod_syms.len();
-  let i: u64 = n;
-  while i > 0 {
-    let e: SymEntry = c.mod_syms.get(i - 1);
-    if (e.depth == midx) and eq(e.name, name) {
-      return Option(SymEntry)::some(e);
+  if c.mod_sym_buckets.len() == 0 {
+    return Option(SymEntry)::none();
+  }
+  let h: u64 = hash_mod_sym(midx, name);
+  let b: u64 = h & (c.mod_sym_buckets.len() - 1);
+  let cur: u32 = c.mod_sym_buckets.get(b);
+  while cur > 0 {
+    let i: u64 = (cur - 1) as u64;
+    if c.mod_sym_hashes.get(i) == h {
+      let e: SymEntry = c.mod_syms.get(i);
+      if (e.depth == midx) and eq(e.name, name) {
+        return Option(SymEntry)::some(e);
+      }
     }
-    i = i - 1;
+    cur = c.mod_sym_next.get(i);
   };
   return Option(SymEntry)::none();
 };
@@ -297,6 +395,7 @@ pub let type_tag = func(t: HirType) -> u32 {
     Fn(_) => 8,
     FnPtr(_) => 12,
     Array(_) => 11,
+    Simd(_) => 13,
     HirNever => 9,
     TypeMeta => 10,
   };
@@ -359,6 +458,13 @@ pub let same_hir_type = func(a: HirType, b: HirType) -> bool {
     let lb: u64 = match b { Array(bi) => bi.len, _ => 0 };
     return (ea.idx == eb.idx) and (la == lb);
   }
+  if tag == 13 {
+    let ea: TypeId = match a { Simd(si) => si.elem, _ => void_t() };
+    let eb: TypeId = match b { Simd(si) => si.elem, _ => void_t() };
+    let la: u16 = match a { Simd(si) => si.lanes, _ => 0 as u16 };
+    let lb: u16 = match b { Simd(si) => si.lanes, _ => 0 as u16 };
+    return (ea.idx == eb.idx) and (la == lb);
+  }
   return true;
 };
 
@@ -376,41 +482,170 @@ pub let is_comparison = func(op: BinOp) -> bool {
   };
 };
 
-pub let new_ctx = func(text: Slice(u8)) -> Ctx {
+pub let new_inst_index_with_alloc = func(a: AllocHandle.Self) -> InstIndex {
+  return InstIndex { buckets: Vec(u32)::with_alloc(a), next: Vec(u32)::with_alloc(a), hashes: Vec(u64)::with_alloc(a) };
+};
+
+pub let new_inst_index = func() -> InstIndex {
+  return new_inst_index_with_alloc(UnifiedAlloc::new());
+};
+
+pub let hash_inst_key = func(gidx: u32, buf: Ref(TypeIdVec), base: u64, len: u64) -> u64 {
+  let h: u64 = ((gidx as u64) + 1) * 0x9e3779b97f4a7c15;
+  h = (h ^ len) * 0x100000001b3;
+  let i: u64 = 0;
+  while i < len {
+    h = (h ^ (buf.get(base + i).idx as u64)) * 0x100000001b3;
+    i = i + 1;
+  };
+  return h;
+};
+
+let rehash_inst_index = func(idx: Mut(InstIndex), new_cap: u64) !{ OomErr } {
+  idx.buckets.truncate(0);
+  let bi: u64 = 0;
+  while bi < new_cap {
+    idx.buckets.push(0);
+    bi = bi + 1;
+  };
+  let mask: u64 = new_cap - 1;
+  let n: u64 = idx.next.len();
+  let i: u64 = 0;
+  while i < n {
+    let b: u64 = idx.hashes.get(i) & mask;
+    let head: u32 = idx.buckets.get(b);
+    idx.next.set(i, head);
+    idx.buckets.set(b, (i + 1) as u32);
+    i = i + 1;
+  };
+};
+
+pub let inst_index_push = func(idx: Mut(InstIndex), h: u64) !{ OomErr } {
+  let entry_i: u64 = idx.next.len();
+  if idx.buckets.len() == 0 {
+    rehash_inst_index(idx, 32);
+  } else if (entry_i * 2) >= idx.buckets.len() {
+    rehash_inst_index(idx, idx.buckets.len() * 2);
+  }
+  let b: u64 = h & (idx.buckets.len() - 1);
+  let head: u32 = idx.buckets.get(b);
+  idx.hashes.push(h);
+  idx.next.push(head);
+  idx.buckets.set(b, (entry_i + 1) as u32);
+};
+
+pub let deinit_inst_index = func(idx: Mut(InstIndex)) {
+  idx.buckets.deinit();
+  idx.next.deinit();
+  idx.hashes.deinit();
+};
+
+pub let deinit_ctx = func(c: Mut(Ctx)) {
+  HirModule::deinit(mut_of(c.hir));
+  Scope::deinit(mut_of(c.globals));
+  Scope::deinit(mut_of(c.locals));
+  Scope::deinit(mut_of(c.type_params));
+  c.struct_tys.deinit();
+  c.enum_tys.deinit();
+  c.decls.deinit();
+  c.fn_decls.deinit();
+  c.fn_checked.deinit();
+  c.generic_fns.deinit();
+  c.generic_fn_insts.deinit();
+  c.generic_ty_insts.deinit();
+  c.generic_mod_insts.deinit();
+  deinit_inst_index(mut_of(c.gfn_index));
+  deinit_inst_index(mut_of(c.gty_index));
+  deinit_inst_index(mut_of(c.gmod_index));
+  c.generic_type_args.deinit();
+  c.modules.deinit();
+  c.mod_syms.deinit();
+  c.mod_sym_buckets.deinit();
+  c.mod_sym_next.deinit();
+  c.mod_sym_hashes.deinit();
+  c.sigs.deinit();
+  c.effects.deinit();
+  c.eff_insts.deinit();
+  c.cur_effs.deinit();
+  c.handled_effs.deinit();
+  c.fn_eff_ranges.deinit();
+  c.fn_effs.deinit();
+  c.mod_fns.deinit();
+  c.mod_decl_buf.deinit();
+  c.consts.deinit();
+  c.arg_buf.deinit();
+  c.stmt_buf.deinit();
+  c.arm_buf.deinit();
+  c.harm_buf.deinit();
+  c.init_buf.deinit();
+  c.tid_buf.deinit();
+  c.expr_buf.deinit();
+  c.active_mods.deinit();
+  c.contexts.deinit();
+  c.const_ctxs.deinit();
+  c.fn_ptrs.deinit();
+  c.fn_ptr_params.deinit();
+  c.ty_buckets.deinit();
+  c.ty_next.deinit();
+  c.ty_hashes.deinit();
+  c.slice_cache.deinit();
+  c.mut_slice_cache.deinit();
+  c.fptr_buckets.deinit();
+  c.fptr_next.deinit();
+  c.fptr_hashes.deinit();
+  c.fn_ptr_effs.deinit();
+  c.fptr_eff_buf.deinit();
+  c.const_effs.deinit();
+  c.sig_tp_names.deinit();
+  c.sig_tp_tids.deinit();
+  c.struct_exprs.deinit();
+  c.enum_exprs.deinit();
+  c.loop_stack.deinit();
+  c.loop_param_tys.deinit();
+  c.ct_vars.deinit();
+};
+
+pub let new_ctx_with_alloc = func(text: Slice(u8), a: AllocHandle.Self) -> Ctx {
   return Ctx {
-    hir: HirModule::new(),
-    globals: Scope::new(),
-    locals: Scope::new(),
-    type_params: Scope::new(),
-    struct_tys: Vec(TypeId)::new(),
-    enum_tys: Vec(TypeId)::new(),
-    decls: Vec(FlatDecl)::new(),
-    fn_decls: Vec(FlatDecl)::new(),
-    fn_checked: Vec(bool)::new(),
-    generic_fns: Vec(GenericFnDef)::new(),
-    generic_fn_insts: Vec(GenericFnInst)::new(),
-    generic_ty_insts: Vec(GenericTyInst)::new(),
-    generic_mod_insts: Vec(GenericModInst)::new(),
-    generic_type_args: Vec(TypeId)::new(),
-    modules: Vec(ModuleDefInfo)::new(),
-    mod_syms: Vec(SymEntry)::new(),
-    sigs: Vec(SigDefInfo)::new(),
-    effects: Vec(EffectDefInfo)::new(),
-    eff_insts: Vec(EffInst)::new(),
-    cur_effs: Vec(u32)::new(),
-    handled_effs: Vec(u32)::new(),
-    fn_eff_ranges: Vec(HirRange)::new(),
-    fn_effs: Vec(u32)::new(),
-    mod_fns: Vec(ModFnEntry)::new(),
-    mod_decl_buf: Vec(FlatDecl)::new(),
-    consts: Vec(ConstDecl)::new(),
-    arg_buf: ArgVec::new(),
-    stmt_buf: StmtVec::new(),
-    arm_buf: Vec(HirMatchArm)::new(),
-    harm_buf: Vec(HirHandleArm)::new(),
-    init_buf: Vec(HirFieldInit)::new(),
-    tid_buf: TypeIdVec::new(),
-    expr_buf: Vec(ExprId)::new(),
+    hir: HirModule::with_alloc(a),
+    globals: Scope::with_alloc(a),
+    locals: Scope::with_alloc(a),
+    type_params: Scope::with_alloc(a),
+    struct_tys: Vec(TypeId)::with_alloc(a),
+    enum_tys: Vec(TypeId)::with_alloc(a),
+    decls: Vec(FlatDecl)::with_alloc(a),
+    fn_decls: Vec(FlatDecl)::with_alloc(a),
+    fn_checked: Vec(bool)::with_alloc(a),
+    generic_fns: Vec(GenericFnDef)::with_alloc(a),
+    generic_fn_insts: Vec(GenericFnInst)::with_alloc(a),
+    generic_ty_insts: Vec(GenericTyInst)::with_alloc(a),
+    generic_mod_insts: Vec(GenericModInst)::with_alloc(a),
+    gfn_index: new_inst_index_with_alloc(a),
+    gty_index: new_inst_index_with_alloc(a),
+    gmod_index: new_inst_index_with_alloc(a),
+    generic_type_args: Vec(TypeId)::with_alloc(a),
+    modules: Vec(ModuleDefInfo)::with_alloc(a),
+    mod_syms: Vec(SymEntry)::with_alloc(a),
+    mod_sym_buckets: Vec(u32)::with_alloc(a),
+    mod_sym_next: Vec(u32)::with_alloc(a),
+    mod_sym_hashes: Vec(u64)::with_alloc(a),
+    sigs: Vec(SigDefInfo)::with_alloc(a),
+    effects: Vec(EffectDefInfo)::with_alloc(a),
+    eff_insts: Vec(EffInst)::with_alloc(a),
+    cur_effs: Vec(u32)::with_alloc(a),
+    handled_effs: Vec(u32)::with_alloc(a),
+    fn_eff_ranges: Vec(HirRange)::with_alloc(a),
+    fn_effs: Vec(u32)::with_alloc(a),
+    mod_fns: Vec(ModFnEntry)::with_alloc(a),
+    mod_decl_buf: Vec(FlatDecl)::with_alloc(a),
+    consts: Vec(ConstDecl)::with_alloc(a),
+    arg_buf: ArgVec::with_alloc(a),
+    stmt_buf: StmtVec::with_alloc(a),
+    arm_buf: Vec(HirMatchArm)::with_alloc(a),
+    harm_buf: Vec(HirHandleArm)::with_alloc(a),
+    init_buf: Vec(HirFieldInit)::with_alloc(a),
+    tid_buf: TypeIdVec::with_alloc(a),
+    expr_buf: Vec(ExprId)::with_alloc(a),
     void_tid: void_t(),
     bool_tid: void_t(),
     i64_tid: void_t(),
@@ -424,21 +659,43 @@ pub let new_ctx = func(text: Slice(u8)) -> Ctx {
     type_info_tid: void_t(),
     cur_ret: void_t(),
     cur_mod: Option(u32)::none(),
-    active_mods: Vec(ActiveMod)::new(),
-    fn_ptrs: Vec(FnPtrInfo)::new(),
-    fn_ptr_params: TypeIdVec::new(),
-    struct_exprs: Vec(StructExprInfo)::new(),
-    enum_exprs: Vec(StructExprInfo)::new(),
-    loop_stack: Vec(LoopKind)::new(),
-    loop_param_tys: TypeIdVec::new(),
-    ct_vars: Vec(CtVar)::new(),
+    active_mods: Vec(ActiveMod)::with_alloc(a),
+    contexts: Vec(ContextDefInfo)::with_alloc(a),
+    const_ctxs: Vec(ConstCtxEntry)::with_alloc(a),
+    fn_ptrs: Vec(FnPtrInfo)::with_alloc(a),
+    fn_ptr_params: TypeIdVec::with_alloc(a),
+    fn_ptr_effs: Vec(u32)::with_alloc(a),
+    fptr_eff_buf: Vec(u32)::with_alloc(a),
+    const_effs: Vec(u32)::with_alloc(a),
+    sig_tp_names: Vec(Span)::with_alloc(a),
+    sig_tp_tids: Vec(TypeId)::with_alloc(a),
+    resume_ret_tid: Option(TypeId)::none(),
+    resume_used: false,
+    ty_buckets: Vec(u32)::with_alloc(a),
+    ty_next: Vec(u32)::with_alloc(a),
+    ty_hashes: Vec(u64)::with_alloc(a),
+    slice_cache: Vec(u32)::with_alloc(a),
+    mut_slice_cache: Vec(u32)::with_alloc(a),
+    fptr_buckets: Vec(u32)::with_alloc(a),
+    fptr_next: Vec(u32)::with_alloc(a),
+    fptr_hashes: Vec(u64)::with_alloc(a),
+    struct_exprs: Vec(StructExprInfo)::with_alloc(a),
+    enum_exprs: Vec(StructExprInfo)::with_alloc(a),
+    loop_stack: Vec(LoopKind)::with_alloc(a),
+    loop_param_tys: TypeIdVec::with_alloc(a),
+    ct_vars: Vec(CtVar)::with_alloc(a),
     in_bodies: false,
     failed: false,
     first_err: SemaErr { kind: SemaErrKind::Unsupported, span: Span::empty(SourceId { idx: 0 }, 0 as u32), detail: "" },
     src_text: text,
     pending_detail: blank(),
-    target_os: default_os()
+    target_os: default_os(),
+    alloc: a
   };
+};
+
+pub let new_ctx = func(text: Slice(u8)) -> Ctx {
+  return new_ctx_with_alloc(text, UnifiedAlloc::new());
 };
 
 pub let sema_err_kind = func(k: SemaErrKind) -> Slice(u8) {
@@ -627,23 +884,101 @@ pub let seed_builtins = func(c: Mut(Ctx), sp: Span) !{ OomErr, SemaFail } {
 };
 
 
-pub let intern = func(c: Mut(Ctx), t: HirType) !{ OomErr } -> TypeId {
-  let n: u64 = c.hir.types.len();
+let hash_hir_type = func(t: HirType) -> u64 {
+  let tag: u64 = type_tag(t) as u64;
+  let h: u64 = (tag + 1) * 0x9e3779b97f4a7c15;
+  if tag == 2 {
+    let b: u64 = type_bits(t) as u64;
+    let s: u64 = if type_signed(t) { 1 } else { 0 };
+    return h ^ ((b * 0x100000001b3) + s);
+  }
+  if tag == 3 {
+    return h ^ ((type_bits(t) as u64) * 0x100000001b3);
+  }
+  if (tag == 4) or (tag == 5) {
+    return h ^ ((type_inner(t).idx as u64) * 0x9e3779b97f4a7c15);
+  }
+  if (tag == 6) or (tag == 7) or (tag == 8) or (tag == 12) {
+    return h ^ ((type_index(t) as u64) * 0x9e3779b97f4a7c15);
+  }
+  if tag == 11 {
+    let ea: u64 = match t { Array(ai) => ai.elem.idx as u64, _ => 0 };
+    let la: u64 = match t { Array(ai) => ai.len, _ => 0 };
+    return h ^ (ea * 0x9e3779b97f4a7c15) ^ (la * 0x100000001b3);
+  }
+  if tag == 13 {
+    let ea: u64 = match t { Simd(si) => si.elem.idx as u64, _ => 0 };
+    let la: u64 = match t { Simd(si) => si.lanes as u64, _ => 0 };
+    return h ^ (ea * 0x9e3779b97f4a7c15) ^ (la * 0x100000001b3);
+  }
+  return h;
+};
+
+let rehash_ty_table = func(c: Mut(Ctx), new_cap: u64) !{ OomErr } {
+  c.ty_buckets.truncate(0);
+  let bi: u64 = 0;
+  while bi < new_cap {
+    c.ty_buckets.push(0);
+    bi = bi + 1;
+  };
+  let mask: u64 = new_cap - 1;
+  let n: u64 = c.ty_next.len();
   let i: u64 = 0;
-  let hit: bool = false;
-  let at: u32 = 0;
-  while (i < n) and (hit == false) {
-    let cur: HirType = c.hir.types.get(i);
-    if same_hir_type(cur, t) {
-      hit = true;
-      at = i as u32;
-    }
+  while i < n {
+    let b: u64 = c.ty_hashes.get(i) & mask;
+    let head: u32 = c.ty_buckets.get(b);
+    c.ty_next.set(i, head);
+    c.ty_buckets.set(b, (i + 1) as u32);
     i = i + 1;
   };
-  if hit {
-    return TypeId { idx: at };
+};
+
+let sync_ty_index = func(c: Mut(Ctx)) !{ OomErr } {
+  let total: u64 = c.hir.types.len();
+  let cur_n: u64 = c.ty_next.len();
+  if cur_n >= total {
+    return;
   }
-  return HirModule::add_type(mut_of(c.hir), t);
+  if c.ty_buckets.len() == 0 {
+    rehash_ty_table(c, 64);
+  }
+  let i: u64 = cur_n;
+  while i < total {
+    if (i * 2) >= c.ty_buckets.len() {
+      rehash_ty_table(c, c.ty_buckets.len() * 2);
+    }
+    let ht: HirType = HirModule::type_at(ref_of(c.hir), TypeId { idx: i as u32 });
+    let h: u64 = hash_hir_type(ht);
+    let b: u64 = h & (c.ty_buckets.len() - 1);
+    let head: u32 = c.ty_buckets.get(b);
+    c.ty_hashes.push(h);
+    c.ty_next.push(head);
+    c.ty_buckets.set(b, (i + 1) as u32);
+    i = i + 1;
+  };
+};
+
+pub let intern = func(c: Mut(Ctx), t: HirType) !{ OomErr } -> TypeId {
+  sync_ty_index(c);
+  let h: u64 = hash_hir_type(t);
+  let b_len: u64 = c.ty_buckets.len();
+  if b_len > 0 {
+    let b: u64 = h & (b_len - 1);
+    let cur: u32 = c.ty_buckets.get(b);
+    while cur > 0 {
+      let ui: u64 = (cur - 1) as u64;
+      if c.ty_hashes.get(ui) == h {
+        let existing: HirType = HirModule::type_at(ref_of(c.hir), TypeId { idx: ui as u32 });
+        if same_hir_type(existing, t) {
+          return TypeId { idx: ui as u32 };
+        }
+      }
+      cur = c.ty_next.get(ui);
+    };
+  }
+  let tid: TypeId = HirModule::add_type(mut_of(c.hir), t);
+  sync_ty_index(c);
+  return tid;
 };
 
 pub let struct_tid = func(c: Mut(Ctx), idx: u32) -> TypeId {
@@ -688,6 +1023,7 @@ pub let type_size = func(c: Mut(Ctx), t: TypeId) -> u32 {
     Fn(_) => 8,
     FnPtr(_) => 8,
     Array(ai) => ai.size,
+    Simd(si) => si.size,
     HirNever => 0,
     TypeMeta => 0,
   };
@@ -707,6 +1043,7 @@ pub let type_align = func(c: Mut(Ctx), t: TypeId) -> u32 {
     Fn(_) => 8,
     FnPtr(_) => 8,
     Array(ai) => ai.align,
+    Simd(si) => si.align,
     HirNever => 1,
     TypeMeta => 1,
   };
@@ -773,7 +1110,32 @@ pub let fn_matches_ptr = func(c: Mut(Ctx), fid: u32, fp: u32) -> bool {
     }
     i = i + 1;
   };
-  return same_type(c, f.ret_ty, fi.ret);
+  if same_type(c, f.ret_ty, fi.ret) == false {
+    return false;
+  }
+  if (fid as u64) < c.fn_eff_ranges.len() {
+    let er: HirRange = c.fn_eff_ranges.get(fid as u64);
+    let ei: u32 = 0;
+    while ei < er.len {
+      let eidx: u32 = c.fn_effs.get((er.start + ei) as u64);
+      let ed: EffectDefInfo = c.effects.get(eidx as u64);
+      if eq(ed.name, "Trap") == false {
+        let found_e: bool = false;
+        let fi_ei: u32 = 0;
+        while fi_ei < fi.effs.len {
+          if c.fn_ptr_effs.get((fi.effs.start + fi_ei) as u64) == eidx {
+            found_e = true;
+          }
+          fi_ei = fi_ei + 1;
+        };
+        if found_e == false {
+          return false;
+        }
+      }
+      ei = ei + 1;
+    };
+  }
+  return true;
 };
 
 pub let is_never_ty = func(c: Mut(Ctx), t: TypeId) -> bool {
@@ -807,32 +1169,6 @@ pub let assign_compat = func(c: Mut(Ctx), want: TypeId, got: TypeId) -> bool {
   if same_type(c, want, got) {
     return true;
   }
-  let ta: HirType = HirModule::type_at(ref_of(c.hir), want);
-  let tb: HirType = HirModule::type_at(ref_of(c.hir), got);
-  let kw: u32 = type_tag(ta);
-  let kg: u32 = type_tag(tb);
-  if kw == 5 {
-    if kg == 5 {
-      return true;
-    }
-    return false;
-  }
-  if kw == 4 {
-    if (kg == 4) or (kg == 5) {
-      return true;
-    }
-    return false;
-  }
-  return false;
-};
-
-pub let assign_compat = func(c: Mut(Ctx), want: TypeId, got: TypeId) -> bool {
-  if is_never_ty(c, got) {
-    return true;
-  }
-  if same_type(c, want, got) {
-    return true;
-  }
   let tw: HirType = HirModule::type_at(ref_of(c.hir), want);
   let tg: HirType = HirModule::type_at(ref_of(c.hir), got);
   let kw: u32 = type_tag(tw);
@@ -842,6 +1178,35 @@ pub let assign_compat = func(c: Mut(Ctx), want: TypeId, got: TypeId) -> bool {
   }
   if kw == 4 {
     return (kg == 4) or (kg == 5);
+  }
+  if (kw == 12) and (kg == 12) {
+    let w_idx: u32 = type_index(tw);
+    let g_idx: u32 = type_index(tg);
+    let wf: FnPtrInfo = c.fn_ptrs.get(w_idx as u64);
+    let gf: FnPtrInfo = c.fn_ptrs.get(g_idx as u64);
+    if (wf.params.len != gf.params.len) or (same_type(c, wf.ret, gf.ret) == false) {
+      return false;
+    }
+    let pi: u32 = 0;
+    while pi < wf.params.len {
+      let wp: TypeId = c.fn_ptr_params.get((wf.params.start + pi) as u64);
+      let gp: TypeId = c.fn_ptr_params.get((gf.params.start + pi) as u64);
+      if same_type(c, wp, gp) == false { return false; }
+      pi = pi + 1;
+    };
+    let gi: u32 = 0;
+    while gi < gf.effs.len {
+      let ge: u32 = c.fn_ptr_effs.get((gf.effs.start + gi) as u64);
+      let ok_e: bool = false;
+      let wi: u32 = 0;
+      while wi < wf.effs.len {
+        if c.fn_ptr_effs.get((wf.effs.start + wi) as u64) == ge { ok_e = true; }
+        wi = wi + 1;
+      };
+      if ok_e == false { return false; }
+      gi = gi + 1;
+    };
+    return true;
   }
   return false;
 };
@@ -976,6 +1341,26 @@ pub let resolve_path_sym = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(C
           ModuleDef(mi) => {
             next = mod_lookup(c, mi, seg);
           },
+          BuiltinTy(tid) => {
+            let ami: u64 = c.active_mods.len();
+            while ami > 0 {
+              ami = ami - 1;
+              let am: ActiveMod = c.active_mods.get(ami);
+              let minfo: ModuleDefInfo = c.modules.get(am.mi as u64);
+              let is_self: bool = match minfo.self_tid {
+                Some(st) => same_type(c, st, tid),
+                None => false
+              };
+              if is_self {
+                let cand: Option(SymEntry) = mod_lookup(c, am.mi, seg);
+                let has_cand: bool = match cand { Some(_) => true, None => false };
+                if has_cand {
+                  next = cand;
+                  ami = 0;
+                }
+              }
+            };
+          },
           _ => {},
         };
       },
@@ -1056,7 +1441,7 @@ pub let is_type_param_expr = func(ast: Ref(AstModule()), text: Slice(u8), e: Exp
   return match ex {
     Ident(sp) => {
       let w: Slice(u8) = Span::slice(sp, text);
-      eq(w, "Type") or eq(w, "Module") or eq(w, "Sig") or eq(w, "Effect")
+      eq(w, "Type") or eq(w, "Module") or eq(w, "Sig") or eq(w, "Effect") or eq(w, "EffectRow")
     },
     _ => false,
   };
@@ -1187,33 +1572,79 @@ pub let extract_returned_expr_with_stmts = func(ast: Ref(AstModule()), body: Exp
   return out;
 };
 
-pub let intern_fn_ptr = func(c: Mut(Ctx), pbase: u64, plen: u32, rtid: TypeId) !{ OomErr } -> TypeId {
-  let found_idx: u32 = 0;
-  let found: bool = false;
-  let fi: u64 = 0;
-  while (fi < c.fn_ptrs.len()) and (found == false) {
-    let fp: FnPtrInfo = c.fn_ptrs.get(fi);
-    if (fp.params.len == plen) and (fp.ret.idx == rtid.idx) {
-      let ok: bool = true;
-      let pi: u64 = 0;
-      while (pi < (plen as u64)) and ok {
-        let a: TypeId = c.fn_ptr_params.get((fp.params.start as u64) + pi);
-        let b: TypeId = c.tid_buf.get(pbase + pi);
-        if a.idx != b.idx {
-          ok = false;
-        }
-        pi = pi + 1;
-      };
-      if ok {
-        found = true;
-        found_idx = fi as u32;
-      }
-    }
-    fi = fi + 1;
+let hash_fn_ptr = func(c: Ref(Ctx), pbase: u64, plen: u32, rtid: TypeId, ebase: u64, elen: u32) -> u64 {
+  let h: u64 = ((plen as u64) + 1) * 0x9e3779b97f4a7c15;
+  h = (h ^ (rtid.idx as u64)) * 0x100000001b3;
+  let i: u64 = 0;
+  while i < (plen as u64) {
+    h = (h ^ (c.tid_buf.get(pbase + i).idx as u64)) * 0x100000001b3;
+    i = i + 1;
   };
-  if found {
-    c.tid_buf.truncate(pbase);
-    return intern(c, HirType::FnPtr { found_idx });
+  h = (h ^ (elen as u64)) * 0x100000001b3;
+  let ei: u64 = 0;
+  while ei < (elen as u64) {
+    h = (h ^ (c.fptr_eff_buf.get(ebase + ei) as u64)) * 0x100000001b3;
+    ei = ei + 1;
+  };
+  return h;
+};
+
+let rehash_fptr_table = func(c: Mut(Ctx), new_cap: u64) !{ OomErr } {
+  c.fptr_buckets.truncate(0);
+  let bi: u64 = 0;
+  while bi < new_cap {
+    c.fptr_buckets.push(0);
+    bi = bi + 1;
+  };
+  let mask: u64 = new_cap - 1;
+  let n: u64 = c.fptr_next.len();
+  let i: u64 = 0;
+  while i < n {
+    let b: u64 = c.fptr_hashes.get(i) & mask;
+    let head: u32 = c.fptr_buckets.get(b);
+    c.fptr_next.set(i, head);
+    c.fptr_buckets.set(b, (i + 1) as u32);
+    i = i + 1;
+  };
+};
+
+pub let intern_fn_ptr = func(c: Mut(Ctx), pbase: u64, plen: u32, rtid: TypeId, ebase: u64, elen: u32) !{ OomErr } -> TypeId {
+  let h: u64 = hash_fn_ptr(ref_of(c), pbase, plen, rtid, ebase, elen);
+  if c.fptr_buckets.len() > 0 {
+    let b: u64 = h & (c.fptr_buckets.len() - 1);
+    let cur: u32 = c.fptr_buckets.get(b);
+    while cur > 0 {
+      let fi: u64 = (cur - 1) as u64;
+      if c.fptr_hashes.get(fi) == h {
+        let fp: FnPtrInfo = c.fn_ptrs.get(fi);
+        if (fp.params.len == plen) and (fp.ret.idx == rtid.idx) and (fp.effs.len == elen) {
+          let ok: bool = true;
+          let pi: u64 = 0;
+          while (pi < (plen as u64)) and ok {
+            let a: TypeId = c.fn_ptr_params.get((fp.params.start as u64) + pi);
+            let b_tid: TypeId = c.tid_buf.get(pbase + pi);
+            if a.idx != b_tid.idx {
+              ok = false;
+            }
+            pi = pi + 1;
+          };
+          let ei: u64 = 0;
+          while (ei < (elen as u64)) and ok {
+            if c.fn_ptr_effs.get((fp.effs.start as u64) + ei) != c.fptr_eff_buf.get(ebase + ei) {
+              ok = false;
+            }
+            ei = ei + 1;
+          };
+          if ok {
+            c.tid_buf.truncate(pbase);
+            c.fptr_eff_buf.truncate(ebase);
+            let found_idx: u32 = fi as u32;
+            return intern(c, HirType::FnPtr { found_idx });
+          }
+        }
+      }
+      cur = c.fptr_next.get(fi);
+    };
   }
   let pstart: u32 = c.fn_ptr_params.len() as u32;
   let pj: u64 = 0;
@@ -1222,8 +1653,25 @@ pub let intern_fn_ptr = func(c: Mut(Ctx), pbase: u64, plen: u32, rtid: TypeId) !
     pj = pj + 1;
   };
   c.tid_buf.truncate(pbase);
+  let estart: u32 = c.fn_ptr_effs.len() as u32;
+  let ej: u64 = 0;
+  while ej < (elen as u64) {
+    c.fn_ptr_effs.push(c.fptr_eff_buf.get(ebase + ej));
+    ej = ej + 1;
+  };
+  c.fptr_eff_buf.truncate(ebase);
   let new_idx: u32 = c.fn_ptrs.len() as u32;
-  c.fn_ptrs.push(FnPtrInfo { params: HirRange { start: pstart, len: plen }, ret: rtid, pad: 0 });
+  c.fn_ptrs.push(FnPtrInfo { params: HirRange { start: pstart, len: plen }, ret: rtid, effs: HirRange { start: estart, len: elen } });
+  if c.fptr_buckets.len() == 0 {
+    rehash_fptr_table(c, 32);
+  } else if (c.fn_ptrs.len() * 2) >= c.fptr_buckets.len() {
+    rehash_fptr_table(c, c.fptr_buckets.len() * 2);
+  }
+  let b: u64 = h & (c.fptr_buckets.len() - 1);
+  let head: u32 = c.fptr_buckets.get(b);
+  c.fptr_hashes.push(h);
+  c.fptr_next.push(head);
+  c.fptr_buckets.set(b, new_idx + 1);
   return intern(c, HirType::FnPtr { new_idx });
 };
 

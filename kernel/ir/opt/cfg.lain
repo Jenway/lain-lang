@@ -106,6 +106,11 @@ pub let relink_structured_pcs = func(p: Mut(Proc)) !{ OomErr } {
     }
     pc = pc + 1;
   };
+  if_stack.deinit();
+  else_stack.deinit();
+  loop_stack.deinit();
+  sw_stack.deinit();
+  arm_stack.deinit();
 };
 
 let splice_one_if = func(p: Mut(Proc)) !{ OomErr } -> bool {
@@ -148,8 +153,10 @@ let splice_one_if = func(p: Mut(Proc)) !{ OomErr } -> bool {
   };
 
   if hit_pc < 0 {
+    const_val.deinit();
     return false;
   }
+  const_val.deinit();
 
   let ipc: u64 = hit_pc as u64;
   let if_ins: Inst = p.insts.get(ipc);
@@ -206,6 +213,7 @@ let splice_one_if = func(p: Mut(Proc)) !{ OomErr } -> bool {
     m = m + 1;
   };
 
+  p.insts.deinit();
   p.insts = reloc(new_insts);
   relink_structured_pcs(p);
   return true;
@@ -260,9 +268,13 @@ let trim_dead_after_term = func(p: Mut(Proc)) !{ OomErr } -> u64 {
     pc = pc + 1;
   };
   if removed > 0 {
+    p.insts.deinit();
     p.insts = reloc(new_insts);
     relink_structured_pcs(p);
+  } else {
+    new_insts.deinit();
   }
+  dead_at_depth.deinit();
   return removed;
 };
 
@@ -275,4 +287,126 @@ pub let splice_const_regions = func(p: Mut(Proc)) !{ OomErr } -> u64 {
     count = count + 1;
   };
   return count + trim_dead_after_term(p);
+};
+
+let is_licm_pure_op = func(op: Op) -> bool {
+  return (op == Op::Const) or (op == Op::SymAddr) or
+    (op == Op::Add) or (op == Op::Sub) or (op == Op::Mul) or
+    (op == Op::And) or (op == Op::Or) or (op == Op::Xor) or
+    (op == Op::Shl) or (op == Op::Lshr) or (op == Op::Ashr) or
+    (op == Op::Eq) or (op == Op::Ne) or
+    (op == Op::Ult) or (op == Op::Ule) or (op == Op::Ugt) or (op == Op::Uge) or
+    (op == Op::Slt) or (op == Op::Sle) or (op == Op::Sgt) or (op == Op::Sge) or
+    (op == Op::Bitcast) or (op == Op::Zext) or (op == Op::Sext) or (op == Op::Trunc) or (op == Op::Ctz) or
+    (op == Op::Lea);
+};
+
+let hoist_one_loop = func(p: Mut(Proc), lpc: u64, epc: u64) !{ OomErr } -> u64 {
+  let vc: u64 = p.val_count;
+  let def_cnt: Vec(u64) = Vec(u64)::new();
+  let in_loop: Vec(bool) = Vec(bool)::new();
+  let vi: u64 = 0;
+  while vi <= vc {
+    def_cnt.push(0);
+    in_loop.push(false);
+    vi = vi + 1;
+  };
+  let ai: u64 = 0;
+  while ai < p.insts.len() {
+    let ains: Ref(Inst) = p.insts.get_ref(ai);
+    if (ains.dst > 0) and (ains.dst <= vc) {
+      def_cnt.set(ains.dst, def_cnt.get(ains.dst) + 1);
+    }
+    ai = ai + 1;
+  };
+  let pc: u64 = lpc + 1;
+  while pc < epc {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    if (ins.dst > 0) and (ins.dst <= vc) {
+      in_loop.set(ins.dst, true);
+    }
+    pc = pc + 1;
+  };
+
+  let hoisted: Vec(Inst) = Vec(Inst)::new();
+  let kept: Vec(Inst) = Vec(Inst)::new();
+  let depth: u64 = 0;
+  pc = lpc + 1;
+  while pc < epc {
+    let ins_v: Inst = p.insts.get(pc);
+    let op: Op = ins_v.op;
+    if (op == Op::If) or (op == Op::Loop) or (op == Op::Switch) {
+      depth = depth + 1;
+      kept.push(ins_v);
+    } else if (op == Op::EndIf) or (op == Op::EndLoop) or (op == Op::EndSwitch) {
+      if depth > 0 { depth = depth - 1; }
+      kept.push(ins_v);
+    } else if (depth == 0) and is_licm_pure_op(op) and (ins_v.dst > 0) and (ins_v.dst <= vc) and (def_cnt.get(ins_v.dst) == 1) {
+      let a_ok: bool = (ins_v.a == 0) or (ins_v.a > vc) or (in_loop.get(ins_v.a) == false);
+      let b_ok: bool = (ins_v.b == 0) or (ins_v.b > vc) or (in_loop.get(ins_v.b) == false);
+      if a_ok and b_ok {
+        in_loop.set(ins_v.dst, false);
+        hoisted.push(ins_v);
+      } else {
+        kept.push(ins_v);
+      }
+    } else {
+      kept.push(ins_v);
+    }
+    pc = pc + 1;
+  };
+
+  let hcount: u64 = hoisted.len();
+  if hcount > 0 {
+    let new_insts: Vec(Inst) = Vec(Inst)::new();
+    let i: u64 = 0;
+    while i < lpc {
+      new_insts.push(p.insts.get(i));
+      i = i + 1;
+    };
+    i = 0;
+    while i < hcount {
+      new_insts.push(hoisted.get(i));
+      i = i + 1;
+    };
+    new_insts.push(p.insts.get(lpc));
+    i = 0;
+    while i < kept.len() {
+      new_insts.push(kept.get(i));
+      i = i + 1;
+    };
+    i = epc;
+    while i < p.insts.len() {
+      new_insts.push(p.insts.get(i));
+      i = i + 1;
+    };
+    p.insts.deinit();
+    p.insts = reloc(new_insts);
+    relink_structured_pcs(p);
+  }
+  def_cnt.deinit();
+  in_loop.deinit();
+  hoisted.deinit();
+  kept.deinit();
+  return hcount;
+};
+
+pub let hoist_loop_invariants = func(p: Mut(Proc)) !{ OomErr } -> u64 {
+  let total: u64 = 0;
+  let pc: u64 = 0;
+  while pc < p.insts.len() {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    if ins.op == Op::Loop {
+      let epc: u64 = ins.b;
+      if (epc > pc) and (epc < p.insts.len()) {
+        let h: u64 = hoist_one_loop(p, pc, epc);
+        if h > 0 {
+          total = total + h;
+          pc = pc + h;
+        }
+      }
+    }
+    pc = pc + 1;
+  };
+  return total;
 };

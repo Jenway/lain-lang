@@ -41,11 +41,26 @@ let Fact = enum {
 let FactSet = module {
   pub {
     let Self = struct {
-      items: Vec(Fact)
+      items: Vec(Fact),
+      prev_idx: Vec(i64),
+      val_of: Vec(u64),
+      head: Vec(i64)
     };
 
     let new = func() -> Self {
-      return Self { items: Vec(Fact)::new() };
+      return Self {
+        items: Vec(Fact)::new(),
+        prev_idx: Vec(i64)::new(),
+        val_of: Vec(u64)::new(),
+        head: Vec(i64)::new()
+      };
+    };
+
+    let deinit = func(fs: Mut(Self)) {
+      fs.items.deinit();
+      fs.prev_idx.deinit();
+      fs.val_of.deinit();
+      fs.head.deinit();
     };
 
     let mark = func(fs: Ref(Self)) -> u64 {
@@ -54,44 +69,64 @@ let FactSet = module {
 
     let rollback = func(fs: Mut(Self), m: u64) {
       while fs.items.len() > m {
+        let idx: u64 = fs.items.len() - 1;
+        let vid: u64 = fs.val_of.get(idx);
+        let prev: i64 = fs.prev_idx.get(idx);
+        if vid < fs.head.len() {
+          fs.head.set(vid, prev);
+        }
         fs.items.pop();
+        fs.prev_idx.pop();
+        fs.val_of.pop();
       };
     };
 
+    let push_fact = func(fs: Mut(Self), val_id: u64, f: Fact) !{ OomErr } {
+      if val_id == 0 { return; }
+      while fs.head.len() <= val_id {
+        fs.head.push(-1 as i64);
+      };
+      let idx: u64 = fs.items.len();
+      let prev: i64 = fs.head.get(val_id);
+      fs.items.push(f);
+      fs.prev_idx.push(prev);
+      fs.val_of.push(val_id);
+      fs.head.set(val_id, idx as i64);
+    };
+
     let push_const = func(fs: Mut(Self), val_id: u64, imm: u64) !{ OomErr } {
-      if val_id != 0 {
-        fs.items.push(Fact::ConstVal { ConstFact { val_id: val_id, imm: imm } });
-      }
+      push_fact(fs, val_id, Fact::ConstVal { ConstFact { val_id: val_id, imm: imm } });
     };
 
     let push_bool = func(fs: Mut(Self), val_id: u64, truth: bool) !{ OomErr } {
-      if val_id != 0 {
-        fs.items.push(Fact::KnownBool { BoolFact { val_id: val_id, truth: truth } });
-      }
+      push_fact(fs, val_id, Fact::KnownBool { BoolFact { val_id: val_id, truth: truth } });
     };
 
     let push_copy = func(fs: Mut(Self), val_id: u64, src_id: u64) !{ OomErr } {
       if (val_id != 0) and (src_id != 0) and (val_id != src_id) {
-        fs.items.push(Fact::CopyVal { CopyFact { val_id: val_id, src_id: src_id } });
+        push_fact(fs, val_id, Fact::CopyVal { CopyFact { val_id: val_id, src_id: src_id } });
       }
     };
 
     let push_range = func(fs: Mut(Self), val_id: u64, min: u64, max: u64) !{ OomErr } {
       if (val_id != 0) and (min <= max) {
-        fs.items.push(Fact::RangeVal { RangeFact { val_id: val_id, min: min, max: max } });
+        push_fact(fs, val_id, Fact::RangeVal { RangeFact { val_id: val_id, min: min, max: max } });
       }
     };
 
     let push_nonzero = func(fs: Mut(Self), val_id: u64) !{ OomErr } {
-      if val_id != 0 {
-        fs.items.push(Fact::NonZeroVal { val_id });
-      }
+      push_fact(fs, val_id, Fact::NonZeroVal { val_id });
     };
 
     let push_neq_const = func(fs: Mut(Self), val_id: u64, imm: u64) !{ OomErr } {
-      if val_id != 0 {
-        fs.items.push(Fact::NeqConstVal { NeqConstFact { val_id: val_id, imm: imm } });
+      push_fact(fs, val_id, Fact::NeqConstVal { NeqConstFact { val_id: val_id, imm: imm } });
+    };
+
+    let head_of = func(fs: Ref(Self), val_id: u64) -> i64 {
+      if val_id < fs.head.len() {
+        return fs.head.get(val_id);
       }
+      return -1 as i64;
     };
 
     let resolve_copy = func(fs: Ref(Self), val_id: u64) -> u64 {
@@ -99,17 +134,17 @@ let FactSet = module {
       let steps: u64 = 0;
       while steps < 8 {
         let found: u64 = 0;
-        let i: u64 = fs.items.len();
-        while i > 0 {
-          i = i - 1;
-          match fs.items.get(i) {
+        let idx: i64 = head_of(fs, cur);
+        while idx >= 0 {
+          let iu: u64 = idx as u64;
+          match fs.items.get(iu) {
             CopyVal(cp) => {
-              if cp.val_id == cur {
-                found = cp.src_id;
-                i = 0;
-              }
+              found = cp.src_id;
+              idx = -1 as i64;
             },
-            _ => {},
+            _ => {
+              idx = fs.prev_idx.get(iu);
+            },
           };
         };
         if found == 0 {
@@ -123,66 +158,59 @@ let FactSet = module {
 
     let get_const = func(fs: Ref(Self), val_id: u64) -> Option(u64) {
       let target: u64 = resolve_copy(fs, val_id);
-      let i: u64 = fs.items.len();
-      while i > 0 {
-        i = i - 1;
-        match fs.items.get(i) {
+      let idx: i64 = head_of(fs, target);
+      while idx >= 0 {
+        let iu: u64 = idx as u64;
+        match fs.items.get(iu) {
           ConstVal(cf) => {
-            if cf.val_id == target {
-              return Option(u64)::some(cf.imm);
-            }
+            return Option(u64)::some(cf.imm);
           },
           _ => {},
         };
+        idx = fs.prev_idx.get(iu);
       };
       return Option(u64)::none();
     };
 
     let get_bool = func(fs: Ref(Self), val_id: u64) -> Option(bool) {
       let target: u64 = resolve_copy(fs, val_id);
-      let i: u64 = fs.items.len();
-      while i > 0 {
-        i = i - 1;
-        match fs.items.get(i) {
+      let idx: i64 = head_of(fs, target);
+      while idx >= 0 {
+        let iu: u64 = idx as u64;
+        match fs.items.get(iu) {
           ConstVal(cf) => {
-            if cf.val_id == target {
-              if cf.imm == 0 { return Option(bool)::some(false); }
-              if cf.imm == 1 { return Option(bool)::some(true); }
-              return Option(bool)::none();
-            }
+            if cf.imm == 0 { return Option(bool)::some(false); }
+            if cf.imm == 1 { return Option(bool)::some(true); }
+            return Option(bool)::none();
           },
           KnownBool(bf) => {
-            if bf.val_id == target {
-              return Option(bool)::some(bf.truth);
-            }
+            return Option(bool)::some(bf.truth);
           },
           _ => {},
         };
+        idx = fs.prev_idx.get(iu);
       };
       return Option(bool)::none();
     };
 
     let is_nonzero = func(fs: Ref(Self), val_id: u64) -> bool {
       let target: u64 = resolve_copy(fs, val_id);
-      let i: u64 = fs.items.len();
-      while i > 0 {
-        i = i - 1;
-        match fs.items.get(i) {
+      let idx: i64 = head_of(fs, target);
+      while idx >= 0 {
+        let iu: u64 = idx as u64;
+        match fs.items.get(iu) {
           ConstVal(cf) => {
-            if cf.val_id == target {
-              return cf.imm != 0;
-            }
+            return cf.imm != 0;
           },
-          NonZeroVal(vid) => {
-            if vid == target { return true; }
+          NonZeroVal(_) => {
+            return true;
           },
           RangeVal(rf) => {
-            if (rf.val_id == target) and (rf.min > 0) {
-              return true;
-            }
+            if rf.min > 0 { return true; }
           },
           _ => {},
         };
+        idx = fs.prev_idx.get(iu);
       };
       return false;
     };
@@ -192,18 +220,19 @@ let FactSet = module {
         return true;
       }
       let target: u64 = resolve_copy(fs, val_id);
-      let i: u64 = fs.items.len();
-      while i > 0 {
-        i = i - 1;
-        match fs.items.get(i) {
+      let idx: i64 = head_of(fs, target);
+      while idx >= 0 {
+        let iu: u64 = idx as u64;
+        match fs.items.get(iu) {
           ConstVal(cf) => {
-            if cf.val_id == target { return cf.imm != imm; }
+            return cf.imm != imm;
           },
           NeqConstVal(nf) => {
-            if (nf.val_id == target) and (nf.imm == imm) { return true; }
+            if nf.imm == imm { return true; }
           },
           _ => {},
         };
+        idx = fs.prev_idx.get(iu);
       };
       return false;
     };
@@ -213,29 +242,26 @@ let FactSet = module {
       let has: bool = false;
       let lo: u64 = 0;
       let hi: u64 = 0;
-      let i: u64 = fs.items.len();
-      while i > 0 {
-        i = i - 1;
-        match fs.items.get(i) {
+      let idx: i64 = head_of(fs, target);
+      while idx >= 0 {
+        let iu: u64 = idx as u64;
+        match fs.items.get(iu) {
           ConstVal(cf) => {
-            if cf.val_id == target {
-              return Option(RangeFact)::some(RangeFact { val_id: target, min: cf.imm, max: cf.imm });
-            }
+            return Option(RangeFact)::some(RangeFact { val_id: target, min: cf.imm, max: cf.imm });
           },
           RangeVal(rf) => {
-            if rf.val_id == target {
-              if has == false {
-                has = true;
-                lo = rf.min;
-                hi = rf.max;
-              } else {
-                if rf.min > lo { lo = rf.min; }
-                if rf.max < hi { hi = rf.max; }
-              }
+            if has == false {
+              has = true;
+              lo = rf.min;
+              hi = rf.max;
+            } else {
+              if rf.min > lo { lo = rf.min; }
+              if rf.max < hi { hi = rf.max; }
             }
           },
           _ => {},
         };
+        idx = fs.prev_idx.get(iu);
       };
       if has and (lo <= hi) {
         return Option(RangeFact)::some(RangeFact { val_id: target, min: lo, max: hi });
@@ -475,10 +501,13 @@ let branch_ends_unreachable = func(p: Ref(Proc), start_pc: u64) -> bool {
 
 let is_pure_inst = func(op: Op) -> bool {
   let k: u64 = op as u64;
-  if (op == Op::Const) or (op == Op::SymAddr) or (op == Op::Lea) {
+  if (op == Op::Const) or (op == Op::SymAddr) or (op == Op::Lea) or (op == Op::Alloca) {
     return true;
   }
-  if (k >= (Op::Add as u64)) and (k <= (Op::Trunc as u64)) {
+  if (k >= (Op::Add as u64)) and (k <= (Op::Ctz as u64)) {
+    return true;
+  }
+  if (op == Op::VecSplat) or (op == Op::VecEqMask) or (op == Op::VecAnd) or (op == Op::VecOr) or (op == Op::VecXor) {
     return true;
   }
   return false;
@@ -665,9 +694,26 @@ pub let propagate_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
         },
         NoChange => {},
       };
+    } else if op == Op::CallIndirect {
+      if (ins.a > 0) and (ins.a <= p.val_count) and (def_cnt.get(ins.a) == 1) {
+        let dpc: i64 = def_pc.get(ins.a);
+        if dpc >= 0 {
+          let dins: Ref(Inst) = p.insts.get_ref(dpc as u64);
+          if (dins.op == Op::SymAddr) and (dins.aux == 1) {
+            ins.op = Op::Call;
+            ins.a = dins.a;
+            changed = changed + 1;
+          }
+        }
+      }
     }
     pc = pc + 1;
   };
+  facts.deinit();
+  marks.deinit();
+  if_unreach_stacks.deinit();
+  def_pc.deinit();
+  def_cnt.deinit();
   return changed;
 };
 
@@ -724,6 +770,7 @@ pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
     }
     j = j + 1;
   };
+  uses.deinit();
   return removed;
 };
 
@@ -800,5 +847,6 @@ pub let renumber_proc = func(p: Mut(Proc)) !{ OomErr } {
     };
     axi = axi + 1;
   };
+  remap.deinit();
   p.val_count = next_id - 1;
 };

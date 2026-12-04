@@ -37,6 +37,155 @@ pub let trap_abort = func(code: u64) !{ Trap } -> Never {
   perform Trap.trap(code);
 };
 
+pub let align_up = func(v: u64, align: u64) -> u64 {
+  return (v + align - 1) & (0 - align);
+};
+
+pub let is_pow2 = func(v: u64) -> bool {
+  return (v > 0) and ((v & (v - 1)) == 0);
+};
+
+pub let AllocHandle = module {
+  pub let Self = struct {
+    ctx: u64,
+    alloc_fn: Fn((u64, u64) -> u64),
+    free_fn: Fn((u64, u64) -> u64)
+  };
+
+  let sys_alloc_fn = func(_ctx: u64, bytes: u64) -> u64 {
+    return os.alloc_bytes(bytes);
+  };
+
+  let sys_free_fn = func(_ctx: u64, ptr: u64) -> u64 {
+    if ptr != 0 {
+      os.free_bytes(ptr);
+    }
+    return 0;
+  };
+
+  pub let system = func() -> Self {
+    return Self { ctx: 0, alloc_fn: sys_alloc_fn, free_fn: sys_free_fn };
+  };
+
+  pub let alloc = func(h: Self, bytes: u64) -> u64 {
+    let f: Fn((u64, u64) -> u64) = h.alloc_fn;
+    if (f as u64) == 0 {
+      return os.alloc_bytes(bytes);
+    }
+    return f(h.ctx, bytes);
+  };
+
+  pub let free = func(h: Self, ptr: u64) -> u64 {
+    if ptr == 0 {
+      return 0;
+    }
+    let f: Fn((u64, u64) -> u64) = h.free_fn;
+    if (f as u64) == 0 {
+      os.free_bytes(ptr);
+      return 0;
+    }
+    return f(h.ctx, ptr);
+  };
+};
+
+pub context allocator: AllocHandle::Self = AllocHandle::system();
+
+pub let UnifiedAlloc = module {
+  pub let Self = AllocHandle::Self;
+
+  pub let new = func() -> Self {
+    return AllocHandle::system();
+  };
+
+  pub let alloc = func(h: Mut(Self), bytes: u64) -> u64 {
+    return AllocHandle::alloc(deref(h), bytes);
+  };
+
+  pub let free = func(h: Mut(Self), ptr: u64) -> u64 {
+    return AllocHandle::free(deref(h), ptr);
+  };
+};
+
+pub let ChunkArena = module {
+  let arena_alloc_fn = func(ctx: u64, bytes: u64) -> u64 {
+    return alloc(ptr_cast(Mut(Self), ctx), bytes);
+  };
+
+  let arena_free_fn = func(_ctx: u64, _ptr: u64) -> u64 {
+    return 0;
+  };
+
+  pub {
+    let Self = struct {
+      head: u64,
+      cur: u64,
+      used: u64,
+      cap: u64,
+      chunk_size: u64
+    };
+
+    let with_chunk_size = func(chunk_size: u64) -> Self {
+      let sz: u64 = if chunk_size < 4096 { 4096 } else { align_up(chunk_size, 8) };
+      return Self {
+        head: 0,
+        cur: 0,
+        used: 0,
+        cap: 0,
+        chunk_size: sz
+      };
+    };
+
+    let new = func() -> Self {
+      return with_chunk_size(65536);
+    };
+
+    let alloc = func(a: Mut(Self), bytes: u64) -> u64 {
+      let need: u64 = if bytes == 0 { 8 } else { align_up(bytes, 8) };
+      let start: u64 = align_up(a.used, 8);
+      if (a.cur != 0) and (start + need <= a.cap) {
+        a.used = start + need;
+        return a.cur + 16 + start;
+      }
+      let body_cap: u64 = if need > a.chunk_size { need } else { a.chunk_size };
+      let block: u64 = os.alloc_bytes(16 + body_cap);
+      if block == 0 {
+        return 0;
+      }
+      let next_slot: Mut(u64) = ptr_cast(Mut(u64), block);
+      deref(next_slot) = a.head;
+      let cap_slot: Mut(u64) = ptr_cast(Mut(u64), block + 8);
+      deref(cap_slot) = body_cap;
+      a.head = block;
+      a.cur = block;
+      a.cap = body_cap;
+      a.used = need;
+      return block + 16;
+    };
+
+    let drop = func(a: Mut(Self)) {
+      let node: u64 = a.head;
+      while node != 0 {
+        let next_slot: Ref(u64) = ptr_cast(Ref(u64), node);
+        let next: u64 = deref(next_slot);
+        os.free_bytes(node);
+        node = next;
+      };
+      a.head = 0;
+      a.cur = 0;
+      a.used = 0;
+      a.cap = 0;
+    };
+
+    let allocator = func(a: Mut(Self)) -> AllocHandle::Self {
+      return AllocHandle::Self {
+        ctx: a as u64,
+        alloc_fn: arena_alloc_fn,
+        free_fn: arena_free_fn
+      };
+    };
+  };
+};
+
 pub let SystemHandle = struct { tag: u64 };
 
 pub let SystemAlloc = module {
@@ -230,6 +379,10 @@ pub let budget_alloc_or = func(t: Mut(BudgetTracker.Tracker), bytes: u64, fallba
   };
 };
 
+pub let ThreadSafe = sig {
+  pub let Self: Type;
+};
+
 pub let TypedAllocator = sig {
   pub let Self: Type;
   pub let Elem: Type;
@@ -266,78 +419,6 @@ pub let TypedAlloc = func(T: Type, Raw: Module) -> Module {
 
 pub let SystemTypedAlloc = func(T: Type) -> Module {
   return TypedAlloc(T, SystemAlloc);
-};
-
-pub let align_up = func(v: u64, align: u64) -> u64 {
-  return (v + align - 1) & (0 - align);
-};
-
-pub let is_pow2 = func(v: u64) -> bool {
-  return (v > 0) and ((v & (v - 1)) == 0);
-};
-
-pub let ChunkArena = module {
-  pub {
-    let Self = struct {
-      head: u64,
-      cur: u64,
-      used: u64,
-      cap: u64,
-      chunk_size: u64
-    };
-
-    let with_chunk_size = func(chunk_size: u64) -> Self {
-      let sz: u64 = if chunk_size < 4096 { 4096 } else { align_up(chunk_size, 8) };
-      return Self {
-        head: 0,
-        cur: 0,
-        used: 0,
-        cap: 0,
-        chunk_size: sz
-      };
-    };
-
-    let new = func() -> Self {
-      return with_chunk_size(65536);
-    };
-
-    let alloc = func(a: Mut(Self), bytes: u64) -> u64 {
-      let need: u64 = if bytes == 0 { 8 } else { align_up(bytes, 8) };
-      let start: u64 = align_up(a.used, 8);
-      if (a.cur != 0) and (start + need <= a.cap) {
-        a.used = start + need;
-        return a.cur + 16 + start;
-      }
-      let body_cap: u64 = if need > a.chunk_size { need } else { a.chunk_size };
-      let block: u64 = os.alloc_bytes(16 + body_cap);
-      if block == 0 {
-        return 0;
-      }
-      let next_slot: Mut(u64) = ptr_cast(Mut(u64), block);
-      deref(next_slot) = a.head;
-      let cap_slot: Mut(u64) = ptr_cast(Mut(u64), block + 8);
-      deref(cap_slot) = body_cap;
-      a.head = block;
-      a.cur = block;
-      a.cap = body_cap;
-      a.used = need;
-      return block + 16;
-    };
-
-    let drop = func(a: Mut(Self)) {
-      let node: u64 = a.head;
-      while node != 0 {
-        let next_slot: Ref(u64) = ptr_cast(Ref(u64), node);
-        let next: u64 = deref(next_slot);
-        os.free_bytes(node);
-        node = next;
-      };
-      a.head = 0;
-      a.cur = 0;
-      a.used = 0;
-      a.cap = 0;
-    };
-  };
 };
 
 pub let ArenaAlloc = module {

@@ -1,6 +1,6 @@
 let diag = import("std::diag");
 use import("std::collections")::{ Vec };
-use import("std::mem")::{ OomErr };
+use import("std::mem")::{ OomErr, UnifiedAlloc, AllocHandle };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend::syntax::span")::{ Span };
@@ -18,6 +18,7 @@ pub {
     EffectDef(u32)
     BuiltinTy(TypeId)
     ConstVal(u32)
+    ContextDef(u32)
   };
 
   let SymEntry = struct {
@@ -30,15 +31,67 @@ pub {
 
 pub let Scope = module {
   let SymVec = Vec(SymEntry);
+  let U32Vec = Vec(u32);
+  let U64Vec = Vec(u64);
+
+  let hash_name = func(name: Slice(u8)) -> u64 {
+    let h: u64 = 0xcbf29ce484222325;
+    let i: u64 = 0;
+    while i < name.len {
+      h = (h ^ (name[i] as u64)) * 0x100000001b3;
+      i = i + 1;
+    };
+    return h;
+  };
+
+  let rehash = func(s: Mut(Self), new_cap: u64) !{ OomErr } {
+    s.buckets.truncate(0);
+    let bi: u64 = 0;
+    while bi < new_cap {
+      s.buckets.push(0);
+      bi = bi + 1;
+    };
+    let mask: u64 = new_cap - 1;
+    let n: u64 = s.syms.len();
+    let i: u64 = 0;
+    while i < n {
+      let h: u64 = s.hashes.get(i);
+      let b: u64 = h & mask;
+      let head: u32 = s.buckets.get(b);
+      s.next_idx.set(i, head);
+      s.buckets.set(b, (i + 1) as u32);
+      i = i + 1;
+    };
+  };
 
   pub {
     let Self = struct {
       syms: SymVec,
+      buckets: U32Vec,
+      next_idx: U32Vec,
+      hashes: U64Vec,
       depth: u32
     };
 
+    let with_alloc = func(a: AllocHandle.Self) -> Self {
+      return Self {
+        syms: SymVec::with_alloc(a),
+        buckets: U32Vec::with_alloc(a),
+        next_idx: U32Vec::with_alloc(a),
+        hashes: U64Vec::with_alloc(a),
+        depth: 0
+      };
+    };
+
     let new = func() -> Self {
-      return Self { syms: SymVec::new(), depth: 0 };
+      return with_alloc(UnifiedAlloc::new());
+    };
+
+    let deinit = func(s: Mut(Self)) {
+      s.syms.deinit();
+      s.buckets.deinit();
+      s.next_idx.deinit();
+      s.hashes.deinit();
     };
 
     let depth_of = func(s: Ref(Self)) -> u32 {
@@ -56,11 +109,20 @@ pub let Scope = module {
     let pop_scope = func(s: Mut(Self)) {
       while s.syms.len() > 0 {
         let n: u64 = s.syms.len();
-        let top: SymEntry = s.syms.get(n - 1);
+        let top_idx: u64 = n - 1;
+        let top: SymEntry = s.syms.get(top_idx);
         if top.depth < s.depth {
           break;
         }
+        let b_len: u64 = s.buckets.len();
+        if b_len > 0 {
+          let b: u64 = s.hashes.get(top_idx) & (b_len - 1);
+          let prev: u32 = s.next_idx.get(top_idx);
+          s.buckets.set(b, prev);
+        }
         s.syms.pop();
+        s.next_idx.pop();
+        s.hashes.pop();
       };
       if s.depth > 0 {
         s.depth = s.depth - 1;
@@ -69,25 +131,49 @@ pub let Scope = module {
 
     let reset = func(s: Mut(Self)) {
       s.syms.truncate(0);
+      s.next_idx.truncate(0);
+      s.hashes.truncate(0);
+      let b_len: u64 = s.buckets.len();
+      let i: u64 = 0;
+      while i < b_len {
+        s.buckets.set(i, 0);
+        i = i + 1;
+      };
       s.depth = 0;
     };
 
     let swap = func(s: Mut(Self), other: Self) -> Self {
-      let old: Self = Self { syms: s.syms.take(), depth: s.depth };
+      let old: Self = Self {
+        syms: s.syms.take(),
+        buckets: s.buckets.take(),
+        next_idx: s.next_idx.take(),
+        hashes: s.hashes.take(),
+        depth: s.depth
+      };
       s.syms = other.syms.take();
+      s.buckets = other.buckets.take();
+      s.next_idx = other.next_idx.take();
+      s.hashes = other.hashes.take();
       s.depth = other.depth;
       return reloc(old);
     };
 
     let define_at = func(s: Mut(Self), name: Slice(u8), kind: SymKind, span: Span, text: Slice(u8)) !{ OomErr, SemaFail } -> SymId {
-      let i: u64 = s.syms.len();
-      while i > 0 {
-        i = i - 1;
-        let e: SymEntry = s.syms.get(i);
+      let h: u64 = hash_name(name);
+      if s.buckets.len() == 0 {
+        rehash(s, 16);
+      } else if (s.syms.len() * 2) >= s.buckets.len() {
+        rehash(s, s.buckets.len() * 2);
+      }
+      let b: u64 = h & (s.buckets.len() - 1);
+      let cur: u32 = s.buckets.get(b);
+      while cur > 0 {
+        let ui: u64 = (cur - 1) as u64;
+        let e: SymEntry = s.syms.get(ui);
         if e.depth < s.depth {
           break;
         }
-        if eq(e.name, name) {
+        if (s.hashes.get(ui) == h) and eq(e.name, name) {
           diag::emit_msg("sema", "DuplicateSym");
           diag::emit_msg("sema", name);
           diag::emit_msg_u64("sema", "dup_depth", s.depth as u64);
@@ -99,9 +185,15 @@ pub let Scope = module {
           }
           perform SemaFail::fail(SemaErr { kind: SemaErrKind::DuplicateSym, span: span, detail: name });
         }
+        cur = s.next_idx.get(ui);
       };
-      let id: SymId = SymId { idx: s.syms.len() as u32 };
+      let idx: u64 = s.syms.len();
+      let id: SymId = SymId { idx: idx as u32 };
+      let head: u32 = s.buckets.get(b);
       s.syms.push(SymEntry { name: name, kind: kind, depth: s.depth, pad: 0 });
+      s.next_idx.push(head);
+      s.hashes.push(h);
+      s.buckets.set(b, (idx + 1) as u32);
       return id;
     };
 
@@ -110,13 +202,22 @@ pub let Scope = module {
     };
 
     let lookup = func(s: Ref(Self), name: Slice(u8)) -> Option(SymEntry) {
-      let i: u64 = s.syms.len();
-      while i > 0 {
-        i = i - 1;
-        let e: SymEntry = s.syms.get(i);
-        if eq(e.name, name) {
-          return Option(SymEntry)::some(e);
+      let b_len: u64 = s.buckets.len();
+      if b_len == 0 {
+        return Option(SymEntry)::none();
+      }
+      let h: u64 = hash_name(name);
+      let b: u64 = h & (b_len - 1);
+      let cur: u32 = s.buckets.get(b);
+      while cur > 0 {
+        let ui: u64 = (cur - 1) as u64;
+        if s.hashes.get(ui) == h {
+          let e: SymEntry = s.syms.get(ui);
+          if eq(e.name, name) {
+            return Option(SymEntry)::some(e);
+          }
         }
+        cur = s.next_idx.get(ui);
       };
       return Option(SymEntry)::none();
     };
