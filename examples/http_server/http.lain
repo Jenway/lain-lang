@@ -1,0 +1,203 @@
+let bytes = import("std::bytes");
+use import("std::mem")::{ OomErr };
+use import("std::str")::{ StringView, String };
+
+pub let HttpErr = effect {
+  op bad_request(msg: StringView) -> Never;
+};
+
+pub let HttpHandler = sig {
+  pub let Self: Type;
+  pub let Effects: EffectRow;
+  pub let handle_req: Fn((Mut(Self), Ref(HttpRequest), Mut(String::Self)) -> () !{ OomErr, Effects });
+};
+
+pub let HttpRequest = struct {
+  method: StringView,
+  target: StringView,
+  version: StringView,
+  body: StringView,
+  content_len: u64,
+  keep_alive: bool
+};
+
+pub let empty_request = func() -> HttpRequest {
+  return HttpRequest {
+    method: StringView::empty(),
+    target: StringView::empty(),
+    version: StringView::empty(),
+    body: StringView::empty(),
+    content_len: 0,
+    keep_alive: false
+  };
+};
+
+let find_crlf = func(s: Slice(u8), start: u64) -> i64 {
+  let i: u64 = start;
+  while (i + 1) < s.len {
+    if (s[i] == 13) and (s[i + 1] == 10) {
+      return i as i64;
+    }
+    i = i + 1;
+  };
+  return -1;
+};
+
+pub let find_header_end = func(s: Slice(u8)) -> i64 {
+  let i: u64 = 0;
+  while (i + 3) < s.len {
+    if (s[i] == 13) and (s[i + 1] == 10) and (s[i + 2] == 13) and (s[i + 3] == 10) {
+      return i as i64;
+    }
+    i = i + 1;
+  };
+  return -1;
+};
+
+let ascii_lower = func(c: u8) -> u8 {
+  if (c >= 65) and (c <= 90) { return c + 32; }
+  return c;
+};
+
+let eq_icase = func(a: Slice(u8), b: Slice(u8)) -> bool {
+  if a.len != b.len { return false; }
+  for i in 0..a.len {
+    if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; }
+  };
+  return true;
+};
+
+pub let parse_request = func(head: Slice(u8), body_slice: Slice(u8)) !{ HttpErr } -> HttpRequest {
+  let line_end: i64 = find_crlf(head, 0);
+  if line_end < 0 {
+    perform HttpErr.bad_request("missing request line");
+  }
+  let req_line: StringView = StringView::from_bytes(bytes::sub(head, 0, line_end as u64));
+  let sp1: i64 = StringView::find_byte(req_line, 32);
+  if sp1 <= 0 {
+    perform HttpErr.bad_request("invalid method");
+  }
+  let method: StringView = StringView::sub(req_line, 0, sp1 as u64);
+  let rest: StringView = StringView::sub(req_line, (sp1 + 1) as u64, StringView::len(req_line));
+  let sp2: i64 = StringView::find_byte(rest, 32);
+  if sp2 <= 0 {
+    perform HttpErr.bad_request("invalid target");
+  }
+  let target: StringView = StringView::sub(rest, 0, sp2 as u64);
+  let version: StringView = StringView::trim(StringView::sub(rest, (sp2 + 1) as u64, StringView::len(rest)));
+  if StringView::starts_with(version, "HTTP/1.") == false {
+    perform HttpErr.bad_request("unsupported http version");
+  }
+
+  let keep_alive: bool = StringView::eq(version, "HTTP/1.1");
+  let content_len: u64 = 0;
+
+  let cur: u64 = (line_end + 2) as u64;
+  while cur < head.len {
+    let nxt: i64 = find_crlf(head, cur);
+    let end_pos: u64 = if nxt < 0 { head.len } else { nxt as u64 };
+    if end_pos > cur {
+      let hline: StringView = StringView::from_bytes(bytes::sub(head, cur, end_pos));
+      let colon: i64 = StringView::find_byte(hline, 58);
+      if colon <= 0 {
+        perform HttpErr.bad_request("malformed header");
+      }
+      let hname: Slice(u8) = StringView::as_bytes(StringView::trim(StringView::sub(hline, 0, colon as u64)));
+      let hval: StringView = StringView::trim(StringView::sub(hline, (colon + 1) as u64, StringView::len(hline)));
+      if eq_icase(hname, "content-length") {
+        match StringView::parse_i64(hval) {
+          Some(n) => {
+            if n < 0 { perform HttpErr.bad_request("negative content-length"); }
+            content_len = n as u64;
+          },
+          None => { perform HttpErr.bad_request("invalid content-length"); }
+        };
+      } else if eq_icase(hname, "connection") {
+        let hv: Slice(u8) = StringView::as_bytes(hval);
+        if eq_icase(hv, "close") {
+          keep_alive = false;
+        } else if eq_icase(hv, "keep-alive") {
+          keep_alive = true;
+        }
+      }
+    }
+    cur = if nxt < 0 { head.len } else { (nxt + 2) as u64 };
+  };
+
+  return HttpRequest {
+    method: method,
+    target: target,
+    version: version,
+    body: StringView::from_bytes(body_slice),
+    content_len: content_len,
+    keep_alive: keep_alive
+  };
+};
+
+pub let write_response = func(
+  out: Mut(String::Self),
+  status: StringView,
+  content_type: StringView,
+  keep_alive: bool,
+  body: StringView
+) !{ OomErr } {
+  String::push_str(out, "HTTP/1.1 ");
+  String::push_str(out, status);
+  String::push_str(out, "\r\nServer: lain-proactor/1.1\r\nContent-Type: ");
+  String::push_str(out, content_type);
+  String::push_str(out, "\r\nContent-Length: ");
+  String::push_u64(out, StringView::len(body));
+  String::push_str(out, if keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
+  String::push_str(out, body);
+};
+
+pub let process_http_request = func(
+  raw_bytes: Slice(u8),
+  resp: Mut(String::Self),
+  handler: Mut(H::Self)
+) ?{ H: HttpHandler } !{ H::Effects } -> bool {
+  let hend: i64 = find_header_end(raw_bytes);
+  if hend < 0 {
+    handle String::push_str(resp, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request") with {
+      return(_) => {},
+      oom(_) => {},
+    };
+    return false;
+  }
+  let hdr_end: u64 = hend as u64;
+  let head_slice: Slice(u8) = make_slice(Slice(u8), raw_bytes.ptr, hdr_end);
+  let req: HttpRequest = empty_request();
+  let ok_parse: bool = handle parse_request(head_slice, "") with {
+    return(r) => { req = r; true },
+    bad_request(_) => false,
+  };
+  if ok_parse == false {
+    handle String::push_str(resp, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request") with {
+      return(_) => {},
+      oom(_) => {},
+    };
+    return false;
+  }
+  let body_start: u64 = hdr_end + 4;
+  if (body_start + req.content_len) <= raw_bytes.len {
+    req.body = StringView::from_bytes(
+      make_slice(Slice(u8), raw_bytes.ptr + body_start, req.content_len)
+    );
+  }
+  let ok_route: bool = handle {
+    H::handle_req(handler, ref_of(req), resp);
+    true
+  } with {
+    return(b) => b,
+    oom(_) => false,
+  };
+  if ok_route == false {
+    String::clear(resp);
+    handle String::push_str(resp, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nError") with {
+      return(_) => {},
+      oom(_) => {},
+    };
+    return false;
+  }
+  return req.keep_alive;
+};

@@ -1,0 +1,162 @@
+let os = import("std::os");
+let thread = import("std::thread");
+let sys = import("std::net::sys");
+use import("std::net::proactor")::{ NetErr, IoOp, Proactor };
+
+comptime if is_windows() {
+  pub let TcpStream = module {
+    pub let Self = struct {
+      handle: u64
+    };
+
+    pub let from_raw = func(h: u64) -> Self {
+      return Self { handle: h };
+    };
+
+    pub let raw = func(s: Ref(Self)) -> u64 {
+      return s.handle;
+    };
+
+    pub let close = func(s: Mut(Self)) {
+      if s.handle != sys::INVALID_SOCK {
+        let _rc: c_int = sys::c_closesocket(s.handle);
+        s.handle = sys::INVALID_SOCK;
+      }
+    };
+  };
+
+  pub let TcpListener = module {
+    pub let Self = struct {
+      handle: u64
+    };
+
+    pub let bind = func(port: u64) !{ NetErr } -> Self {
+      let srv: u64 = sys::c_wsa_socket(
+        sys::AF_INET,
+        sys::SOCK_STREAM,
+        sys::IPPROTO_TCP,
+        ptr_cast(Mut(u8), 0),
+        0 as u32,
+        sys::WSA_FLAG_OVERLAPPED
+      );
+      if srv == sys::INVALID_SOCK {
+        perform NetErr.fail(sys::c_wsa_last_error() as i64);
+      }
+
+      let reuse: Array(u8, 4) = [1, 0, 0, 0];
+      let _so: c_int = sys::c_setsockopt(srv, sys::SOL_SOCKET, sys::SO_REUSEADDR, ptr_cast(Ref(u8), ref_of(reuse)), 4 as c_int);
+
+      let addr: Array(u8, 16) = [0; 16];
+      addr[0] = 2; // AF_INET
+      addr[1] = 0;
+      addr[2] = ((port >> 8) & 255) as u8;
+      addr[3] = (port & 255) as u8;
+
+      let brc: i32 = sys::c_bind(srv, ptr_cast(Ref(u8), ref_of(addr)), 16 as c_int) as i32;
+      if brc != 0 {
+        let err: i32 = sys::c_wsa_last_error() as i32;
+        let _cl: c_int = sys::c_closesocket(srv);
+        perform NetErr.fail(err as i64);
+      }
+
+      let lrc: i32 = sys::c_listen(srv, 128 as c_int) as i32;
+      if lrc != 0 {
+        let err2: i32 = sys::c_wsa_last_error() as i32;
+        let _cl2: c_int = sys::c_closesocket(srv);
+        perform NetErr.fail(err2 as i64);
+      }
+      return Self { handle: srv };
+    };
+
+    pub let accept_raw = func(l: Ref(Self)) !{ NetErr } -> u64 {
+      let c: u64 = sys::c_accept(l.handle, ptr_cast(Mut(u8), 0), ptr_cast(Mut(u8), 0));
+      if c == sys::INVALID_SOCK {
+        perform NetErr.fail(sys::c_wsa_last_error() as i64);
+      }
+      return c;
+    };
+
+    pub let close = func(l: Mut(Self)) {
+      if l.handle != sys::INVALID_SOCK {
+        let _rc: c_int = sys::c_closesocket(l.handle);
+        l.handle = sys::INVALID_SOCK;
+      }
+    };
+  };
+
+  pub let AcceptWorker = module {
+    pub let Self = struct {
+      listener: TcpListener::Self,
+      proactor: Ref(Proactor::Self),
+      stop_flag: u64,
+      thread: thread::Thread,
+      running: bool,
+    };
+
+    let accept_one = func(ctx: Mut(Self)) !{ NetErr } -> bool {
+      let client: u64 = TcpListener::accept_raw(ref_of(ctx.listener));
+      let op_mem: Mut(u8) = os::c_malloc(size_of(IoOp) as c_size);
+      if is_null(op_mem) == false {
+        let op: Mut(IoOp) = ptr_cast(Mut(IoOp), op_mem);
+        if Proactor::post_accept(ctx.proactor, client, op, op_mem as u64) == false {
+          os::c_free(op_mem);
+          let st: TcpStream::Self = TcpStream::from_raw(client);
+          TcpStream::close(mut_of(st));
+        }
+      }
+      return true;
+    };
+
+    let accept_loop = func(raw: Mut(u8)) -> c_uint {
+      let ctx: Mut(Self) = ptr_cast(Mut(Self), raw);
+      while ctx.stop_flag == 0 {
+        let ok_acc: bool = handle accept_one(ctx) with {
+          return(v) => v,
+          fail(_) => false
+        };
+        if ok_acc == false {
+          return 0 as c_uint;
+        }
+      };
+      return 0 as c_uint;
+    };
+
+    pub let make = func(listener: TcpListener::Self, proactor: Ref(Proactor::Self)) -> Self {
+      return Self {
+        listener: listener,
+        proactor: proactor,
+        stop_flag: 0,
+        thread: thread::Thread { handle: 0 },
+        running: false,
+      };
+    };
+
+    pub let start = func(w: Mut(Self)) {
+      w.stop_flag = 0;
+      w.running = true;
+      w.thread = thread::spawn(accept_loop, ptr_cast(Mut(u8), w));
+    };
+
+    pub let stop = func(w: Mut(Self)) {
+      w.stop_flag = 1;
+      TcpListener::close(mut_of(w.listener));
+      if w.running {
+        let _j: u64 = thread::join(w.thread);
+        w.running = false;
+      }
+    };
+  };
+} else {
+  pub let TcpStream = module {
+    pub let Self = struct { handle: u64 };
+    pub let from_raw = func(h: u64) -> Self { return Self { handle: h }; };
+    pub let raw = func(s: Ref(Self)) -> u64 { return s.handle; };
+    pub let close = func(_s: Mut(Self)) {};
+  };
+  pub let TcpListener = module {
+    pub let Self = struct { handle: u64 };
+    pub let bind = func(_port: u64) !{ NetErr } -> Self { perform NetErr.fail(-1); return Self { handle: 0 }; };
+    pub let accept_raw = func(_l: Ref(Self)) !{ NetErr } -> u64 { perform NetErr.fail(-1); return 0; };
+    pub let close = func(_l: Mut(Self)) {};
+  };
+};

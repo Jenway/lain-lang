@@ -1,4 +1,14 @@
 let mem = import("std::mem");
+let os = import("std::os");
+let fs = import("std::fs");
+let log = import("std::log");
+let bytes = import("std::bytes");
+let cli = import("std::cli");
+use log::{ logger };
+use cli::{ cli_env };
+use import("std::mem")::{ OomErr };
+use import("std::str")::{ String, StringView };
+use import("std::path")::{ Path, PathBuf };
 
 pub let Os = enum { Windows, Linux, MacOS };
 
@@ -12,6 +22,114 @@ pub let TargetEnv = struct {
   opt: Ref(OptMode),
 };
 
+let OS_WINDOWS: Os = Os.Windows { };
+let OS_LINUX: Os = Os.Linux { };
+let OS_MACOS: Os = Os.MacOS { };
+let ARCH_X86_64: Arch = Arch.X86_64 { };
+let ARCH_AARCH64: Arch = Arch.AArch64 { };
+let OPT_DEBUG: OptMode = OptMode.Debug { };
+let OPT_RELEASE_SAFE: OptMode = OptMode.ReleaseSafe { };
+let OPT_RELEASE_FAST: OptMode = OptMode.ReleaseFast { };
+
+let BuildTargetArgs = struct {
+  target: StringView::Self,
+  arch: StringView::Self,
+  opt: StringView::Self,
+};
+
+pub let standard_target = func() @{ cli_env } !{ cli::ParseErr } -> TargetEnv {
+  let args: BuildTargetArgs = cli::parse_into(BuildTargetArgs {
+    target: "host",
+    arch: "x86_64",
+    opt: "release-fast",
+  });
+
+  let tos: Ref(Os) = if is_windows() {
+    ref_of(OS_WINDOWS)
+  } else if is_linux() {
+    ref_of(OS_LINUX)
+  } else {
+    ref_of(OS_MACOS)
+  };
+  if bytes::eq(args.target.raw, "windows") { tos = ref_of(OS_WINDOWS); }
+  else if bytes::eq(args.target.raw, "linux") { tos = ref_of(OS_LINUX); }
+  else if bytes::eq(args.target.raw, "macos") { tos = ref_of(OS_MACOS); }
+
+  let tarch: Ref(Arch) = if bytes::eq(args.arch.raw, "aarch64") {
+    ref_of(ARCH_AARCH64)
+  } else {
+    ref_of(ARCH_X86_64)
+  };
+
+  let topt: Ref(OptMode) = if bytes::eq(args.opt.raw, "debug") {
+    ref_of(OPT_DEBUG)
+  } else if bytes::eq(args.opt.raw, "release-safe") {
+    ref_of(OPT_RELEASE_SAFE)
+  } else {
+    ref_of(OPT_RELEASE_FAST)
+  };
+
+  return TargetEnv { os: tos, arch: tarch, opt: topt };
+};
+
+let target_is_windows = func(t: TargetEnv) -> bool {
+  return match deref(t.os) {
+    Windows => true,
+    Linux => false,
+    MacOS => false,
+  };
+};
+
+let target_os_name = func(t: TargetEnv) -> Slice(u8) {
+  return match deref(t.os) {
+    Windows => "windows",
+    Linux => "linux",
+    MacOS => "macos",
+  };
+};
+
+let target_clang_opt = func(t: TargetEnv) -> Slice(u8) {
+  return match deref(t.opt) {
+    Debug => "-O0 -g",
+    ReleaseSafe => "-O2",
+    ReleaseFast => "-O2",
+  };
+};
+
+pub let default_compiler = func() @{ cli_env } -> Path::Self {
+  let opt_cc = cli::opt("--compiler");
+  match opt_cc {
+    Some(v) => {
+      if v.raw.len > 0 { return Path::new(v.raw); }
+    },
+    None => {},
+  };
+  if is_windows() {
+    return Path::new("build\\lainc.exe");
+  }
+  return Path::new("build/lainc");
+};
+
+pub let BuildStep = enum {
+  InvalidArtifact,
+  Compile,
+  Link,
+  OutOfMemory,
+};
+
+pub let BuildErr = effect {
+  op fail(step: BuildStep, target: Path::Self, code: u64) -> u64;
+};
+
+pub let ExeOpts = struct {
+  name: StringView::Self,
+  root: Path::Self,
+};
+
+pub let BuildOpts = struct {
+  out_dir: Path::Self,
+};
+
 pub let ArtifactKind = enum { Executable, StaticLib, Test };
 
 pub let Artifact = struct {
@@ -22,10 +140,13 @@ pub let Artifact = struct {
   dep_mask: u64,
   src_hash: u64,
   iface_hash: u64,
+  sys_libs: Array(Slice(u8), 8),
+  sys_lib_count: u64,
 };
 
 pub let Graph = struct {
   target: TargetEnv,
+  root_dir: Slice(u8),
   count: u64,
   items: Array(Artifact, 32),
 };
@@ -92,7 +213,14 @@ pub let new_graph = func(target: TargetEnv) -> Graph {
     deref(dst) = arena_take(size_of(f.type) as u64);
   }
   g.target = target;
+  g.root_dir = ".";
   g.count = 0;
+  return g;
+};
+
+pub let new_graph_in = func(target: TargetEnv, root_dir: Slice(u8)) -> Graph {
+  let g: Graph = new_graph(target);
+  g.root_dir = root_dir;
   return g;
 };
 
@@ -123,6 +251,8 @@ pub let add_artifact = func(g: Mut(Graph), kind: ArtifactKind, name: Slice(u8), 
     dep_mask: 0,
     src_hash: fnv1a_bytes(src_bytes),
     iface_hash: fnv1a_bytes(iface_bytes),
+    sys_libs: [""; 8],
+    sys_lib_count: 0,
   };
   deref(g).items[deref(g).count] = a;
   deref(g).count = id;
@@ -133,6 +263,10 @@ pub let add_executable = func(g: Mut(Graph), name: Slice(u8), root: Slice(u8),
                               src_bytes: Slice(u8), iface_bytes: Slice(u8)) -> u64 {
   let kind: ArtifactKind = ArtifactKind.Executable { };
   return add_artifact(g, kind, name, root, src_bytes, iface_bytes);
+};
+
+pub let add_exe = func(g: Mut(Graph), opts: ExeOpts) -> u64 {
+  return add_executable(g, opts.name.raw, opts.root.raw, opts.name.raw, "exe");
 };
 
 pub let add_static_lib = func(g: Mut(Graph), name: Slice(u8), root: Slice(u8),
@@ -187,3 +321,131 @@ pub let needs_rebuild = func(g: Ref(Graph), id: u64, next_src: u64, next_iface: 
   if a.iface_hash != next_iface { return 1; }
   return 0;
 };
+
+pub let link_sys_lib = func(g: Mut(Graph), id: u64, lib: Slice(u8)) -> u64 {
+  if has(ref_of(deref(g)), id) == 0 { return 0; }
+  let a: Artifact = deref(g).items[id - 1];
+  if a.sys_lib_count >= 8 { return 0; }
+  a.sys_libs[a.sys_lib_count] = lib;
+  a.sys_lib_count = a.sys_lib_count + 1;
+  deref(g).items[id - 1] = a;
+  return 1;
+};
+
+let append_links_file = func(cmd: Mut(String::Self), links_path: Slice(u8)) !{ OomErr } {
+  let opt_data = fs::read_bytes(links_path);
+  let Some(raw) = opt_data else { return; };
+  let s: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), raw.ptr), raw.len);
+  let pos: u64 = 0;
+  while pos < s.len {
+    while (pos < s.len) and ((s[pos] == 10) or (s[pos] == 13) or (s[pos] == 32)) {
+      pos = pos + 1;
+    };
+    let lstart: u64 = pos;
+    while (pos < s.len) and (s[pos] != 10) and (s[pos] != 13) and (s[pos] != 32) {
+      pos = pos + 1;
+    };
+    if pos > lstart {
+      String::push_slice(cmd, " -l");
+      String::push_slice(cmd, bytes::sub(s, lstart, pos));
+    }
+  };
+};
+
+pub let build_executable = func(g: Ref(Graph), id: u64, compiler: Slice(u8), out_dir: Slice(u8)) @{ logger } -> u64 {
+  if has(g, id) == 0 {
+    log::fail("build", "unknown artifact id");
+    return 1;
+  }
+  let a: Artifact = deref(g).items[id - 1];
+  return handle {
+    let root_buf: PathBuf = PathBuf::from(Path::new(deref(g).root_dir));
+    let root_p: Path = Path::new(a.root);
+    let resolved_root: Slice(u8) = if Path::is_abs(root_p) or bytes::eq(deref(g).root_dir, ".") or (deref(g).root_dir.len == 0) {
+      a.root
+    } else {
+      PathBuf::push(mut_of(root_buf), root_p);
+      PathBuf::as_bytes(ref_of(root_buf))
+    };
+
+    let c_path: String = String::new();
+    String::push_slice(mut_of(c_path), out_dir);
+    String::push_slice(mut_of(c_path), "/");
+    String::push_slice(mut_of(c_path), a.name);
+    String::push_slice(mut_of(c_path), ".c");
+    let links_path: String = String::new();
+    String::push_slice(mut_of(links_path), out_dir);
+    String::push_slice(mut_of(links_path), "/");
+    String::push_slice(mut_of(links_path), a.name);
+    String::push_slice(mut_of(links_path), ".links");
+
+    let exe_path: String = String::new();
+    String::push_slice(mut_of(exe_path), out_dir);
+    String::push_slice(mut_of(exe_path), "/");
+    String::push_slice(mut_of(exe_path), a.name);
+    if target_is_windows(deref(g).target) { String::push_slice(mut_of(exe_path), ".exe"); }
+
+    let msg_comp: String = String::new();
+    String::push_slice(mut_of(msg_comp), "compiling ");
+    String::push_slice(mut_of(msg_comp), resolved_root);
+    log::info("build", String::as_view(ref_of(msg_comp)));
+
+    let cmd1: String = String::new();
+    String::push_slice(mut_of(cmd1), compiler);
+    String::push_slice(mut_of(cmd1), " \"");
+    String::push_slice(mut_of(cmd1), resolved_root);
+    String::push_slice(mut_of(cmd1), "\" --target ");
+    String::push_slice(mut_of(cmd1), target_os_name(deref(g).target));
+    String::push_slice(mut_of(cmd1), " --out \"");
+    String::push_slice(mut_of(cmd1), String::as_bytes(ref_of(c_path)));
+    String::push_slice(mut_of(cmd1), "\" --emit-links \"");
+    String::push_slice(mut_of(cmd1), String::as_bytes(ref_of(links_path)));
+    String::push_slice(mut_of(cmd1), "\"");
+    let rc1: u64 = os::exec(String::as_bytes(ref_of(cmd1)));
+    if rc1 != 0 {
+      log::fail("build", StringView::from_bytes(resolved_root));
+      return rc1;
+    }
+
+    let cmd2: String = String::new();
+    String::push_slice(mut_of(cmd2), "clang -std=c99 ");
+    String::push_slice(mut_of(cmd2), target_clang_opt(deref(g).target));
+    String::push_slice(mut_of(cmd2), " \"");
+    String::push_slice(mut_of(cmd2), String::as_bytes(ref_of(c_path)));
+    String::push_slice(mut_of(cmd2), "\"");
+    append_links_file(mut_of(cmd2), String::as_bytes(ref_of(links_path)));
+    for i in 0..a.sys_lib_count {
+      String::push_slice(mut_of(cmd2), " -l");
+      String::push_slice(mut_of(cmd2), a.sys_libs[i]);
+    };
+    String::push_slice(mut_of(cmd2), " -o \"");
+    String::push_slice(mut_of(cmd2), String::as_bytes(ref_of(exe_path)));
+    String::push_slice(mut_of(cmd2), "\"");
+    let rc2: u64 = os::exec(String::as_bytes(ref_of(cmd2)));
+    if rc2 != 0 {
+      log::fail("build", String::as_view(ref_of(exe_path)));
+      return rc2;
+    }
+    log::pass("build", String::as_view(ref_of(exe_path)));
+    0
+  } with {
+    return(v) => v,
+    oom(_) => 1
+  };
+};
+
+pub let build = func(g: Ref(Graph), id: u64, opts: BuildOpts) @{ cli_env, logger } !{ BuildErr } {
+  let cc: Path::Self = default_compiler();
+  if has(g, id) == 0 {
+    log::fail("build", "unknown artifact id");
+    let _0: u64 = perform BuildErr::fail(BuildStep.InvalidArtifact { }, Path::new(""), 1);
+    return;
+  }
+  let rc: u64 = build_executable(g, id, cc.raw, opts.out_dir.raw);
+  if rc != 0 {
+    let a: Artifact = deref(g).items[id - 1];
+    let _1: u64 = perform BuildErr::fail(BuildStep.Compile { }, Path::new(a.root), rc);
+  }
+};
+
+pub use import("std::build::cc")::{ exe_path, compile_c99, compile_split_c99 };

@@ -1,0 +1,172 @@
+let os = import("std::os");
+let sys = import("std::net::sys");
+use import("std::option")::{ Option };
+
+pub let NetErr = effect {
+  op fail(code: i64) -> Never;
+};
+
+pub let IoKind = enum {
+  Accept
+  Recv
+  Send
+  Wake
+};
+
+// Embedded Overlapped MUST stay at offset 0 so IOCP ov_ptr casts back to Mut(IoOp).
+pub let IoOp = struct {
+  ov: sys::Overlapped,
+  wsabuf: sys::WsaBuf,
+  kind: IoKind,
+  socket: u64,
+  user_data: u64
+};
+
+pub let Completion = struct {
+  kind: IoKind,
+  socket: u64,
+  user_data: u64,
+  bytes: u64,
+  ok: bool,
+  err_code: u32
+};
+
+pub let zero_op = func(op: Mut(IoOp), kind: IoKind, sock: u64, user_data: u64) {
+  op.ov = sys::Overlapped { internal: 0, internal_high: 0, offset: 0, event: 0 };
+  op.wsabuf = sys::WsaBuf { len: 0, pad: 0, buf: 0 };
+  op.kind = kind;
+  op.socket = sock;
+  op.user_data = user_data;
+};
+
+comptime if is_windows() {
+  pub let Proactor = module {
+    pub let Self = struct {
+      iocp: u64
+    };
+
+    pub let init_net = func() !{ NetErr } {
+      let wsa_data: Array(u8, 512) = [0; 512];
+      let rc: i32 = sys::c_wsa_startup(514 as u16, ptr_cast(Mut(u8), mut_of(wsa_data))) as i32;
+      if rc != 0 {
+        perform NetErr.fail(rc as i64);
+      }
+    };
+
+    pub let deinit_net = func() {
+      let _rc: c_int = sys::c_wsa_cleanup();
+    };
+
+    pub let new = func() !{ NetErr } -> Self {
+      init_net();
+      let h: u64 = sys::c_create_iocp(sys::INVALID_HANDLE, 0, 0, 0);
+      if h == 0 {
+        perform NetErr.fail(sys::c_get_last_error() as i64);
+      }
+      return Self { iocp: h };
+    };
+
+    pub let drop = func(p: Mut(Self)) {
+      if p.iocp != 0 {
+        let _c: c_int = sys::c_close_handle(ptr_cast(Mut(u8), p.iocp));
+        p.iocp = 0;
+      }
+    };
+
+    pub let register = func(p: Ref(Self), sock: u64, key: u64) !{ NetErr } {
+      let h: u64 = sys::c_create_iocp(sock, p.iocp, key, 0);
+      if h == 0 {
+        perform NetErr.fail(sys::c_get_last_error() as i64);
+      }
+    };
+
+    pub let submit_recv = func(p: Ref(Self), sock: u64, buf_ptr: u64, buf_len: u64, op: Mut(IoOp), user_data: u64) !{ NetErr } {
+      zero_op(op, IoKind.Recv { }, sock, user_data);
+      op.wsabuf = sys::WsaBuf { len: buf_len as u32, pad: 0, buf: buf_ptr };
+      let recvd: u32 = 0;
+      let flags: u32 = 0;
+      let rc: i32 = sys::c_wsa_recv(
+        sock,
+        mut_of(op.wsabuf),
+        1 as u32,
+        mut_of(recvd),
+        mut_of(flags),
+        mut_of(op.ov),
+        ptr_cast(Mut(u8), 0)
+      ) as i32;
+      if rc != 0 {
+        let err: i32 = sys::c_wsa_last_error() as i32;
+        if err != sys::WSA_IO_PENDING {
+          perform NetErr.fail(err as i64);
+        }
+      }
+    };
+
+    pub let submit_send = func(p: Ref(Self), sock: u64, buf_ptr: u64, buf_len: u64, op: Mut(IoOp), user_data: u64) !{ NetErr } {
+      zero_op(op, IoKind.Send { }, sock, user_data);
+      op.wsabuf = sys::WsaBuf { len: buf_len as u32, pad: 0, buf: buf_ptr };
+      let sent: u32 = 0;
+      let rc: i32 = sys::c_wsa_send(
+        sock,
+        ref_of(op.wsabuf),
+        1 as u32,
+        mut_of(sent),
+        0 as u32,
+        mut_of(op.ov),
+        ptr_cast(Mut(u8), 0)
+      ) as i32;
+      if rc != 0 {
+        let err: i32 = sys::c_wsa_last_error() as i32;
+        if err != sys::WSA_IO_PENDING {
+          perform NetErr.fail(err as i64);
+        }
+      }
+    };
+
+    pub let post_accept = func(p: Ref(Self), client_sock: u64, op: Mut(IoOp), user_data: u64) -> bool {
+      zero_op(op, IoKind.Accept { }, client_sock, user_data);
+      let rc: i32 = sys::c_post_queued_completion(p.iocp, 0 as u32, client_sock, op as u64) as i32;
+      return rc != 0;
+    };
+
+    pub let post_wake = func(p: Ref(Self), op: Mut(IoOp), user_data: u64) -> bool {
+      zero_op(op, IoKind.Wake { }, 0, user_data);
+      let rc: i32 = sys::c_post_queued_completion(p.iocp, 0 as u32, 0, op as u64) as i32;
+      return rc != 0;
+    };
+
+    pub let poll = func(p: Ref(Self), timeout_ms: u32) -> Option(Completion) {
+      let bytes: u32 = 0;
+      let key: u64 = 0;
+      let ov_ptr: u64 = 0;
+      let ok_i: i32 = sys::c_get_queued_completion(p.iocp, mut_of(bytes), mut_of(key), mut_of(ov_ptr), timeout_ms) as i32;
+      if ov_ptr == 0 {
+        return Option(Completion)::none();
+      }
+      let op: Mut(IoOp) = ptr_cast(Mut(IoOp), ov_ptr);
+      let err: u32 = if ok_i == 0 { sys::c_get_last_error() } else { 0 as u32 };
+      return Option(Completion)::some(Completion {
+        kind: op.kind,
+        socket: op.socket,
+        user_data: op.user_data,
+        bytes: bytes as u64,
+        ok: ok_i != 0,
+        err_code: err
+      });
+    };
+  };
+} else {
+  pub let Proactor = module {
+    pub let Self = struct { iocp: u64 };
+    pub let init_net = func() !{ NetErr } { perform NetErr.fail(-1); };
+    pub let deinit_net = func() {};
+    pub let new = func() !{ NetErr } -> Self { perform NetErr.fail(-1); return Self { iocp: 0 }; };
+    pub let drop = func(_p: Mut(Self)) {};
+    pub let register = func(_p: Ref(Self), _sock: u64, _key: u64) !{ NetErr } { perform NetErr.fail(-1); };
+    pub let submit_recv = func(_p: Ref(Self), _sock: u64, _bp: u64, _bl: u64, _op: Mut(IoOp), _ud: u64) !{ NetErr } { perform NetErr.fail(-1); };
+    pub let submit_send = func(_p: Ref(Self), _sock: u64, _bp: u64, _bl: u64, _op: Mut(IoOp), _ud: u64) !{ NetErr } { perform NetErr.fail(-1); };
+    pub let post_accept = func(_p: Ref(Self), _cs: u64, _op: Mut(IoOp), _ud: u64) -> bool { return false; };
+    pub let post_wake = func(_p: Ref(Self), _op: Mut(IoOp), _ud: u64) -> bool { return false; };
+    pub let poll = func(_p: Ref(Self), _timeout_ms: u32) -> Option(Completion) { return Option(Completion)::none(); };
+  };
+};

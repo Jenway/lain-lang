@@ -1,6 +1,7 @@
 let os = import("std::os");
 let option = import("std::option");
 let sync = import("std::sync");
+let thread = import("std::thread");
 let time = import("std::time");
 
 pub let Yield = func(T: Type) -> Effect {
@@ -24,97 +25,11 @@ let null_bytes = func() -> Mut(u8) {
   return ptr_cast(Mut(u8), 0 as u64);
 };
 
-comptime if is_windows() {
-  @extern(abi = "C", link = "CreateThread")
-  let c_create_thread = func(sec: Mut(u8), stack: c_size, start: Fn((Mut(u8)) -> c_uint),
-                             arg: Mut(u8), flags: c_uint, tid: Mut(c_uint)) -> Mut(u8);
-
-  @extern(abi = "C", link = "WaitForSingleObject")
-  let c_wait_for_single_object = func(h: Mut(u8), ms: c_uint) -> c_uint;
-
-  @extern(abi = "C", link = "CloseHandle")
-  let c_close_handle = func(h: Mut(u8)) -> c_int;
-
-  @extern(abi = "C", link = "GetTickCount64")
-  let c_get_tick_count64 = func() -> u64;
-
-  @extern(abi = "C", link = "Sleep")
-  let c_sleep = func(ms: c_uint);
-
-  let os_spawn_thread = func(start: Fn((Mut(u8)) -> c_uint), arg: Mut(u8)) -> Mut(u8) {
-    let tid: Mut(c_uint) = ptr_cast(Mut(c_uint), 0 as u64);
-    return c_create_thread(null_bytes(), 0, start, arg, 0, tid);
-  };
-
-  let wait_and_close_thread = func(h: Mut(u8)) -> u64 {
-    if is_null(h) {
-      return 1;
-    }
-    let ms: c_uint = 0xffffffff as c_uint;
-    let rc: c_uint = c_wait_for_single_object(h, ms);
-    c_close_handle(h);
-    return rc as u64;
-  };
-
-  let now_ms = func() -> u64 { return c_get_tick_count64(); };
-
-  let sleep_os_ms = func(ms: u64) -> u64 {
-    c_sleep(ms as c_uint);
-    return 0;
-  };
-
-  let yield_os = func() -> u64 {
-    c_sleep(0);
-    return 0;
-  };
-} else {
-
-  @extern(abi = "C", link = "pthread_create")
-  let c_pthread_create = func(out: Mut(u64), attr: Mut(u8), start: Fn((Mut(u8)) -> c_uint),
-                              arg: Mut(u8)) -> c_int;
-
-  @extern(abi = "C", link = "pthread_join")
-  let c_pthread_join = func(thread: Mut(u8), ret: Mut(u8)) -> c_int;
-
-  @extern(abi = "C", link = "usleep")
-  let c_usleep = func(usec: c_uint) -> c_int;
-
-  @extern(abi = "C", link = "sched_yield")
-  let c_sched_yield = func() -> c_int;
-
-  let os_spawn_thread = func(start: Fn((Mut(u8)) -> c_uint), arg: Mut(u8)) -> Mut(u8) {
-    let slot: u64 = 0;
-    let out: Mut(u64) = mut_of(slot);
-    let rc: c_int = c_pthread_create(out, null_bytes(), start, arg);
-    if rc != 0 {
-      return null_bytes();
-    }
-    return ptr_cast(Mut(u8), deref(out));
-  };
-
-  let wait_and_close_thread = func(h: Mut(u8)) -> u64 {
-    if is_null(h) {
-      return 1;
-    }
-    return c_pthread_join(h, null_bytes()) as u64;
-  };
-
-  let now_ms = func() -> u64 { return time.monotonic_ms(); };
-
-  let sleep_os_ms = func(ms: u64) -> u64 {
-    loop chunk(left: u64 = ms) while left > 0 {
-      let step: u64 = if left > 1000 { 1000 } else { left };
-      c_usleep((step * 1000) as c_uint);
-      left = left - step;
-    };
-    return 0;
-  };
-
-  let yield_os = func() -> u64 {
-    c_sched_yield();
-    return 0;
-  };
-}
+let os_spawn_thread = func(start: Fn((Mut(u8)) -> c_uint), arg: Mut(u8)) -> Mut(u8) { return thread.spawn(start, arg).handle; };
+let wait_and_close_thread = func(h: Mut(u8)) -> u64 { return thread.join(thread::Thread { handle: h }); };
+let now_ms = func() -> u64 { return time.monotonic_ms(); };
+let sleep_os_ms = func(ms: u64) -> u64 { return thread.sleep_ms(ms); };
+let yield_os = func() -> u64 { return thread.sleep_ms(0); };
 
 let new_atomic = func() -> Mut(sync.AtomicU64) {
   let raw: u64 = os.alloc_bytes(8);
@@ -659,3 +574,49 @@ pub let Chan = func(T: Type) -> Module {
 };
 
 pub let ChanU64 = Chan(u64);
+
+pub let CoroHdr = struct {
+  state: u64,
+  resume_val: u64,
+  op_tag: u64,
+  arg0: u64,
+  arg1: u64,
+  arg2: u64,
+  arg3: u64,
+  param0: u64,
+};
+
+pub let StacklessCoro = module {
+  pub let alloc_frame = func(frame_bytes: u64, param0: u64) -> Mut(u8) {
+    let raw: u64 = os.alloc_bytes(frame_bytes);
+    if raw == 0 {
+      return ptr_cast(Mut(u8), 0 as u64);
+    }
+    let hdr: Mut(CoroHdr) = ptr_cast(Mut(CoroHdr), raw);
+    hdr.state = 0;
+    hdr.resume_val = 0;
+    hdr.op_tag = 0;
+    hdr.arg0 = 0;
+    hdr.arg1 = 0;
+    hdr.arg2 = 0;
+    hdr.arg3 = 0;
+    hdr.param0 = param0;
+    return ptr_cast(Mut(u8), raw);
+  };
+
+  pub let free_frame = func(frame: Mut(u8)) {
+    if (frame as u64) != 0 {
+      os.free_bytes(frame as u64);
+    }
+  };
+
+  pub let op_index = func(frame: Ref(u8)) -> u64 {
+    let hdr: Ref(CoroHdr) = ptr_cast(Ref(CoroHdr), frame);
+    return hdr.op_tag & 4294967295;
+  };
+
+  pub let set_resume_val = func(frame: Mut(u8), val: u64) {
+    let hdr: Mut(CoroHdr) = ptr_cast(Mut(CoroHdr), frame);
+    hdr.resume_val = val;
+  };
+};
