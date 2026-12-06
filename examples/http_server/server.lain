@@ -1,0 +1,133 @@
+let os = import("std::os");
+let log = import("std::log");
+use log::{ logger };
+use import("std::net")::{ NetErr, IoKind, IoOp, Completion, Proactor, TcpListener, TcpStream, AcceptWorker };
+use import("std::async")::{ CoroHdr, StacklessCoro };
+
+pub let AsyncIo = effect {
+  op await_recv(sock: u64, buf: Mut(u8), cap: u64) -> i64;
+  op await_send(sock: u64, buf: Ref(u8), len: u64) -> i64;
+};
+
+pub let CoroConn = struct {
+  sock: u64,
+  op: IoOp,
+  user_ctx: u64,
+  frame: Mut(u8),
+  step_fn: Fn((Mut(u8)) -> u64),
+  completed_ptr: Mut(u64),
+};
+
+let step_and_submit = func(p: Ref(Proactor::Self), conn: Mut(CoroConn)) {
+  let step: Fn((Mut(u8)) -> u64) = conn.step_fn;
+  let status: u64 = step(conn.frame);
+  if status == 0 {
+    let raw_st: TcpStream::Self = TcpStream::from_raw(conn.sock);
+    TcpStream::close(mut_of(raw_st));
+    StacklessCoro::free_frame(conn.frame);
+    os::free_bytes(conn as u64);
+    return;
+  }
+  let hdr: Mut(CoroHdr) = ptr_cast(Mut(CoroHdr), conn.frame);
+  let op_idx: u64 = StacklessCoro::op_index(ref_of(deref(conn.frame)));
+  let ok_post: bool = handle {
+    if op_idx == 0 {
+      Proactor::submit_recv(p, hdr.arg0, hdr.arg1, hdr.arg2, mut_of(conn.op), conn as u64);
+    } else {
+      Proactor::submit_send(p, hdr.arg0, hdr.arg1, hdr.arg2, mut_of(conn.op), conn as u64);
+    }
+    true
+  } with {
+    return(b) => b,
+    fail(_) => false,
+  };
+  if ok_post == false {
+    let raw_st2: TcpStream::Self = TcpStream::from_raw(conn.sock);
+    TcpStream::close(mut_of(raw_st2));
+    os::free_bytes(conn.frame as u64);
+    os::free_bytes(conn as u64);
+  }
+};
+
+let spawn_coro_conn = func(
+  p: Ref(Proactor::Self),
+  sock: u64,
+  step_fn: Fn((Mut(u8)) -> u64),
+  frame_bytes: u64,
+  user_ctx: u64,
+  completed_ptr: Mut(u64)
+) {
+  let ok_reg: bool = handle {
+    Proactor::register(p, sock, sock);
+    true
+  } with {
+    return(b) => b,
+    fail(_) => false,
+  };
+  if ok_reg == false {
+    let raw_st: TcpStream::Self = TcpStream::from_raw(sock);
+    TcpStream::close(mut_of(raw_st));
+    return;
+  }
+  let conn_raw: u64 = os::alloc_bytes(size_of(CoroConn));
+  let frame_ptr: Mut(u8) = StacklessCoro::alloc_frame(frame_bytes, conn_raw);
+  if ((frame_ptr as u64) == 0) or (conn_raw == 0) {
+    StacklessCoro::free_frame(frame_ptr);
+    if conn_raw != 0 { os::free_bytes(conn_raw); }
+    let raw_st2: TcpStream::Self = TcpStream::from_raw(sock);
+    TcpStream::close(mut_of(raw_st2));
+    return;
+  }
+  let conn: Mut(CoroConn) = ptr_cast(Mut(CoroConn), conn_raw);
+  conn.sock = sock;
+  conn.user_ctx = user_ctx;
+  conn.frame = frame_ptr;
+  conn.step_fn = step_fn;
+  conn.completed_ptr = completed_ptr;
+  step_and_submit(p, conn);
+};
+
+pub let serve_coro = func(
+  port: u64,
+  max_reqs: u64,
+  step_fn: Fn((Mut(u8)) -> u64),
+  frame_bytes: u64,
+  user_ctx: u64,
+  completed_ptr: Mut(u64)
+) @{ logger } !{ NetErr } {
+  let io_ctx: Proactor::Self = Proactor::new();
+  let listener: TcpListener::Self = TcpListener::bind(port);
+  log::info("tcp", "listening (proactor-coro)");
+
+  let worker: AcceptWorker::Self = AcceptWorker::make(listener, ref_of(io_ctx));
+  AcceptWorker::start(mut_of(worker));
+
+  while (max_reqs == 0) or (deref(completed_ptr) < max_reqs) {
+    if let Some(comp) = Proactor::poll(ref_of(io_ctx), 50 as u32) {
+      match comp.kind {
+        Accept => {
+          let accept_op: u64 = comp.user_data;
+          if accept_op != 0 { os::free_bytes(accept_op); }
+          spawn_coro_conn(ref_of(io_ctx), comp.socket, step_fn, frame_bytes, user_ctx, completed_ptr);
+        },
+        Recv => {
+          let conn: Mut(CoroConn) = ptr_cast(Mut(CoroConn), comp.user_data);
+          let hdr: Mut(CoroHdr) = ptr_cast(Mut(CoroHdr), conn.frame);
+          hdr.resume_val = if comp.ok { comp.bytes } else { 0 };
+          step_and_submit(ref_of(io_ctx), conn);
+        },
+        Send => {
+          let conn_s: Mut(CoroConn) = ptr_cast(Mut(CoroConn), comp.user_data);
+          let hdr_s: Mut(CoroHdr) = ptr_cast(Mut(CoroHdr), conn_s.frame);
+          hdr_s.resume_val = if comp.ok { comp.bytes } else { 0 };
+          step_and_submit(ref_of(io_ctx), conn_s);
+        },
+        Wake => {},
+      };
+    }
+  };
+
+  AcceptWorker::stop(mut_of(worker));
+  Proactor::drop(mut_of(io_ctx));
+  Proactor::deinit_net();
+};

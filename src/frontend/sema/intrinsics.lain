@@ -1,0 +1,699 @@
+let diag = import("std::diag");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ Allocator, SystemAlloc, UnifiedAlloc, AllocHandle, OomErr, align_up };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq, parse_i64 };
+use import("frontend::syntax::span")::{ Span, SourceId };
+use import("frontend::ast::model")::{
+  AstModule, Decl, DeclId, IdRange, Expr, ExprId, LitKind, Stmt, StmtId,
+  LetDecl, FuncExpr, StructExpr, StructLitExpr, FieldDef, FieldInit, Param, BinOp,
+  EnumExpr, VariantDef, MatchExpr, MatchArm, Pattern, VariantPat, CallExpr, BlockExpr, IndexExpr,
+  WitnessKind, WitnessParam, FieldExpr, EffectOp, PerformExpr, HandleArm, HandleExpr, UseDecl, ExternDecl,
+  LoopParam, LoopExpr, BreakStmt, ContinueStmt, ContextBind, ContextBlockExpr, ContextDecl
+};
+use import("frontend::sema::hir")::{
+  HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirStmtId, HirRange,
+  SemaErr, SemaErrKind, SemaFail, IntInfo, ArrayInfo, SimdInfo, SimdOpKind, HirSimdOp, HirType, FieldInfo, StructInfo, HirParam, HirLocal,
+  HirUnary, HirBinary, HirCall, HirIf, HirBlock, HirField, HirFieldInit,
+  HirStructLit, HirCast, HirExprKind, HirExpr, HirLet, HirAssign, HirWhile,
+  HirStmt, HirFn, VariantInfo, EnumInfo, HirEnumLit, HirMatchArm, HirMatch,
+  HirPtrOffset, HirMemWrite, HirDropAt, HirFieldPtr, HirPerform, HirHandleArm, HirHandle, HirArrayRepeat,
+  HirArrayLit, HirLoop, HirLoopId, HirBreak, HirContinue, HirGlobal, HirContextRead, HirContextBind, HirContextBlock
+};
+use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
+use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
+use import("frontend::sema::target")::{ default_os, current_src_path, OS_WINDOWS, OS_LINUX, OS_MACOS, OS_PORTABLE_C99 };
+use import("frontend::sema::ctx")::{
+  ActiveMod, add_named, alias_tid_of, ArgVec, assign_compat, blank, const_init_expr, ConstCtxEntry, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtRange, CtSeq, CtVar, Ctx, deinit_ctx, diag, EffectDefInfo, EffInst, enum_align, enum_size, enum_tid, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail_sema, find_loop_depth, FlatDecl, fn_index, fn_matches_ptr, fn_ptr_index, FnPtrInfo, GenericFnDef, GenericFnInst, GenericModInst, GenericTyInst, hash_inst_key, ident_name, inst_index_push, InstIndex, intern, intern_fn_ptr, is_comparison, is_never_ty, is_type_param_expr, lookup_type_sym, lookup_value_sym, loop_kind_at, loop_label_known, LoopKind, mk, mod_define, mod_lookup, ModFnEntry, module_self_tid, ModuleDefInfo, named_tid, new_ctx, new_ctx_with_alloc, open_module_into_globals, open_module_into_mod, record_type_args, report_sema_err, resolve_path_sym, same_hir_type, same_type, seed_atomic_fn, seed_atomic_fns, seed_builtins, sema_err_kind, sema_note, SigDefInfo, span_at, StmtVec, strip_refs, struct_align, struct_index, struct_size, struct_tid, StructExprInfo, type_align, type_bits, type_from_name, type_index, type_inner, type_signed, type_size, type_tag, TypeIdVec, unit_type, void_expr, void_t, wrap_tag, wrap_type
+};
+use import("frontend::sema::types")::{ eff_callee_name, functor_fn_of, functor_ops_of, effect_sym_of, find_eff_inst, resolve_effect_instance, resolve_effect_list_into, record_fn_effects, push_cur_effs, eff_allowed, ct_cond_of, ct_lookup, ct_var_bind, ct_field_bind, ct_field_ty, ct_int_of, ct_str_of, ct_seq_of, eval_comptime_cond, flatten_decls, find_effect_op, push_all_matching_call_effs, resolve_handle_eff_from_call, path_tid, resolve_fn_ptr_type, callee_type_sym, resolve_type, layout_struct, declare_structs, variant_tag, ensure_struct_laid_out, layout_enum, ensure_type_laid_out, instantiate_generic_type, declare_enums, has_type_param, declare_fn, declare_context_common, bind_fn_contexts, declare_extern_common, declare_fns, flatten_mod_decls, declare_mod_fn, try_instantiate_effect_call, declare_mod_const, populate_module, top_defined, is_top_alias_candidate, seed_top_alias, declare_modules_and_sigs, declare_effect_instances, is_module_ret_fn, bind_mod_body_lets, instantiate_generic_module, resolve_module_expr, collect_effects, is_pure_const_hir, sym_bound, call_arg, enum_of_path, path_tail_name, enum_lit_expr, find_variant_or_fail, mod_self_enum_idx, try_enum_unit_lit, mod_field_or_fail, size_of_value, os_query_intrinsic, slice_ptr_elem, slice_ty_of, find_generic_fn_inst, tp_index, bind_tp, unify_type_slot, mod_self_opt, sig_declares_self, module_matches_sig, sig_index_of_expr, find_witness, witness_target_tid, build_generic_fn, ptr_elem_type, is_add_op, finish_index_expr, str_as_slice_expr, str_lit_hir, ct_field_value, generic_ret_kind, sym_of_expr, type_entry_at, is_type_expr_at };
+let call_check_expr_cb = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
+  let hw: bool = match want { Some(_) => true, None => false };
+  let wi: u32 = match want { Some(t) => t.idx, None => 0 as u32 };
+  return HirExprId { idx: (c.check_expr_cb)(ast, text, ptr_cast(Mut(u8), c), e.idx, hw, wi) };
+};
+
+pub let addr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span, is_mut: bool)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let inner: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let it: TypeId = expr_ty(c, inner);
+    let rt: TypeId = if is_mut { intern(c, HirType::Mut { it }) } else { intern(c, HirType::Ref { it }) };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::AddrOf { inner }, rt, sp));
+  }
+  return out;
+};
+
+pub let ptr_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let inner: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let it: TypeId = expr_ty(c, inner);
+    let rt: TypeId = intern(c, HirType::Ref { it });
+    let addr_h: HirExprId = mk(c, HirExprKind::AddrOf { inner }, rt, sp);
+    out = Option(HirExprId)::some(mk(c, HirExprKind::Cast { HirCast { expr: addr_h, to: c.u64_tid } }, c.u64_tid, sp));
+  }
+  return out;
+};
+
+pub let deref_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let inner: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let it: TypeId = expr_ty(c, inner);
+    let ht: HirType = HirModule::type_at(ref_of(c.hir), it);
+    let inner_ty: TypeId = void_t();
+    let good: bool = true;
+    match ht {
+      Ref(t) => {
+        inner_ty = t;
+      },
+      Mut(t) => {
+        inner_ty = t;
+      },
+      _ => {
+        good = false;
+      },
+    };
+    if good == false {
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    } else {
+      out = Option(HirExprId)::some(mk(c, HirExprKind::Deref { inner }, inner_ty, sp));
+    }
+  }
+  return out;
+};
+
+pub let ptr_offset_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 2 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let base: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let bt: TypeId = expr_ty(c, base);
+    let bh: HirType = HirModule::type_at(ref_of(c.hir), bt);
+    let elem: TypeId = void_t();
+    let good: bool = true;
+    match bh {
+      Ref(t) => {
+        elem = t;
+      },
+      Mut(t) => {
+        elem = t;
+      },
+      _ => {
+        good = false;
+      },
+    };
+    if good == false {
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    } else {
+      let idx: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::none());
+      let it: TypeId = expr_ty(c, idx);
+      let ih: HirType = HirModule::type_at(ref_of(c.hir), it);
+      let is_int: bool = match ih {
+        Int(_) => true,
+        _ => false,
+      };
+      if is_int == false {
+        out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+      } else {
+        let po: HirPtrOffset = HirPtrOffset { base: base, index: idx, elem_size: type_size(c, elem) };
+        out = Option(HirExprId)::some(mk(c, HirExprKind::PtrOffset { po }, bt, sp));
+      }
+    }
+  }
+  return out;
+};
+
+pub let ptr_cast_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 2 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let dst: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
+    let val: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::none());
+    let cs: HirCast = HirCast { expr: val, to: dst };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::Cast { cs }, dst, sp));
+  }
+  return out;
+};
+
+pub let init_at_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 2 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let dst: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let val: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::none());
+    let mw: HirMemWrite = HirMemWrite { dst: dst, val: val };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::InitAt { mw }, void_t(), sp));
+  }
+  return out;
+};
+
+pub let drop_at_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let dst: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let dr: HirDropAt = HirDropAt { dst: dst };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::DropAt { dr }, expr_ty(c, dst), sp));
+  }
+  return out;
+};
+
+pub let type_info_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
+    ensure_struct_laid_out(ast, text, c, tid);
+    let sz: i64 = type_size(c, tid) as i64;
+    let al: i64 = type_align(c, tid) as i64;
+    let kt: i64 = type_tag(HirModule::type_at(ref_of(c.hir), tid)) as i64;
+    let e_sz: HirExprId = mk(c, HirExprKind::IntConst(sz), c.u64_tid, sp);
+    let e_al: HirExprId = mk(c, HirExprKind::IntConst(al), c.u64_tid, sp);
+    let e_hd: HirExprId = mk(c, HirExprKind::BoolConst { false }, c.bool_tid, sp);
+    let e_kt: HirExprId = mk(c, HirExprKind::IntConst(kt), c.u64_tid, sp);
+    let si: StructInfo = HirModule::struct_at(ref_of(c.hir), c.type_info_sidx);
+    let fbase: u32 = si.fields.start;
+    let istart: u32 = c.hir.inits.len() as u32;
+    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fbase + 0, val: e_sz });
+    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fbase + 1, val: e_al });
+    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fbase + 2, val: e_hd });
+    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fbase + 3, val: e_kt });
+    let sl: HirStructLit = HirStructLit { struct_idx: c.type_info_sidx, inits: HirRange { start: istart, len: 4 } };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::StructLit { sl }, c.type_info_tid, sp));
+  }
+  return out;
+};
+
+pub let field_ptr_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 2 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let base: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let bt: TypeId = expr_ty(c, base);
+    let bh: HirType = HirModule::type_at(ref_of(c.hir), bt);
+    let is_mut: bool = false;
+    let inner: TypeId = void_t();
+    let is_ptr: bool = false;
+    match bh {
+      Ref(t) => { inner = t; is_ptr = true; },
+      Mut(t) => { inner = t; is_mut = true; is_ptr = true; },
+      _ => {},
+    };
+    if is_ptr == false {
+      return Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    }
+    let si_opt: Option(u32) = struct_index(c, inner);
+    let has_sidx: bool = false;
+    let sidx: u32 = 0;
+    if let Some(v) = si_opt {
+      sidx = v;
+      has_sidx = true;
+    }
+    if has_sidx == false {
+      return Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    }
+    let idx_h: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(c.u64_tid));
+    let idx_e: HirExpr = HirModule::expr_at(ref_of(c.hir), idx_h);
+    let fidx_u64: u64 = match idx_e.kind {
+      IntConst(v) => v as u64,
+      _ => eval_hir_u64(ref_of(c.hir), idx_h, c.u64_tid, sp),
+    };
+    let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+    if fidx_u64 >= (sinfo.fields.len as u64) {
+      return Option(HirExprId)::some(fail_sema(c, SemaErrKind::UnknownField, sp));
+    }
+    let fi: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start + (fidx_u64 as u32));
+    let res_ty: TypeId = void_t();
+    if is_mut {
+      res_ty = intern(c, HirType::Mut { fi.ty });
+    } else {
+      res_ty = intern(c, HirType::Ref { fi.ty });
+    }
+    let fp: HirFieldPtr = HirFieldPtr { base: base, offset: fi.offset };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::FieldPtr { fp }, res_ty, sp));
+  }
+  return out;
+};
+
+pub let make_slice_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 3 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let stid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
+    let si: Option(u32) = struct_index(c, stid);
+    let has_s: bool = match si { Some(_) => true, None => false };
+    let sidx: u32 = match si { Some(v) => v, None => 0 as u32 };
+    if has_s == false {
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    } else {
+      let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+      if sinfo.fields.len != 2 {
+        out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+      } else {
+        let f0: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start);
+        let f1: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start + (1 as u32));
+        let p_h: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(f0.ty));
+        let l_h: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 2), Option(TypeId)::some(f1.ty));
+        let istart: u32 = c.hir.inits.len() as u32;
+        HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start, val: p_h });
+        HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start + (1 as u32), val: l_h });
+        let sl: HirStructLit = HirStructLit { struct_idx: sidx, inits: HirRange { start: istart, len: 2 } };
+        out = Option(HirExprId)::some(mk(c, HirExprKind::StructLit { sl }, stid, sp));
+      }
+    }
+  }
+  return out;
+};
+
+pub let null_ref_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let ptid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
+    let zero: HirExprId = mk(c, HirExprKind::IntConst(0 as i64), c.u64_tid, sp);
+    out = Option(HirExprId)::some(mk(c, HirExprKind::Cast { HirCast { expr: zero, to: ptid } }, ptid, sp));
+  }
+  return out;
+};
+
+pub let is_null_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let p_h: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let p_u64: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: p_h, to: c.u64_tid } }, c.u64_tid, sp);
+    let zero: HirExprId = mk(c, HirExprKind::IntConst(0 as i64), c.u64_tid, sp);
+    out = Option(HirExprId)::some(mk(c, HirExprKind::Binary { HirBinary { op: BinOp::Eq, lhs: p_u64, rhs: zero } }, c.bool_tid, sp));
+  }
+  return out;
+};
+
+
+pub let size_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let sz: u64 = size_of_value(ast, text, c, call, sp);
+    out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst(sz as i64), c.u64_tid, sp));
+  }
+  return out;
+};
+
+pub let fields_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
+    ensure_struct_laid_out(ast, text, c, tid);
+    let si: Option(u32) = struct_index(c, tid);
+    match si {
+      Some(v) => {
+        let st: StructInfo = HirModule::struct_at(ref_of(c.hir), v);
+        let cnt: i64 = st.fields.len as i64;
+        out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst(cnt), c.u64_tid, sp));
+      },
+      None => {
+        out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+      },
+    };
+  }
+  return out;
+};
+
+pub let align_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, call, 0), sp);
+    ensure_struct_laid_out(ast, text, c, tid);
+    let av: u64 = type_align(c, tid) as u64;
+    out = Option(HirExprId)::some(mk(c, HirExprKind::IntConst(av as i64), c.u64_tid, sp));
+  }
+  return out;
+};
+
+
+pub let init_zero_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let dst: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let dt: TypeId = expr_ty(c, dst);
+    out = Option(HirExprId)::some(mk(c, HirExprKind::InitZero { dst }, dt, sp));
+  }
+  return out;
+};
+
+
+pub let slice_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  let nargs: u64 = call.args.len as u64;
+  if (nargs != 1) and (nargs != 2) {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let a0: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let t0: TypeId = expr_ty(c, a0);
+    let elem: TypeId = void_t();
+    let is_mut: bool = false;
+    let known_len: bool = false;
+    let alen: u64 = 0;
+    let is_ptr_arg: bool = false;
+    let scan: TypeId = t0;
+    let done: bool = false;
+    let hops: u64 = 0;
+    while (done == false) and (hops < 2) {
+      let ht: HirType = HirModule::type_at(ref_of(c.hir), scan);
+      match ht {
+        Array(ai) => {
+          elem = ai.elem;
+          alen = ai.len;
+          known_len = true;
+          done = true;
+        },
+        Mut(inner) => {
+          is_ptr_arg = true;
+          is_mut = true;
+          if hops == 0 {
+            elem = inner;
+          }
+          scan = inner;
+          hops = hops + 1;
+        },
+        Ref(inner) => {
+          is_ptr_arg = true;
+          if hops == 0 {
+            elem = inner;
+          }
+          scan = inner;
+          hops = hops + 1;
+        },
+        _ => { done = true; },
+      };
+    };
+    let elem_ok: bool = elem.idx != void_t().idx;
+    let len_ok: bool = (nargs == 2) or known_len;
+    if (elem_ok == false) or (len_ok == false) {
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    } else {
+      let rt: TypeId = slice_ty_of(c, elem, is_mut);
+      if let Some(w) = want {
+        let we: Option(TypeId) = slice_ptr_elem(c, w);
+        if let Some(et) = we {
+          if et.idx == elem.idx {
+            rt = w;
+          }
+        }
+      }
+      let si: Option(u32) = struct_index(c, rt);
+      let sidx: u32 = match si { Some(v) => v, None => 0 as u32 };
+      let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+      let f0: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start);
+      let ptr_ty: TypeId = f0.ty;
+      let base: HirExprId = a0;
+      if is_ptr_arg == false {
+        let at: TypeId = intern(c, HirType::Ref { t0 });
+        base = mk(c, HirExprKind::AddrOf(a0), at, sp);
+      };
+      let ptr_h: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: base, to: ptr_ty } }, ptr_ty, sp);
+      let len_h: HirExprId = mk(c, HirExprKind::IntConst(alen as i64), c.u64_tid, sp);
+      if nargs == 2 {
+        len_h = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(c.u64_tid));
+      };
+      let istart: u32 = c.hir.inits.len() as u32;
+      HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start, val: ptr_h });
+      HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start + (1 as u32), val: len_h });
+      let sl: HirStructLit = HirStructLit { struct_idx: sidx, inits: HirRange { start: istart, len: 2 } };
+      out = Option(HirExprId)::some(mk(c, HirExprKind::StructLit { sl }, rt, sp));
+    }
+  }
+  return out;
+};
+
+pub let fn_of_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if (call.args.len as u64) != 1 {
+    out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  } else {
+    let fh: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+    let ft: TypeId = expr_ty(c, fh);
+    let ht: HirType = HirModule::type_at(ref_of(c.hir), ft);
+    let is_fn: bool = match ht { Fn(_) => true, _ => false };
+    if is_fn == false {
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+    } else {
+      let rt: TypeId = ft;
+      if let Some(w) = want {
+        let wh: HirType = HirModule::type_at(ref_of(c.hir), w);
+        let is_fp: bool = match wh { FnPtr(_) => true, _ => false };
+        if is_fp {
+          rt = w;
+        }
+      }
+      out = Option(HirExprId)::some(mk(c, HirExprKind::Cast { HirCast { expr: fh, to: rt } }, rt, sp));
+    }
+  }
+  return out;
+};
+
+pub let coro_frame_size_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  if (call.args.len as u64) != 1 {
+    return Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  }
+  let fh: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+  let ft: TypeId = expr_ty(c, fh);
+  let ht: HirType = HirModule::type_at(ref_of(c.hir), ft);
+  if let Fn(fidx) = ht {
+    return Option(HirExprId)::some(mk(c, HirExprKind::CoroFrameSize { HirFnId { idx: fidx } }, c.u64_tid, sp));
+  }
+  return Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+};
+
+pub let coro_step_fn_intrinsic = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  if (call.args.len as u64) != 1 {
+    return Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  }
+  let fh: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::none());
+  let ft: TypeId = expr_ty(c, fh);
+  let ht: HirType = HirModule::type_at(ref_of(c.hir), ft);
+  if let Fn(fidx) = ht {
+    let mut_u8: TypeId = intern(c, HirType::Mut { inner: c.u8_tid });
+    let pbase: u64 = c.tid_buf.len();
+    c.tid_buf.push(mut_u8);
+    let ebase: u64 = c.fptr_eff_buf.len();
+    let step_ty: TypeId = intern_fn_ptr(c, pbase, 1, c.u64_tid, ebase, 0);
+    return Option(HirExprId)::some(mk(c, HirExprKind::CoroStepFn { HirFnId { idx: fidx } }, step_ty, sp));
+  }
+  return Option(HirExprId)::some(fail_sema(c, SemaErrKind::TypeMismatch, sp));
+};
+
+pub let extra_intrinsic_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), name: Slice(u8), call: CallExpr, sp: Span, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  if eq(name, "make_slice") {
+    out = make_slice_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "null_ref") {
+    out = null_ref_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "is_null") {
+    out = is_null_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "size_of") {
+    out = size_of_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "fields_of") {
+    out = fields_of_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "align_of") {
+    out = align_of_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "target_os") or eq(name, "is_windows") or eq(name, "is_linux") or eq(name, "is_macos") or eq(name, "is_portable_c99") {
+    out = Option(HirExprId)::some(os_query_intrinsic(c, name, sp));
+  } else if eq(name, "init_zero") {
+    out = init_zero_intrinsic(ast, text, c, call, sp);
+  } else if eq(name, "slice_of") {
+    out = slice_of_intrinsic(ast, text, c, call, sp, want);
+  } else if eq(name, "fn_of") {
+    out = fn_of_intrinsic(ast, text, c, call, sp, want);
+  } else if eq(name, "__builtin_assume") {
+    if (call.args.len as u64) != 1 {
+      fail_sema(c, SemaErrKind::ArityMismatch, sp);
+    }
+    let ch: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(c.bool_tid));
+    out = Option(HirExprId)::some(mk(c, HirExprKind::Assume { ch }, void_t(), sp));
+  } else if eq(name, "__builtin_unreachable") {
+    if (call.args.len as u64) != 0 {
+      fail_sema(c, SemaErrKind::ArityMismatch, sp);
+    }
+    let ntid: TypeId = intern(c, HirType::HirNever);
+    out = Option(HirExprId)::some(mk(c, HirExprKind::Unreachable, ntid, sp));
+  } else if eq(name, "source_dir") {
+    if (call.args.len as u64) != 0 { fail_sema(c, SemaErrKind::ArityMismatch, sp); }
+    let fpath: Slice(u8) = current_src_path;
+    let limit: u64 = if (sp.start as u64) <= text.len { sp.start as u64 } else { text.len };
+    let scan: u64 = limit;
+    let found_marker: bool = false;
+    while (scan >= 9) and (found_marker == false) {
+      scan = scan - 1;
+      if (text[scan] == 47) and (text[scan + 1] == 47) and (text[scan + 2] == 32) and (text[scan + 3] == 64) and (text[scan + 4] == 102) and (text[scan + 5] == 105) and (text[scan + 6] == 108) and (text[scan + 7] == 101) and (text[scan + 8] == 32) {
+        let pstart: u64 = scan + 9;
+        let pend: u64 = pstart;
+        while (pend < limit) and (text[pend] != 10) and (text[pend] != 13) { pend = pend + 1; };
+        let cand: Slice(u8) = make_slice(Slice(u8), text.ptr + pstart, pend - pstart);
+        if eq(cand, "<root>") == false {
+          fpath = cand;
+        }
+        found_marker = true;
+      }
+    };
+    let dir: Slice(u8) = ".";
+    let di: u64 = fpath.len;
+    let sep_pos: i64 = -1;
+    while (di > 0) and (sep_pos < 0) {
+      di = di - 1;
+      if (fpath[di] == 47) or (fpath[di] == 92) { sep_pos = di as i64; }
+    };
+    if sep_pos > 0 {
+      dir = make_slice(Slice(u8), fpath.ptr, sep_pos as u64);
+    } else if sep_pos == 0 {
+      dir = make_slice(Slice(u8), fpath.ptr, 1);
+    }
+    out = Option(HirExprId)::some(str_lit_hir(c, want, dir, sp));
+  } else if eq(name, "simd_splat_u8x16") {
+    if (call.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp); }
+    let a: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(c.u8_tid));
+    let vt: TypeId = intern(c, HirType::Simd { SimdInfo { elem: c.u8_tid, lanes: 16 as u16, size: 16, align: 16 } });
+    out = Option(HirExprId)::some(mk(c, HirExprKind::SimdOp { HirSimdOp { kind: SimdOpKind::SplatU8x16, a: a, b: a } }, vt, sp));
+  } else if eq(name, "simd_load_u8x16") {
+    if (call.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp); }
+    let pt: TypeId = intern(c, HirType::Ref { c.u8_tid });
+    let a: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(pt));
+    let vt: TypeId = intern(c, HirType::Simd { SimdInfo { elem: c.u8_tid, lanes: 16 as u16, size: 16, align: 16 } });
+    out = Option(HirExprId)::some(mk(c, HirExprKind::SimdOp { HirSimdOp { kind: SimdOpKind::LoadU8x16, a: a, b: a } }, vt, sp));
+  } else if eq(name, "simd_eq_mask_u8x16") {
+    if (call.args.len as u64) != 2 { fail_sema(c, SemaErrKind::ArityMismatch, sp); }
+    let vt: TypeId = intern(c, HirType::Simd { SimdInfo { elem: c.u8_tid, lanes: 16 as u16, size: 16, align: 16 } });
+    let a: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(vt));
+    let b: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(vt));
+    let u32t: TypeId = intern(c, HirType::Int { IntInfo { bits: 32, signed: false } });
+    out = Option(HirExprId)::some(mk(c, HirExprKind::SimdOp { HirSimdOp { kind: SimdOpKind::EqMaskU8x16, a: a, b: b } }, u32t, sp));
+  } else if eq(name, "simd_and_u8x16") or eq(name, "simd_or_u8x16") or eq(name, "simd_xor_u8x16") {
+    if (call.args.len as u64) != 2 { fail_sema(c, SemaErrKind::ArityMismatch, sp); }
+    let vt: TypeId = intern(c, HirType::Simd { SimdInfo { elem: c.u8_tid, lanes: 16 as u16, size: 16, align: 16 } });
+    let a: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(vt));
+    let b: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 1), Option(TypeId)::some(vt));
+    let k: SimdOpKind = if eq(name, "simd_and_u8x16") { SimdOpKind::AndU8x16 } else if eq(name, "simd_or_u8x16") { SimdOpKind::OrU8x16 } else { SimdOpKind::XorU8x16 };
+    out = Option(HirExprId)::some(mk(c, HirExprKind::SimdOp { HirSimdOp { kind: k, a: a, b: b } }, vt, sp));
+  } else if eq(name, "simd_ctz_u32") {
+    if (call.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp); }
+    let u32t: TypeId = intern(c, HirType::Int { IntInfo { bits: 32, signed: false } });
+    let a: HirExprId = call_check_expr_cb(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(u32t));
+    out = Option(HirExprId)::some(mk(c, HirExprKind::SimdOp { HirSimdOp { kind: SimdOpKind::CtzU32, a: a, b: a } }, u32t, sp));
+  }
+  return out;
+};
+
+pub let intrinsic_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  let cal: Expr = ast.exprs.get(call.callee.idx as u64);
+  let nsp: Option(Span) = match cal {
+    Ident(n) => Option(Span)::some(n),
+    _ => Option(Span)::none(),
+  };
+  if let Some(ns) = nsp {
+    let name: Slice(u8) = Span::slice(ns, text);
+    let bound: bool = match lookup_value_sym(c, name) {
+      Some(_) => true,
+      None => false,
+    };
+    if bound == false {
+      if eq(name, "ref_of") {
+        out = addr_intrinsic(ast, text, c, call, sp, false);
+      } else if eq(name, "mut_of") {
+        out = addr_intrinsic(ast, text, c, call, sp, true);
+      } else if eq(name, "ptr_of") {
+        out = ptr_of_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "deref") {
+        out = deref_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "ptr_offset") or eq(name, "@ptr_offset") {
+        out = ptr_offset_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "ptr_cast") or eq(name, "@ptr_cast") {
+        out = ptr_cast_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "init_at") {
+        out = init_at_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "drop_at") {
+        out = drop_at_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "@type_info") {
+        out = type_info_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "@field_ptr") {
+        out = field_ptr_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "coro_frame_size") {
+        out = coro_frame_size_intrinsic(ast, text, c, call, sp);
+      } else if eq(name, "coro_step_fn") {
+        out = coro_step_fn_intrinsic(ast, text, c, call, sp);
+      } else {
+        out = extra_intrinsic_expr(ast, text, c, name, call, sp, want);
+      }
+    }
+  }
+  return out;
+};
+

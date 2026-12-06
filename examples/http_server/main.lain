@@ -1,0 +1,117 @@
+let cli = import("std::cli");
+let log = import("std::log");
+use cli::{ cli_env };
+use import("std::mem")::{ ChunkArena, allocator };
+use import("std::str")::{ String, StringView };
+use import("std::net")::{ NetErr };
+use import("./http")::{ process_http_request };
+use import("./router")::{ AppRouter, AppErr };
+use import("./server")::{ AsyncIo, CoroConn, serve_coro };
+
+let handle_http_conn = func(conn_ptr: u64) !{ AsyncIo } {
+  let conn: Mut(CoroConn) = ptr_cast(Mut(CoroConn), conn_ptr);
+  let router: Mut(AppRouter::Self) = ptr_cast(Mut(AppRouter::Self), conn.user_ctx);
+  let arena: ChunkArena::Self = ChunkArena::new();
+  let recv_buf: Array(u8, 8192) = [0; 8192];
+  let resp: String::Self = @{ allocator: ChunkArena::allocator(mut_of(arena)) } {
+    String::new()
+  };
+  let keep_alive: bool = true;
+
+  while keep_alive {
+    let n: i64 = perform AsyncIo::await_recv(conn.sock, ptr_cast(Mut(u8), mut_of(recv_buf)), 8192);
+    if n <= 0 {
+      keep_alive = false;
+    } else {
+      let raw: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), ref_of(recv_buf)), n as u64);
+      let ok_ka: bool = handle @{ allocator: ChunkArena::allocator(mut_of(arena)) } {
+        process_http_request(raw, mut_of(resp), router) ?{ H: AppRouter }
+      } with {
+        return(ka) => ka,
+        forbidden(_) => {
+          String::clear(mut_of(resp));
+          handle String::push_str(mut_of(resp), "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden") with {
+            return(_) => {},
+            oom(_) => {},
+          };
+          false
+        },
+      };
+      let rbytes: Slice(u8) = String::as_bytes(ref_of(resp));
+      let sent: i64 = perform AsyncIo::await_send(conn.sock, rbytes.ptr, rbytes.len);
+      deref(conn.completed_ptr) = deref(conn.completed_ptr) + 1;
+      ChunkArena::drop(mut_of(arena));
+      arena = ChunkArena::new();
+      resp = @{ allocator: ChunkArena::allocator(mut_of(arena)) } { String::new() };
+      if (sent <= 0) or (ok_ka == false) {
+        keep_alive = false;
+      }
+    }
+  };
+  ChunkArena::drop(mut_of(arena));
+};
+
+let ServerArgs = struct {
+  port: u64 = 18080,
+  max_reqs: u64 = 0,
+};
+
+let parse_server_args = func() @{ cli_env } !{ cli::ParseErr } -> ServerArgs {
+  return cli::parse_into(ServerArgs {});
+};
+
+pub let main = func() {
+  if is_windows() == false {
+    log::fail("http", "Proactor HTTP/1.1 server currently targets Windows IOCP.");
+    cli::host_exit(cli::err(1));
+    return;
+  }
+  let code: cli::ExitCode = @{ cli_env: cli::CliEnv::host() } {
+    let parsed_ok: bool = false;
+    let res: cli::ExitCode = cli::ok();
+    let args: ServerArgs = handle parse_server_args() with {
+      return(a) => {
+        parsed_ok = true;
+        a
+      },
+      help() => {
+        res = cli::ok();
+        ServerArgs {}
+      },
+      bad_arg(flag, reason) => {
+        log::fail("cli", flag);
+        log::fail("cli", reason);
+        res = cli::err(2);
+        ServerArgs {}
+      },
+    };
+    if parsed_ok {
+      if (args.port == 0) or (args.port >= 65536) {
+        log::fail("cli", "--port must be in 1..65535");
+        res = cli::err(2);
+      } else {
+        let router: AppRouter::Self = AppRouter::make();
+        let completed: u64 = 0;
+        res = handle {
+          serve_coro(
+            args.port,
+            args.max_reqs,
+            coro_step_fn(handle_http_conn),
+            coro_frame_size(handle_http_conn),
+            mut_of(router) as u64,
+            mut_of(completed)
+          );
+          cli::ok()
+        } with {
+          return(c) => c,
+          fail(_) => {
+            log::fail("net", "proactor network error");
+            cli::err(1)
+          },
+        };
+      }
+    }
+    res
+  };
+  cli::host_exit(code);
+};

@@ -1,0 +1,2497 @@
+let diag = import("std::diag");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ Allocator, SystemAlloc, UnifiedAlloc, AllocHandle, OomErr, align_up };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq, parse_i64 };
+use import("frontend::syntax::span")::{ Span, SourceId };
+use import("frontend::ast::model")::{
+  AstModule, Decl, DeclId, IdRange, Expr, ExprId, LitKind, Stmt, StmtId,
+  LetDecl, FuncExpr, StructExpr, StructLitExpr, FieldDef, FieldInit, Param, BinOp,
+  EnumExpr, VariantDef, MatchExpr, MatchArm, Pattern, VariantPat, CallExpr, BlockExpr, IndexExpr,
+  WitnessKind, WitnessParam, FieldExpr, EffectOp, PerformExpr, HandleArm, HandleExpr, UseDecl, ExternDecl,
+  LoopParam, LoopExpr, BreakStmt, ContinueStmt, ForStmt, ContextBind, ContextBlockExpr, ContextDecl
+};
+use import("frontend::sema::hir")::{
+  HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirStmtId, HirRange,
+  SemaErr, SemaErrKind, SemaFail, IntInfo, ArrayInfo, SimdInfo, SimdOpKind, HirSimdOp, HirType, FieldInfo, StructInfo, HirParam, HirLocal,
+  HirUnary, HirBinary, HirCall, HirIf, HirBlock, HirField, HirFieldInit,
+  HirStructLit, HirCast, HirExprKind, HirExpr, HirLet, HirAssign, HirWhile,
+  HirStmt, HirFn, HirDropFn, VariantInfo, EnumInfo, HirEnumLit, HirMatchArm, HirMatch,
+  HirPtrOffset, HirMemWrite, HirDropAt, HirFieldPtr, HirPerform, HirHandleArm, HirHandle, HirArrayRepeat,
+  HirArrayLit, HirLoop, HirLoopId, HirBreak, HirContinue, HirGlobal, HirContextRead, HirContextBind, HirContextBlock
+};
+use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
+use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
+use import("frontend::sema::target")::{ default_os, OS_WINDOWS, OS_LINUX, OS_MACOS, OS_PORTABLE_C99 };
+use import("frontend::sema::ctx")::{
+  ActiveMod, add_named, alias_tid_of, ArgVec, assign_compat, blank, CaptureVar, closure_ty_index, ClosureTyInfo, const_init_expr, ConstCtxEntry, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtRange, CtSeq, CtVar, Ctx, deinit_ctx, diag, EffectDefInfo, EffInst, enum_align, enum_size, enum_tid, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail_sema, find_gfn_cached, find_loop_depth, FlatDecl, fn_index, fn_matches_ptr, fn_ptr_index, FnPtrInfo, GenericFnDef, GenericFnInst, GenericModInst, GenericTyInst, hash_inst_key, ident_name, inst_index_push, InstIndex, intern, intern_fn_ptr, is_comparison, is_never_ty, is_type_param_expr, lookup_type_sym, lookup_value_sym, loop_kind_at, loop_label_known, LoopKind, mk, mod_define, mod_lookup, ModFnEntry, module_self_tid, ModuleDefInfo, named_tid, new_ctx, new_ctx_with_alloc, open_module_into_globals, open_module_into_mod, record_type_args, report_sema_err, resolve_path_sym, same_hir_type, same_type, seed_atomic_fn, seed_atomic_fns, seed_builtins, sema_err_kind, sema_note, SigDefInfo, span_at, StmtVec, strip_refs, struct_align, struct_index, struct_size, struct_tid, StructExprInfo, FieldDefault, type_align, type_bits, type_from_name, type_index, type_inner, type_signed, type_size, type_tag, TypeIdVec, unit_type, void_expr, void_t, wrap_tag, wrap_type
+};
+use import("frontend::sema::types")::{ eff_callee_name, functor_fn_of, functor_ops_of, effect_sym_of, find_eff_inst, resolve_effect_instance, resolve_effect_list_into, record_fn_effects, push_cur_effs, eff_allowed, ct_cond_of, ct_lookup, ct_var_bind, ct_field_bind, ct_field_ty, ct_int_of, ct_str_of, ct_seq_of, eval_comptime_cond, flatten_decls, find_effect_op, push_all_matching_call_effs, resolve_handle_eff_from_call, path_tid, resolve_fn_ptr_type, intern_closure_type, callee_type_sym, resolve_type, layout_struct, declare_structs, variant_tag, ensure_struct_laid_out, layout_enum, ensure_type_laid_out, instantiate_generic_type, declare_enums, has_type_param, declare_fn, declare_context_common, bind_fn_contexts, declare_extern_common, declare_fns, flatten_mod_decls, declare_mod_fn, try_instantiate_effect_call, declare_mod_const, populate_module, top_defined, is_top_alias_candidate, seed_top_alias, declare_modules_and_sigs, declare_effect_instances, is_module_ret_fn, bind_mod_body_lets, instantiate_generic_module, resolve_module_expr, collect_effects, is_pure_const_hir, sym_bound, call_arg, enum_of_path, path_tail_name, enum_lit_expr, find_variant_or_fail, mod_self_enum_idx, try_enum_unit_lit, mod_field_or_fail, size_of_value, os_query_intrinsic, slice_ptr_elem, slice_ty_of, find_generic_fn_inst, tp_index, bind_tp, unify_type_slot, mod_self_opt, sig_declares_self, module_matches_sig, sig_index_of_expr, find_witness, witness_target_tid, build_generic_fn, ptr_elem_type, is_add_op, finish_index_expr, str_as_slice_expr, str_lit_hir, ct_field_value, generic_ret_kind, sym_of_expr, type_entry_at, is_type_expr_at };
+use import("frontend::sema::intrinsics")::{ addr_intrinsic, ptr_of_intrinsic, deref_intrinsic, ptr_offset_intrinsic, ptr_cast_intrinsic, init_at_intrinsic, drop_at_intrinsic, type_info_intrinsic, field_ptr_intrinsic, make_slice_intrinsic, null_ref_intrinsic, is_null_intrinsic, size_of_intrinsic, fields_of_intrinsic, align_of_intrinsic, init_zero_intrinsic, slice_of_intrinsic, fn_of_intrinsic, extra_intrinsic_expr, intrinsic_expr };
+
+let try_box_alloc_module = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), target_ty: TypeId, ve: ExprId, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let tht: HirType = HirModule::type_at(ref_of(c.hir), target_ty);
+  let sidx: u32 = match tht { Struct(si) => si, _ => { return Option(HirExprId)::none(); } };
+  let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+  if sinfo.fields.len != 3 {
+    return Option(HirExprId)::none();
+  }
+  let mo: Option(u32) = match ast.exprs.get(ve.idx as u64) {
+    Ident(isp) => {
+      match lookup_type_sym(c, Span::slice(isp, text)) {
+        Some(ent) => match ent.kind { ModuleDef(m) => Option(u32)::some(m), _ => Option(u32)::none() },
+        None => Option(u32)::none()
+      }
+    },
+    Path(pr) => {
+      match resolve_path_sym(ast, text, c, pr) {
+        Some(ent) => match ent.kind { ModuleDef(m) => Option(u32)::some(m), _ => Option(u32)::none() },
+        None => Option(u32)::none()
+      }
+    },
+    Field(fld) => {
+      let bsp: Span = ast.expr_spans.get(fld.base.idx as u64);
+      match resolve_module_expr(ast, text, c, fld.base, bsp) {
+        Some(bmi) => match mod_lookup(c, bmi, Span::slice(fld.field, text)) {
+          Some(me) => match me.kind { ModuleDef(m2) => Option(u32)::some(m2), _ => Option(u32)::none() },
+          None => Option(u32)::none()
+        },
+        None => Option(u32)::none()
+      }
+    },
+    _ => Option(u32)::none()
+  };
+  let mi: u32 = match mo { Some(v) => v, None => { return Option(HirExprId)::none(); } };
+  let afid_opt: Option(HirFnId) = match mod_lookup(c, mi, "alloc") {
+    Some(ae) => match ae.kind { Func(f) => Option(HirFnId)::some(f), _ => Option(HirFnId)::none() },
+    None => Option(HirFnId)::none()
+  };
+  let ffid_opt: Option(HirFnId) = match mod_lookup(c, mi, "free") {
+    Some(fe) => match fe.kind { Func(f) => Option(HirFnId)::some(f), _ => Option(HirFnId)::none() },
+    None => Option(HirFnId)::none()
+  };
+  let afid: HirFnId = match afid_opt { Some(v) => v, None => { return Option(HirExprId)::none(); } };
+  let ffid: HirFnId = match ffid_opt { Some(v) => v, None => { return Option(HirExprId)::none(); } };
+  let ctx_h: HirExprId = mk(c, HirExprKind::IntConst(0), c.u64_tid, sp);
+  let af_tid: TypeId = intern(c, HirType::Fn { afid.idx });
+  let ff_tid: TypeId = intern(c, HirType::Fn { ffid.idx });
+  let af_h: HirExprId = mk(c, HirExprKind::Fn { afid }, af_tid, sp);
+  let ff_h: HirExprId = mk(c, HirExprKind::Fn { ffid }, ff_tid, sp);
+  let f1_ty: TypeId = HirModule::field_at(ref_of(c.hir), sinfo.fields.start + (1 as u32)).ty;
+  let f2_ty: TypeId = HirModule::field_at(ref_of(c.hir), sinfo.fields.start + (2 as u32)).ty;
+  let ac_h: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: af_h, to: f1_ty } }, f1_ty, sp);
+  let fc_h: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: ff_h, to: f2_ty } }, f2_ty, sp);
+  let istart: u32 = c.hir.inits.len() as u32;
+  HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start, val: ctx_h });
+  HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start + (1 as u32), val: ac_h });
+  HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start + (2 as u32), val: fc_h });
+  let sl: HirStructLit = HirStructLit { struct_idx: sidx, inits: HirRange { start: istart, len: 3 } };
+  return Option(HirExprId)::some(mk(c, HirExprKind::StructLit { sl }, target_ty, sp));
+};
+
+let check_context_block = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cbe: ContextBlockExpr, sp: Span, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  let const_base: u64 = c.const_ctxs.len();
+  let bstart: u32 = c.hir.ctx_binds.len() as u32;
+  for i in 0..(cbe.binds.len as u64) {
+    let cb: ContextBind = ast.ctx_binds.get((cbe.binds.start as u64) + i);
+    let cname: Slice(u8) = Span::slice(cb.name, text);
+    let cidx: u32 = match lookup_value_sym(c, cname) {
+      Some(ent) => match ent.kind {
+        ContextDef(ci) => ci,
+        _ => { fail_sema(c, SemaErrKind::TypeMismatch, cb.span); 0 }
+      },
+      None => { fail_sema(c, SemaErrKind::UnknownIdent, cb.span); 0 }
+    };
+    let cinfo: ContextDefInfo = c.contexts.get(cidx as u64);
+    let ve: ExprId = match cb.val {
+      Some(v) => v,
+      None => { fail_sema(c, SemaErrKind::TypeMismatch, cb.span); ExprId { idx: 0 } }
+    };
+    let hv: HirExprId = match try_box_alloc_module(ast, text, c, cinfo.ty, ve, cb.span) {
+      Some(boxed) => boxed,
+      None => check_expr_as(ast, text, c, ve, Option(TypeId)::some(cinfo.ty))
+    };
+    if assign_compat(c, expr_ty(c, hv), cinfo.ty) == false {
+      fail_sema(c, SemaErrKind::TypeMismatch, cb.span);
+    }
+    if cb.is_const {
+      c.const_ctxs.push(ConstCtxEntry { ctx_idx: cidx, val_expr: hv });
+    }
+    HirModule::add_ctx_bind(mut_of(c.hir), HirContextBind {
+      val_global: cinfo.val_global,
+      init_global: cinfo.init_global,
+      val_expr: hv
+    });
+  };
+  let blen: u32 = (c.hir.ctx_binds.len() as u32) - bstart;
+  let body_h: HirExprId = check_expr_as(ast, text, c, cbe.body, want);
+  c.const_ctxs.truncate(const_base);
+  let bty: TypeId = expr_ty(c, body_h);
+  let hcb: HirContextBlock = HirContextBlock { binds: HirRange { start: bstart, len: blen }, body: body_h };
+  return mk(c, HirExprKind::ContextBlock { hcb }, bty, sp);
+};
+
+
+let const_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cidx: u32, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  ensure_const(ast, text, c, cidx);
+  let cd: ConstDecl = c.consts.get(cidx as u64);
+  if cd.is_global {
+    return mk(c, HirExprKind::Global(cd.val as u32), cd.ty, sp);
+  };
+  let k: HirExprKind = if same_type(c, cd.ty, c.bool_tid) {
+    HirExprKind::BoolConst { cd.val != 0 }
+  } else {
+    HirExprKind::IntConst(cd.val as i64)
+  };
+  return mk(c, k, cd.ty, sp);
+};
+
+
+let enum_idx_of_type_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId, sp: Span)
+  !{ OomErr, SemaFail } -> Option(u32)
+{
+  let ent: Option(SymEntry) = Option(SymEntry)::none();
+  let ex: Expr = ast.exprs.get(e.idx as u64);
+  match ex {
+    Ident(nsp) => {
+      let name: Slice(u8) = Span::slice(nsp, text);
+      if sym_bound(ref_of(c.locals), name) == false {
+        ent = lookup_type_sym(c, name);
+      }
+    },
+    Path(r) => {
+      ent = resolve_path_sym(ast, text, c, r);
+    },
+    Field(f) => {
+      let bmo: Option(u32) = resolve_module_expr(ast, text, c, f.base, sp);
+      if let Some(mi) = bmo {
+        ent = mod_lookup(c, mi, Span::slice(f.field, text));
+      }
+    },
+    _ => {},
+  };
+  let out: Option(u32) = Option(u32)::none();
+  if let Some(se) = ent {
+    match se.kind {
+      EnumDef(eidx) => { out = Option(u32)::some(eidx); },
+      _ => {},
+    };
+  }
+  return out;
+};
+
+let enum_variant_expr = func(text: Slice(u8), c: Mut(Ctx), eidx: u32, vname: Slice(u8), sp: Span) !{ OomErr, SemaFail } -> HirExprId {
+  let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
+  let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), av);
+  if vi.has_payload {
+    sema_note(c, "EnumLitUnsupported");
+    return fail_sema(c, SemaErrKind::ArityMismatch, sp);
+  }
+  let empty: Option(HirExprId) = Option(HirExprId)::none();
+  return enum_lit_expr(c, eidx, av, empty, sp);
+};
+
+let enum_variant_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), eidx: u32, vname: Slice(u8), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
+  let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), av);
+  if ((call.args.len as u64) != 1) or (vi.has_payload == false) {
+    return fail_sema(c, SemaErrKind::ArityMismatch, sp);
+  }
+  let arg: HirExprId = check_expr_as(ast, text, c, call_arg(ast, call, 0), Option(TypeId)::some(vi.payload_ty));
+  let payload: Option(HirExprId) = Option(HirExprId)::some(arg);
+  return enum_lit_expr(c, eidx, av, payload, sp);
+};
+
+let enum_path_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r: IdRange, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  let eo: Option(u32) = enum_of_path(ast, text, c, r);
+  if let Some(eidx) = eo {
+    let vname: Slice(u8) = path_tail_name(ast, text, r);
+    let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
+    let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), av);
+    if vi.has_payload {
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+    } else {
+      let empty: Option(HirExprId) = Option(HirExprId)::none();
+      out = Option(HirExprId)::some(enum_lit_expr(c, eidx, av, empty, sp));
+    }
+  }
+  return out;
+};
+
+let enum_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  let cal: Expr = ast.exprs.get(call.callee.idx as u64);
+  match cal {
+    Path(r) => {
+      let eo: Option(u32) = enum_of_path(ast, text, c, r);
+      if let Some(eidx) = eo {
+        let vname: Slice(u8) = path_tail_name(ast, text, r);
+        let h: HirExprId = enum_variant_call_expr(ast, text, c, eidx, vname, call, sp);
+        out = Option(HirExprId)::some(h);
+      }
+    },
+    Field(f) => {
+      let eo: Option(u32) = enum_idx_of_type_expr(ast, text, c, f.base, sp);
+      if let Some(eidx) = eo {
+        let vname: Slice(u8) = Span::slice(f.field, text);
+        let h: HirExprId = enum_variant_call_expr(ast, text, c, eidx, vname, call, sp);
+        out = Option(HirExprId)::some(h);
+      }
+    },
+    _ => {},
+  };
+  return out;
+};
+
+let enum_struct_lit_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), sl: StructLitExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let out: Option(HirExprId) = Option(HirExprId)::none();
+  let tx: Expr = ast.exprs.get(sl.ty.idx as u64);
+  let found_eidx: Option(u32) = Option(u32)::none();
+  let is_path: bool = match tx { Path(_) => true, _ => false };
+  let is_fld: bool = match tx { Field(_) => true, _ => false };
+  let pr: IdRange = match tx { Path(r) => r, _ => IdRange { start: 0, len: 0 } };
+  let ff: FieldExpr = match tx { Field(f) => f, _ => FieldExpr { base: sl.ty, field: sp } };
+  if is_path {
+    found_eidx = enum_of_path(ast, text, c, pr);
+  } else if is_fld {
+    let bmo: Option(u32) = resolve_module_expr(ast, text, c, ff.base, sp);
+    let is_mod_b: bool = match bmo { Some(_) => true, None => false };
+    if is_mod_b == false {
+      let base_tid: TypeId = resolve_type(ast, text, c, ff.base, sp);
+      let bt: HirType = HirModule::type_at(ref_of(c.hir), base_tid);
+      let has_e: bool = match bt { Enum(_) => true, _ => false };
+      let eidx_f: u32 = match bt { Enum(ei) => ei, _ => 0 as u32 };
+      if has_e {
+        found_eidx = Option(u32)::some(eidx_f);
+      }
+    }
+  }
+  if let Some(eidx) = found_eidx {
+    let vname: Slice(u8) = if is_path {
+      path_tail_name(ast, text, pr)
+    } else {
+      Span::slice(ff.field, text)
+    };
+    let av: u32 = find_variant_or_fail(c, eidx, vname, sp);
+    let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), av);
+    if (vi.has_payload == false) and (sl.inits.len == 0) {
+      let empty: Option(HirExprId) = Option(HirExprId)::none();
+      out = Option(HirExprId)::some(enum_lit_expr(c, eidx, av, empty, sp));
+    } else if vi.has_payload and (sl.inits.len == 1) {
+      let fi: FieldInit = ast.inits.get(sl.inits.start as u64);
+      let vh: HirExprId = check_expr_as(ast, text, c, fi.val, Option(TypeId)::some(vi.payload_ty));
+      out = Option(HirExprId)::some(enum_lit_expr(c, eidx, av, Option(HirExprId)::some(vh), sp));
+    } else {
+      sema_note(c, "EnumLitUnsupported");
+      out = Option(HirExprId)::some(fail_sema(c, SemaErrKind::Unsupported, sp));
+    }
+  }
+  return out;
+};
+
+
+let check_match = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), mx: MatchExpr, want: Option(TypeId), sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  let scrut: HirExprId = check_expr_as(ast, text, c, mx.scrutinee, Option(TypeId)::none());
+  let sty: TypeId = expr_ty(c, scrut);
+  let sth: HirType = HirModule::type_at(ref_of(c.hir), sty);
+  let eidx: u32 = 0;
+  let is_enum: bool = true;
+  match sth {
+    Enum(i) => {
+      eidx = i;
+    },
+    _ => {
+      is_enum = false;
+    },
+  };
+  if is_enum == false {
+    return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+  }
+  let sbase: u64 = c.arm_buf.len();
+  let res_ty: TypeId = void_t();
+  let have_res: bool = false;
+  if let Some(w) = want {
+    res_ty = w;
+    have_res = true;
+  }
+  for i in 0..(mx.arms.len as u64) {
+    let arm: MatchArm = ast.match_arms.get((mx.arms.start as u64) + i);
+    let pat: Pattern = ast.pats.get(arm.pat.idx as u64);
+    let tagv: u64 = 0;
+    let wild: bool = false;
+    let binder: Option(HirLocalId) = Option(HirLocalId)::none();
+    let pushed: bool = false;
+    match pat {
+      Wildcard => {
+        wild = true;
+      },
+      Ident(nsp) => {
+        let vname: Slice(u8) = Span::slice(nsp, text);
+        let av: u32 = find_variant_or_fail(c, eidx, vname, nsp);
+        let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), av);
+        if vi.has_payload {
+          return fail_sema(c, SemaErrKind::TypeMismatch, nsp);
+        }
+        tagv = vi.tag_val;
+      },
+      Variant(vp) => {
+        let vspan: Span = span_at(ast, vp.path);
+        let vname: Slice(u8) = Span::slice(vspan, text);
+        let av: u32 = find_variant_or_fail(c, eidx, vname, vspan);
+        let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), av);
+        tagv = vi.tag_val;
+        if let Some(apid) = vp.arg {
+          let bp: Pattern = ast.pats.get(apid.idx as u64);
+          let bnm: Span = Span::empty(ast.src, 0);
+          let is_bind: bool = true;
+          let is_wild: bool = false;
+          match bp {
+            Ident(nb) => {
+              bnm = nb;
+            },
+            Wildcard => {
+              is_wild = true;
+            },
+            _ => {
+              is_bind = false;
+            },
+          };
+          if is_bind == false {
+            return fail_sema(c, SemaErrKind::Unsupported, vspan);
+          }
+          if is_wild == false {
+            let name: Slice(u8) = Span::slice(bnm, text);
+            Scope::push_scope(mut_of(c.locals));
+            pushed = true;
+            let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: name, ty: vi.payload_ty });
+            let kind: SymKind = SymKind::Local { lid };
+            Scope::define(mut_of(c.locals), name, kind, bnm);
+            binder = Option(HirLocalId)::some(lid);
+          }
+        }
+      },
+      Lit(_) => {
+        return fail_sema(c, SemaErrKind::Unsupported, arm.span);
+      },
+    };
+    let bwant: Option(TypeId) = if have_res and (is_never_ty(c, res_ty) == false) { Option(TypeId)::some(res_ty) } else { want };
+    let body: HirExprId = check_expr_as(ast, text, c, arm.body, bwant);
+    if pushed {
+      Scope::pop_scope(mut_of(c.locals));
+    }
+    let bt: TypeId = expr_ty(c, body);
+    if (have_res == false) or is_never_ty(c, res_ty) {
+      res_ty = bt;
+      have_res = true;
+    }
+    let harm: HirMatchArm = HirMatchArm { tag_val: tagv, is_wildcard: wild, bind_local: binder, body: body };
+    c.arm_buf.push(harm);
+  };
+  let astart: u32 = c.hir.match_arms.len() as u32;
+  let aend: u64 = c.arm_buf.len();
+  let aj: u64 = sbase;
+  while aj < aend {
+    HirModule::add_match_arm(mut_of(c.hir), c.arm_buf.get(aj));
+    aj = aj + 1;
+  };
+  c.arm_buf.truncate(sbase);
+  let used: u32 = (aend - sbase) as u32;
+  let mh: HirMatch = HirMatch { scrutinee: scrut, enum_idx: eidx, arms: HirRange { start: astart, len: used } };
+  return mk(c, HirExprKind::Match { mh }, res_ty, sp);
+};
+
+
+let generic_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let cal: Expr = ast.exprs.get(call.callee.idx as u64);
+  let gfound: Option(SymEntry) = Option(SymEntry)::none();
+  let call_def_mod: Option(u32) = Option(u32)::none();
+  match cal {
+    Ident(n) => {
+      let name: Slice(u8) = Span::slice(n, text);
+      if sym_bound(ref_of(c.locals), name) == false {
+        gfound = lookup_type_sym(c, name);
+      }
+    },
+    Path(r) => {
+      gfound = resolve_path_sym(ast, text, c, r);
+    },
+    Field(f) => {
+      let mo: Option(u32) = resolve_module_expr(ast, text, c, f.base, sp);
+      if let Some(mi) = mo {
+        call_def_mod = Option(u32)::some(mi);
+        let fname: Slice(u8) = Span::slice(f.field, text);
+        gfound = mod_lookup(c, mi, fname);
+      }
+    },
+    _ => {},
+  };
+  let has_g: bool = false;
+  let gidx: u32 = 0;
+  if let Some(ge) = gfound {
+    match ge.kind {
+      GenericFn(gi) => {
+        has_g = true;
+        gidx = gi;
+      },
+      Func(fidx_h) => {
+        let fidx: u32 = fidx_h.idx;
+        if (call.witnesses.len > 0) and ((fidx as u64) < c.fn_decls.len()) {
+          let fdecl: FlatDecl = c.fn_decls.get(fidx as u64);
+          if (fdecl.id as u64) < ast.decls.len() {
+            let found_gi: Option(u32) = Option(u32)::none();
+            let gi_s: u64 = 0;
+            while gi_s < c.generic_fns.len() {
+              if c.generic_fns.get(gi_s).decl_id == fdecl.id {
+                found_gi = Option(u32)::some(gi_s as u32);
+                gi_s = c.generic_fns.len();
+              }
+              gi_s = gi_s + 1;
+            };
+            gidx = match found_gi {
+              Some(v) => v,
+              None => {
+                let new_gi: u32 = c.generic_fns.len() as u32;
+                c.generic_fns.push(GenericFnDef { decl_id: fdecl.id, def_mod: call_def_mod });
+                new_gi
+              },
+            };
+            has_g = true;
+          }
+        }
+      },
+      _ => {},
+    };
+  }
+  if has_g == false {
+    return Option(HirExprId)::none();
+  }
+  let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
+  let Let(gld) = ast.decls.get(gf.decl_id as u64) else {
+    sema_note(c, "GenCallNoLd");
+    return Option(HirExprId)::some(fail_sema(c, SemaErrKind::Unsupported, sp));
+  };
+  let Func(gfe) = ast.exprs.get(gld.init.idx as u64) else {
+    sema_note(c, "GenCallNoFe");
+    return Option(HirExprId)::some(fail_sema(c, SemaErrKind::Unsupported, sp));
+  };
+  let gsp: Span = ast.decl_spans.get(gf.decl_id as u64);
+  if (call.args.len as u64) != (gfe.params.len as u64) {
+    return Option(HirExprId)::some(fail_sema(c, SemaErrKind::ArityMismatch, sp));
+  }
+  let tbase: u64 = c.tid_buf.len();
+  let ebase: u64 = c.expr_buf.len();
+  let pbase: u64 = c.arg_buf.len();
+  let ptypes: TypeIdVec = TypeIdVec::new();
+  for pi in 0..(gfe.params.len as u64) {
+    let p: Param = ast.params.get((gfe.params.start as u64) + pi);
+    let aex: ExprId = ast.expr_lists.get((call.args.start as u64) + pi);
+    if is_type_param_expr(ast, text, p.ty) {
+      let atid: TypeId = resolve_type(ast, text, c, aex, sp);
+      c.tid_buf.push(atid);
+    } else {
+      let pre_ty: Option(TypeId) = Option(TypeId)::none();
+      let pre: HirExprId = check_expr_as(ast, text, c, aex, pre_ty);
+      ptypes.push(expr_ty(c, pre));
+      c.arg_buf.push(pre);
+      c.expr_buf.push(aex);
+    }
+  };
+  let tcount: u64 = c.tid_buf.len() - tbase;
+  let rcount: u64 = c.expr_buf.len() - ebase;
+  let atbase: u64 = c.tid_buf.len();
+  for pu in 0..ptypes.len() {
+    c.tid_buf.push(ptypes.get(pu));
+  };
+  let atcount: u64 = ptypes.len();
+  ptypes.deinit();
+  let fid: HirFnId = HirFnId { idx: 0 };
+  let need_build: bool = true;
+  if (gfe.witnesses.len == 0) and (call.witnesses.len == 0) and ((c.const_ctxs.len() == 0) or (gfe.contexts.len == 0)) {
+    let gfn_h: u64 = hash_inst_key(gidx, ref_of(c.tid_buf), tbase, tcount);
+    if let Some(cached_fn) = find_gfn_cached(c, gidx, tbase, tcount, gfn_h) {
+      fid = cached_fn;
+      need_build = false;
+    }
+  }
+  if need_build {
+    fid = build_generic_fn(ast, text, c, gidx, tbase, tcount, atbase, atcount, call.args, call.witnesses);
+  }
+  c.tid_buf.truncate(tbase);
+  let f: HirFn = HirModule::fn_at(ref_of(c.hir), fid);
+  let abase: u64 = c.arg_buf.len();
+  for ai in 0..rcount {
+    let p: HirParam = HirModule::param_at(ref_of(c.hir), f.params.start + (ai as u32));
+    let rarg: ExprId = c.expr_buf.get(ebase + ai);
+    let pty: TypeId = p.ty;
+    let pre: HirExprId = c.arg_buf.get(pbase + ai);
+    let pret: TypeId = expr_ty(c, pre);
+    let ah: HirExprId = pre;
+    if same_type(c, pret, pty) == false {
+      let want_pty: Option(TypeId) = Option(TypeId)::some(pty);
+      ah = check_expr_as(ast, text, c, rarg, want_pty);
+    }
+    c.arg_buf.push(ah);
+  };
+  c.expr_buf.truncate(ebase);
+  let hstart: u32 = c.hir.expr_lists.len() as u32;
+  let aj: u64 = abase;
+  while aj < c.arg_buf.len() {
+    HirModule::add_expr_id(mut_of(c.hir), c.arg_buf.get(aj));
+    aj = aj + 1;
+  };
+  c.arg_buf.truncate(pbase);
+  let fidx_u32: u32 = fid.idx;
+  let fn_ty: TypeId = intern(c, HirType::Fn { fidx_u32 });
+  let cal_ex: HirExprId = mk(c, HirExprKind::Fn { fid }, fn_ty, sp);
+  let hc: HirCall = HirCall { callee: cal_ex, args: HirRange { start: hstart, len: rcount as u32 } };
+  let res_expr: HirExprId = mk(c, HirExprKind::Call { hc }, f.ret_ty, sp);
+  return Option(HirExprId)::some(res_expr);
+};
+
+
+let flush_arg_buf = func(c: Mut(Ctx), abase: u64) !{ OomErr } -> HirRange {
+  let astart: u32 = c.hir.expr_lists.len() as u32;
+  let aend: u64 = c.arg_buf.len();
+  for aj in abase..aend {
+    HirModule::add_expr_id(mut_of(c.hir), c.arg_buf.get(aj));
+  };
+  c.arg_buf.truncate(abase);
+  return HirRange { start: astart, len: (aend - abase) as u32 };
+};
+
+let try_fn_ptr_call = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cal: HirExprId, ct: TypeId, call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let Some(fp_idx) = fn_ptr_index(c, ct) else { return Option(HirExprId)::none(); };
+  let fp: FnPtrInfo = c.fn_ptrs.get(fp_idx as u64);
+  for e_i in (0 as u32)..fp.effs.len {
+    if eff_allowed(c, c.fn_ptr_effs.get((fp.effs.start + e_i) as u64)) == false {
+      fail_sema(c, SemaErrKind::UnhandledEffect, sp);
+    }
+  };
+  if (call.args.len as u64) != (fp.params.len as u64) {
+    fail_sema(c, SemaErrKind::ArityMismatch, sp);
+    return Option(HirExprId)::none();
+  }
+  let abase: u64 = c.arg_buf.len();
+  for ai in (0 as u64)..(call.args.len as u64) {
+    let aid: ExprId = ast.expr_lists.get((call.args.start as u64) + ai);
+    let pty: TypeId = c.fn_ptr_params.get((fp.params.start as u64) + ai);
+    c.arg_buf.push(check_expr_as(ast, text, c, aid, Option(TypeId)::some(pty)));
+  };
+  let args_r: HirRange = flush_arg_buf(c, abase);
+  return Option(HirExprId)::some(mk(c, HirExprKind::Call { HirCall { callee: cal, args: args_r } }, fp.ret, sp));
+};
+
+let try_closure_call = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cal: HirExprId, ct: TypeId, call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> Option(HirExprId)
+{
+  let Some(ci) = closure_ty_index(c, ct) else { return Option(HirExprId)::none(); };
+  let cinfo: ClosureTyInfo = c.closure_tys.get(ci as u64);
+  let fp: FnPtrInfo = c.fn_ptrs.get(cinfo.user_fp_idx as u64);
+  for e_i in (0 as u32)..fp.effs.len {
+    if eff_allowed(c, c.fn_ptr_effs.get((fp.effs.start + e_i) as u64)) == false {
+      fail_sema(c, SemaErrKind::UnhandledEffect, sp);
+    }
+  };
+  if (call.args.len as u64) != (fp.params.len as u64) {
+    fail_sema(c, SemaErrKind::ArityMismatch, sp);
+    return Option(HirExprId)::none();
+  }
+  let cl_lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: "__cl", ty: ct });
+  let cl_let: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::Let { HirLet { local: cl_lid, init: cal } });
+  let st_start: u32 = c.hir.stmt_lists.len() as u32;
+  HirModule::add_stmt_id(mut_of(c.hir), cl_let);
+  let cl_ref: HirExprId = mk(c, HirExprKind::Local { cl_lid }, ct, sp);
+  let csidx: u32 = type_index(HirModule::type_at(ref_of(c.hir), ct));
+  let csinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), csidx);
+  let f0: FieldInfo = HirModule::field_at(ref_of(c.hir), csinfo.fields.start);
+  let f1: FieldInfo = HirModule::field_at(ref_of(c.hir), csinfo.fields.start + (1 as u32));
+  let fn_ptr_ex: HirExprId = mk(c, HirExprKind::Field { HirField { base: cl_ref, struct_idx: csidx, field: csinfo.fields.start } }, f0.ty, sp);
+  let env_ex: HirExprId = mk(c, HirExprKind::Field { HirField { base: cl_ref, struct_idx: csidx, field: csinfo.fields.start + (1 as u32) } }, f1.ty, sp);
+  let abase: u64 = c.arg_buf.len();
+  c.arg_buf.push(env_ex);
+  for ai in (0 as u64)..(call.args.len as u64) {
+    let aid: ExprId = ast.expr_lists.get((call.args.start as u64) + ai);
+    let pty: TypeId = c.fn_ptr_params.get((fp.params.start as u64) + ai);
+    c.arg_buf.push(check_expr_as(ast, text, c, aid, Option(TypeId)::some(pty)));
+  };
+  let args_r: HirRange = flush_arg_buf(c, abase);
+  let call_ex: HirExprId = mk(c, HirExprKind::Call { HirCall { callee: fn_ptr_ex, args: args_r } }, fp.ret, sp);
+  return Option(HirExprId)::some(mk(c, HirExprKind::Block { HirBlock { stmts: HirRange { start: st_start, len: 1 }, tail: Option(HirExprId)::some(call_ex) } }, fp.ret, sp));
+};
+
+let finish_fn_call = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fidx: u32, cal: HirExprId, first_arg: Option(HirExprId), args: IdRange, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  if c.fn_checked.get(fidx as u64) == false {
+    ensure_fn_checked(ast, text, c, fidx);
+  }
+  let eff_rng: HirRange = c.fn_eff_ranges.get(fidx as u64);
+  for ei in 0..(eff_rng.len as u64) {
+    if eff_allowed(c, c.fn_effs.get((eff_rng.start as u64) + ei)) == false {
+      return fail_sema(c, SemaErrKind::UnhandledEffect, sp);
+    }
+  };
+  let f: HirFn = HirModule::fn_at(ref_of(c.hir), HirFnId { idx: fidx });
+  let extra: u64 = match first_arg { Some(_) => 1, None => 0 };
+  if ((args.len as u64) + extra) != (f.params.len as u64) {
+    return fail_sema(c, SemaErrKind::ArityMismatch, sp);
+  }
+  let abase: u64 = c.arg_buf.len();
+  if let Some(fa) = first_arg {
+    c.arg_buf.push(fa);
+  }
+  for ai in 0..(args.len as u64) {
+    let aid: ExprId = ast.expr_lists.get((args.start as u64) + ai);
+    let p: HirParam = HirModule::param_at(ref_of(c.hir), f.params.start + ((ai + extra) as u32));
+    let ah: HirExprId = check_expr_as(ast, text, c, aid, Option(TypeId)::some(p.ty));
+    if let FnPtr(_) = c.hir.types.get(p.ty.idx as u64) {
+      if assign_compat(c, p.ty, expr_ty(c, ah)) == false {
+        return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+      }
+    }
+    c.arg_buf.push(ah);
+  };
+  let args_r: HirRange = flush_arg_buf(c, abase);
+  return mk(c, HirExprKind::Call { HirCall { callee: cal, args: args_r } }, f.ret_ty, sp);
+};
+
+let check_call_non_ufcs = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), call: CallExpr, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  if c.failed { return HirExprId { idx: 0 }; };
+  let cal: HirExprId = check_expr_as(ast, text, c, call.callee, Option(TypeId)::none());
+  if c.failed { return HirExprId { idx: 0 }; };
+  let ct: TypeId = expr_ty(c, cal);
+  if let Some(fp_res) = try_fn_ptr_call(ast, text, c, cal, ct, call, sp) {
+    return fp_res;
+  }
+  if let Some(cl_res) = try_closure_call(ast, text, c, cal, ct, call, sp) {
+    return cl_res;
+  }
+  let Some(fidx) = fn_index(c, ct) else {
+    sema_note(c, "UnsupportedCall");
+    return fail_sema(c, SemaErrKind::Unsupported, sp);
+  };
+  return finish_fn_call(ast, text, c, fidx, cal, Option(HirExprId)::none(), call.args, sp);
+};
+
+let try_local_mod_let = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), name_sp: Span, init_id: ExprId, ssp: Span)
+  !{ OomErr, SemaFail } -> Option(HirStmtId)
+{
+  if let Some(mi) = resolve_module_expr(ast, text, c, init_id, ssp) {
+    Scope::define(mut_of(c.locals), Span::slice(name_sp, text), SymKind::ModuleDef { mi }, ssp);
+    let ve: HirExprId = void_expr(c, ssp);
+    return Option(HirStmtId)::some(HirModule::add_stmt(mut_of(c.hir), HirStmt::Expr { ve }));
+  }
+  return Option(HirStmtId)::none();
+};
+
+
+let check_stmt_range = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r: IdRange)
+  !{ OomErr, SemaFail } -> bool
+{
+  let i: u64 = 0;
+  let term: bool = false;
+  while i < (r.len as u64) {
+    let sid: StmtId = ast.stmt_lists.get((r.start as u64) + i);
+    let base: u64 = c.stmt_buf.len();
+    let oh: Option(HirStmtId) = check_stmt_one(ast, text, c, sid);
+    if let Some(h) = oh {
+      c.stmt_buf.push(h);
+    }
+    let k: u64 = base;
+    while k < c.stmt_buf.len() {
+      let h2: HirStmtId = c.stmt_buf.get(k);
+      let hst: HirStmt = c.hir.stmts.get(h2.idx as u64);
+      match hst {
+        Return(_) => { term = true; },
+        Break(_) => { term = true; },
+        Continue(_) => { term = true; },
+        _ => {},
+      };
+      k = k + 1;
+    };
+    i = i + 1;
+  };
+  return term;
+};
+
+let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), sid: StmtId)
+  !{ OomErr, SemaFail } -> Option(HirStmtId)
+{
+  if c.failed {
+    return Option(HirStmtId)::none();
+  };
+  let st: Stmt = ast.stmts.get(sid.idx as u64);
+  let ssp: Span = ast.stmt_spans.get(sid.idx as u64);
+  let hs: HirStmtId = HirStmtId { idx: 0 };
+  match st {
+    Let(ls) => {
+      let swant: Option(TypeId) = Option(TypeId)::none();
+      let has_ty: bool = false;
+      if let Some(te) = ls.ty {
+        swant = Option(TypeId)::some(resolve_type(ast, text, c, te, ssp));
+        has_ty = true;
+      }
+      let did_mod: bool = false;
+      if has_ty == false {
+        let m_st: Option(HirStmtId) = try_local_mod_let(ast, text, c, ls.name, ls.init, ssp);
+        match m_st {
+          Some(mst) => { hs = mst; did_mod = true; },
+          None => {},
+        };
+      }
+      if did_mod == false {
+        let init: HirExprId = check_expr_as(ast, text, c, ls.init, swant);
+        let ity: TypeId = expr_ty(c, init);
+        let lname: Slice(u8) = Span::slice(ls.name, text);
+        let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: lname, ty: ity });
+        let kind: SymKind = SymKind::Local { lid };
+        Scope::define(mut_of(c.locals), lname, kind, ssp);
+        hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Let { HirLet { local: lid, init: init } });
+      }
+    },
+    Assign(asg) => {
+      let target: HirExprId = check_expr_as(ast, text, c, asg.target, Option(TypeId)::none());
+      let tt: TypeId = expr_ty(c, target);
+      let val: HirExprId = check_expr_as(ast, text, c, asg.val, Option(TypeId)::some(tt));
+      let vt: TypeId = expr_ty(c, val);
+      if assign_compat(c, tt, vt) == false {
+        sema_note(c, "AssignTypeMismatch");
+        return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::TypeMismatch, ssp));
+      }
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Assign { HirAssign { target: target, val: val } });
+    },
+    Expr(ee) => {
+      let eh: HirExprId = check_expr_as(ast, text, c, ee, Option(TypeId)::none());
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Expr { eh });
+    },
+    Return(oe) => {
+      let ores: Option(HirExprId) = Option(HirExprId)::none();
+      if let Some(ee) = oe {
+        let eh: HirExprId = check_expr_as(ast, text, c, ee, Option(TypeId)::some(c.cur_ret));
+        ores = Option(HirExprId)::some(eh);
+      }
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Return { ores });
+    },
+    While(w) => {
+      let cond: HirExprId = check_expr_as(ast, text, c, w.cond, Option(TypeId)::some(c.bool_tid));
+      c.loop_stack.push(LoopKind { label: Option(Span)::none(), result_ty: void_t(), param_start: 0, param_len: 0 });
+      let body: HirExprId = check_expr_as(ast, text, c, w.body, Option(TypeId)::none());
+      c.loop_stack.truncate(c.loop_stack.len() - 1);
+      let item: HirWhile = HirWhile { cond: cond, body: body };
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::While { item });
+    },
+    For(fs) => {
+      let from_is_int: bool = match ast.exprs.get(fs.from.idx as u64) {
+        Lit(lk) => match lk { Int => true, _ => false },
+        _ => false,
+      };
+      let to_h: HirExprId = HirExprId { idx: 0 };
+      let from_h: HirExprId = HirExprId { idx: 0 };
+      let ity: TypeId = void_t();
+      if from_is_int {
+        to_h = check_expr_as(ast, text, c, fs.to, Option(TypeId)::none());
+        ity = expr_ty(c, to_h);
+        from_h = check_expr_as(ast, text, c, fs.from, Option(TypeId)::some(ity));
+      } else {
+        from_h = check_expr_as(ast, text, c, fs.from, Option(TypeId)::none());
+        ity = expr_ty(c, from_h);
+        to_h = check_expr_as(ast, text, c, fs.to, Option(TypeId)::some(ity));
+      }
+      Scope::push_scope(mut_of(c.locals));
+      let vname: Slice(u8) = Span::slice(fs.var_name, text);
+      let ivar: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: vname, ty: ity });
+      Scope::define(mut_of(c.locals), vname, SymKind::Local { lid: ivar }, fs.span);
+      let evar: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: "__for_end", ty: ity });
+      c.loop_stack.push(LoopKind { label: Option(Span)::none(), result_ty: void_t(), param_start: 0, param_len: 0 });
+      let body_h: HirExprId = check_expr_as(ast, text, c, fs.body, Option(TypeId)::none());
+      c.loop_stack.truncate(c.loop_stack.len() - 1);
+      Scope::pop_scope(mut_of(c.locals));
+      let ivar_e1: HirExprId = mk(c, HirExprKind::Local { lid: ivar }, ity, fs.span);
+      let evar_e: HirExprId = mk(c, HirExprKind::Local { lid: evar }, ity, fs.span);
+      let cond_h: HirExprId = mk(c, HirExprKind::Binary { HirBinary { op: BinOp::Lt, lhs: ivar_e1, rhs: evar_e } }, c.bool_tid, fs.span);
+      let ivar_e2: HirExprId = mk(c, HirExprKind::Local { lid: ivar }, ity, fs.span);
+      let one_h: HirExprId = mk(c, HirExprKind::IntConst(1 as i64), ity, fs.span);
+      let inc_h: HirExprId = mk(c, HirExprKind::Binary { HirBinary { op: BinOp::Add, lhs: ivar_e2, rhs: one_h } }, ity, fs.span);
+      let ivar_lhs: HirExprId = mk(c, HirExprKind::Local { lid: ivar }, ity, fs.span);
+      let st_body: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::Expr { eh: body_h });
+      let st_inc: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::Assign { HirAssign { target: ivar_lhs, val: inc_h } });
+      let wb_start: u32 = c.hir.stmt_lists.len() as u32;
+      c.hir.stmt_lists.push(st_body);
+      c.hir.stmt_lists.push(st_inc);
+      let wbody_h: HirExprId = mk(c, HirExprKind::Block { HirBlock { stmts: HirRange { start: wb_start, len: 2 }, tail: Option(HirExprId)::none() } }, void_t(), fs.span);
+      let st_let_i: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::Let { HirLet { local: ivar, init: from_h } });
+      let st_let_e: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::Let { HirLet { local: evar, init: to_h } });
+      let st_while: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::While { HirWhile { cond: cond_h, body: wbody_h } });
+      let ob_start: u32 = c.hir.stmt_lists.len() as u32;
+      c.hir.stmt_lists.push(st_let_i);
+      c.hir.stmt_lists.push(st_let_e);
+      c.hir.stmt_lists.push(st_while);
+      let ob_h: HirExprId = mk(c, HirExprKind::Block { HirBlock { stmts: HirRange { start: ob_start, len: 3 }, tail: Option(HirExprId)::none() } }, void_t(), fs.span);
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Expr { eh: ob_h });
+    },
+    Break(bs) => {
+      let blabel: Option(Span) = bs.label;
+      let bval: Option(ExprId) = bs.val;
+      let no_label: bool = match blabel { Some(_) => false, None => true };
+      if no_label {
+        if let Some(be) = bval {
+          let bex: Expr = ast.exprs.get(be.idx as u64);
+          if let Ident(nsp) = bex {
+            let nm: Slice(u8) = Span::slice(nsp, text);
+            if sym_bound(ref_of(c.locals), nm) == false {
+              if loop_label_known(c, text, nm) {
+                blabel = Option(Span)::some(nsp);
+                bval = Option(ExprId)::none();
+              }
+            }
+          }
+        }
+      };
+      let depth: i64 = find_loop_depth(c, text, blabel);
+      if depth < 0 {
+        sema_note(c, "BadLoopBreak");
+        return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::BadLoopBreak, ssp));
+      };
+      let lk: LoopKind = loop_kind_at(c, depth as u32);
+      let ores: Option(HirExprId) = Option(HirExprId)::none();
+      let has_val: bool = false;
+      let vt: TypeId = void_t();
+      if let Some(ve) = bval {
+        let vh: HirExprId = check_expr_as(ast, text, c, ve, Option(TypeId)::some(lk.result_ty));
+        vt = expr_ty(c, vh);
+        ores = Option(HirExprId)::some(vh);
+        has_val = true;
+      }
+      if same_type(c, lk.result_ty, void_t()) {
+        if has_val {
+          sema_note(c, "BreakVoidValue");
+          return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::TypeMismatch, ssp));
+        }
+      } else {
+        if has_val == false {
+          sema_note(c, "BreakNeedsValue");
+          return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::TypeMismatch, ssp));
+        };
+        if same_type(c, lk.result_ty, vt) == false {
+          sema_note(c, "BreakTypeMismatch");
+          return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::TypeMismatch, ssp));
+        }
+      };
+      let item: HirBreak = HirBreak { depth: depth as u32, val: ores };
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Break { item });
+    },
+    Continue(cs) => {
+      let depth: i64 = find_loop_depth(c, text, cs.label);
+      if depth < 0 {
+        sema_note(c, "BadLoopBreak");
+        return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::BadLoopBreak, ssp));
+      };
+      let lk: LoopKind = loop_kind_at(c, depth as u32);
+      let nargs: u64 = cs.args.len as u64;
+      if nargs > 0 {
+        if nargs != (lk.param_len as u64) {
+          sema_note(c, "ContinueArityMismatch");
+          return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::ArityMismatch, ssp));
+        }
+      };
+      let abase: u64 = c.arg_buf.len();
+      for ai in 0..nargs {
+        let ae: ExprId = ast.expr_lists.get((cs.args.start as u64) + ai);
+        let pty: TypeId = c.loop_param_tys.get((lk.param_start as u64) + ai);
+        let ah: HirExprId = check_expr_as(ast, text, c, ae, Option(TypeId)::some(pty));
+        let at: TypeId = expr_ty(c, ah);
+        if same_type(c, pty, at) == false {
+          sema_note(c, "ContinueTypeMismatch");
+          return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::TypeMismatch, ssp));
+        };
+        c.arg_buf.push(ah);
+      };
+      let astart: u32 = c.hir.expr_lists.len() as u32;
+      let aj: u64 = abase;
+      while aj < c.arg_buf.len() {
+        HirModule::add_expr_id(mut_of(c.hir), c.arg_buf.get(aj));
+        aj = aj + 1;
+      };
+      c.arg_buf.truncate(abase);
+      let item: HirContinue = HirContinue { depth: depth as u32, args: HirRange { start: astart, len: nargs as u32 } };
+      hs = HirModule::add_stmt(mut_of(c.hir), HirStmt::Continue { item });
+    },
+    ComptimeIf(cif) => {
+      let cond: bool = ct_cond_of(ast, text, c, cif.cond, ssp);
+      let br: Option(ExprId) = Option(ExprId)::none();
+      if cond {
+        br = Option(ExprId)::some(cif.then_block);
+      } else {
+        match cif.else_expr {
+          Some(bx) => { br = Option(ExprId)::some(bx); },
+          None => {},
+        };
+      };
+      let has_br: bool = match br {
+        Some(_) => true,
+        None => false
+      };
+      if has_br {
+        let bx: ExprId = match br {
+          Some(v) => v,
+          None => ExprId { idx: 0 }
+        };
+        let bex: Expr = ast.exprs.get(bx.idx as u64);
+        match bex {
+          Block(bb) => {
+            let has_tail: bool = match bb.tail {
+              Some(_) => true,
+              None => false
+            };
+            if has_tail {
+              sema_note(c, "CtBlockTail");
+              return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::Unsupported, ssp));
+            };
+            Scope::push_scope(mut_of(c.locals));
+            check_stmt_range(ast, text, c, bb.stmts);
+            Scope::pop_scope(mut_of(c.locals));
+          },
+          _ => {
+            sema_note(c, "CtBlockExpected");
+            return Option(HirStmtId)::some(fail_sema(c, SemaErrKind::Unsupported, ssp));
+          },
+        };
+      };
+      return Option(HirStmtId)::none();
+    },
+    ComptimeFor(cf) => {
+      let seq: CtSeq = ct_seq_of(ast, text, c, cf.seq, ssp);
+      let vname: Slice(u8) = Span::slice(cf.var_name, text);
+      let ct_base: u64 = c.ct_vars.len();
+      let term: bool = false;
+      match seq {
+        Range(r) => {
+          let i: u64 = r.from;
+          while i < r.to {
+            if term {
+              i = r.to;
+            } else {
+              Scope::push_scope(mut_of(c.locals));
+              c.ct_vars.push(CtVar { name: vname, bind: CtBind::Int(i) });
+              term = check_stmt_range(ast, text, c, cf.body);
+              c.ct_vars.truncate(ct_base);
+              Scope::pop_scope(mut_of(c.locals));
+              i = i + 1;
+            }
+          };
+        },
+        Fields(fs) => {
+          let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), fs.struct_idx);
+          let j: u32 = 0;
+          while j < fs.count {
+            if term {
+              j = fs.count;
+            } else {
+              let info: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start + j);
+              let bind: CtBind = CtBind::Field(CtField { name: info.name, offset: info.offset as u64, size: type_size(c, info.ty) as u64, ty: info.ty });
+              Scope::push_scope(mut_of(c.locals));
+              c.ct_vars.push(CtVar { name: vname, bind: bind });
+              term = check_stmt_range(ast, text, c, cf.body);
+              c.ct_vars.truncate(ct_base);
+              Scope::pop_scope(mut_of(c.locals));
+              j = j + 1;
+            }
+          };
+        },
+      };
+      return Option(HirStmtId)::none();
+    },
+  };
+  return Option(HirStmtId)::some(hs);
+};
+
+let check_field_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), f: FieldExpr, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  let hid: HirExprId = HirExprId { idx: 0 };
+  let mo: Option(u32) = resolve_module_expr(ast, text, c, f.base, sp);
+  let fname: Slice(u8) = Span::slice(f.field, text);
+  let has_m: bool = false;
+  let midx: u32 = 0;
+  match mo {
+    Some(mi) => { midx = mi; has_m = true; },
+    None => {},
+  };
+  if has_m {
+    let mfound: Option(SymEntry) = mod_lookup(c, midx, fname);
+    let mod_miss: bool = false;
+    match mfound {
+      Some(ent) => {
+        match ent.kind {
+          Func(fid) => {
+            let ftid: TypeId = intern(c, HirType::Fn { fid.idx });
+            hid = mk(c, HirExprKind::Fn { fid }, ftid, sp);
+          },
+          ConstVal(cidx) => {
+            hid = const_expr(ast, text, c, cidx, sp);
+          },
+          _ => {
+            sema_note(c, "ModFieldTypeMismatch");
+            fail_sema(c, SemaErrKind::TypeMismatch, sp);
+          },
+        };
+      },
+      None => {
+        mod_miss = true;
+      },
+    };
+    if mod_miss {
+      hid = mod_field_or_fail(text, c, midx as u64, fname, sp);
+    }
+  } else {
+    let eo: Option(u32) = enum_idx_of_type_expr(ast, text, c, f.base, sp);
+    let is_ev: bool = match eo { Some(_) => true, None => false };
+    if is_ev {
+      let eidx: u32 = match eo { Some(v) => v, None => 0 as u32 };
+      hid = enum_variant_expr(text, c, eidx, fname, sp);
+    } else {
+      let base: HirExprId = check_expr_as(ast, text, c, f.base, Option(TypeId)::none());
+      let bt: TypeId = expr_ty(c, base);
+      let si: Option(u32) = struct_index(c, bt);
+      let idx: u32 = match si {
+        Some(v) => v,
+        None => {
+          sema_note(c, "StructLitNotStruct");
+          return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+        },
+      };
+      let found: Option(u32) = HirModule::find_field(ref_of(c.hir), idx, fname);
+      let abs: u32 = match found {
+        Some(v) => v,
+        None => {
+          return fail_sema(c, SemaErrKind::UnknownField, sp);
+        },
+      };
+      let info: FieldInfo = HirModule::field_at(ref_of(c.hir), abs);
+      let k: HirExprKind = HirExprKind::Field { HirField { base: base, struct_idx: idx, field: abs } };
+      hid = mk(c, k, info.ty, sp);
+    }
+  }
+  return hid;
+};
+
+let check_handle_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), he: HandleExpr, sp: Span, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> HirExprId
+{
+      let hbase: u64 = c.handled_effs.len();
+      let first_eidx: u32 = 0;
+      let has_first_e: bool = false;
+      for ai0 in 0..(he.arms.len as u64) {
+        let ha0: HandleArm = ast.handle_arms.get((he.arms.start as u64) + ai0);
+        let on0: Slice(u8) = Span::slice(ha0.op_name, text);
+        if eq(on0, "return") == false {
+          let arm_e: u32 = 0;
+          let got_e: bool = false;
+          if let Some(ee) = ha0.eff {
+            let esp0: Span = ast.expr_spans.get(ee.idx as u64);
+            let ro: Option(u32) = resolve_effect_instance(ast, text, c, ee, esp0);
+            match ro {
+              Some(v) => { arm_e = v; got_e = true; },
+              None => {},
+            };
+          }
+          if (got_e == false) and (c.effects.len() > 0) {
+            let call_eo: Option(u32) = push_all_matching_call_effs(ast, text, c, he.body, on0);
+            match call_eo {
+              Some(cv) => { arm_e = cv; got_e = true; },
+              None => {},
+            };
+            let ei1: u64 = 0;
+            while (ei1 < c.effects.len()) and (got_e == false) {
+              let op_chk: Option(u32) = find_effect_op(ast, text, c, ei1 as u32, on0);
+              let hit_op: bool = match op_chk { Some(_) => true, None => false };
+              if hit_op {
+                arm_e = ei1 as u32;
+                got_e = true;
+              }
+              ei1 = ei1 + 1;
+            };
+          }
+          if got_e {
+            c.handled_effs.push(arm_e);
+            if has_first_e == false {
+              first_eidx = arm_e;
+              has_first_e = true;
+            }
+          }
+        }
+      };
+      if (has_first_e == false) and (c.effects.len() > 0) {
+        first_eidx = 0;
+        has_first_e = true;
+        c.handled_effs.push(0 as u32);
+      }
+      if has_first_e == false {
+        c.handled_effs.truncate(hbase);
+        return fail_sema(c, SemaErrKind::UnknownIdent, sp);
+      }
+      let eidx: u32 = first_eidx;
+      let ed: EffectDefInfo = c.effects.get(eidx as u64);
+      let body_hid: HirExprId = check_expr_as(ast, text, c, he.body, Option(TypeId)::none());
+      let bty: TypeId = expr_ty(c, body_hid);
+      c.handled_effs.truncate(hbase);
+      let harm_base: u64 = c.harm_buf.len();
+      let res_ty: TypeId = bty;
+      let has_res_ty: bool = false;
+      for ai in 0..(he.arms.len as u64) {
+        let ha: HandleArm = ast.handle_arms.get((he.arms.start as u64) + ai);
+        let oname: Slice(u8) = Span::slice(ha.op_name, text);
+        let is_ret: bool = eq(oname, "return");
+        let op_idx: u32 = 0;
+        let arm_eidx: u32 = eidx;
+        let op_ret_tid: TypeId = void_t();
+        Scope::push_scope(mut_of(c.locals));
+        let blocal: Option(HirLocalId) = Option(HirLocalId)::none();
+        let bind_start: u32 = c.hir.handle_binds.len() as u32;
+        if is_ret == false {
+          let got_ae: bool = false;
+          if let Some(ee2) = ha.eff {
+            let esp2: Span = ast.expr_spans.get(ee2.idx as u64);
+            let ro2: Option(u32) = resolve_effect_instance(ast, text, c, ee2, esp2);
+            match ro2 {
+              Some(v2) => { arm_eidx = v2; got_ae = true; },
+              None => {},
+            };
+          }
+          if (got_ae == false) and (c.effects.len() > 0) {
+            let call_eo2: Option(u32) = resolve_handle_eff_from_call(ast, text, c, he.body, oname);
+            match call_eo2 {
+              Some(cv2) => { arm_eidx = cv2; got_ae = true; },
+              None => {},
+            };
+            let ei2: u64 = 0;
+            while (ei2 < c.effects.len()) and (got_ae == false) {
+              let op_chk2: Option(u32) = find_effect_op(ast, text, c, ei2 as u32, oname);
+              let hit_op2: bool = match op_chk2 { Some(_) => true, None => false };
+              if hit_op2 {
+                arm_eidx = ei2 as u32;
+                got_ae = true;
+              }
+              ei2 = ei2 + 1;
+            };
+          }
+          let arm_ed: EffectDefInfo = c.effects.get(arm_eidx as u64);
+          let op_opt: Option(u32) = find_effect_op(ast, text, c, arm_eidx, oname);
+          let op_ok: bool = false;
+          match op_opt {
+            Some(v) => { op_idx = v; op_ok = true; },
+            None => {},
+          };
+          if op_ok == false {
+            Scope::pop_scope(mut_of(c.locals));
+            return fail_sema(c, SemaErrKind::UnknownIdent, ha.op_name);
+          }
+          let eop: EffectOp = ast.effect_ops.get((arm_ed.ops.start as u64) + (op_idx as u64));
+          if arm_ed.has_tp {
+            Scope::push_scope(mut_of(c.type_params));
+            Scope::define(mut_of(c.type_params), arm_ed.tp_name, SymKind::BuiltinTy(arm_ed.tp_tid), sp);
+          }
+          let saved_cm_bt: Option(u32) = c.cur_mod;
+          match arm_ed.def_mod {
+            Some(dm_bt) => { c.cur_mod = Option(u32)::some(dm_bt); },
+            None => { c.cur_mod = Option(u32)::none(); },
+          };
+          match eop.ret_ty {
+            Some(re) => { op_ret_tid = resolve_type(ast, text, c, re, eop.span); },
+            None => {},
+          };
+          let bk: u64 = 0;
+          while bk < (ha.binds.len as u64) {
+            let bp: Param = ast.params.get((ha.binds.start as u64) + bk);
+            let bty_k: TypeId = if bk < (eop.params.len as u64) {
+              let op_p: Param = ast.params.get((eop.params.start as u64) + bk);
+              resolve_type(ast, text, c, op_p.ty, op_p.span)
+            } else {
+              void_t()
+            };
+            let bname_k: Slice(u8) = Span::slice(bp.name, text);
+            let lid_k: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: bname_k, ty: bty_k });
+            Scope::define(mut_of(c.locals), bname_k, SymKind::Local { lid: lid_k }, bp.span);
+            HirModule::add_handle_bind(mut_of(c.hir), lid_k);
+            if bk == 0 {
+              blocal = Option(HirLocalId)::some(lid_k);
+            }
+            bk = bk + 1;
+          };
+          c.cur_mod = saved_cm_bt;
+          if arm_ed.has_tp {
+  Scope::pop_scope(mut_of(c.type_params));
+          }
+        } else {
+          if let Some(bsp) = ha.bind_name {
+            let bname: Slice(u8) = Span::slice(bsp, text);
+            let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: bname, ty: bty });
+            let lkind: SymKind = SymKind::Local { lid };
+            Scope::define(mut_of(c.locals), bname, lkind, bsp);
+            HirModule::add_handle_bind(mut_of(c.hir), lid);
+            blocal = Option(HirLocalId)::some(lid);
+          }
+        }
+        let bind_len: u32 = (c.hir.handle_binds.len() as u32) - bind_start;
+        let arm_want: Option(TypeId) = if has_res_ty {
+          Option(TypeId)::some(res_ty)
+        } else {
+          want
+        };
+        let prev_res_rt: Option(TypeId) = c.resume_ret_tid;
+        let prev_res_used: bool = c.resume_used;
+        c.resume_used = false;
+        if is_ret == false {
+          c.resume_ret_tid = Option(TypeId)::some(op_ret_tid);
+        } else {
+          c.resume_ret_tid = Option(TypeId)::none();
+        }
+        let arm_hid: HirExprId = check_expr_as(ast, text, c, ha.body, arm_want);
+        let arm_has_resume: bool = c.resume_used;
+        c.resume_ret_tid = prev_res_rt;
+        c.resume_used = prev_res_used;
+        if has_res_ty == false {
+          res_ty = expr_ty(c, arm_hid);
+          has_res_ty = true;
+        }
+        Scope::pop_scope(mut_of(c.locals));
+        c.harm_buf.push(HirHandleArm {
+          is_return: is_ret,
+          has_resume: arm_has_resume,
+          eff_idx: arm_eidx,
+          op_idx: op_idx,
+          bind_local: blocal,
+          binds: HirRange { start: bind_start, len: bind_len },
+          body: arm_hid,
+          span: ha.span
+        });
+      };
+      let hstart: u32 = c.hir.handle_arms.len() as u32;
+      let hend: u64 = c.harm_buf.len();
+      let hj: u64 = harm_base;
+      while hj < hend {
+        let _arm_id: u32 = HirModule::add_handle_arm(mut_of(c.hir), c.harm_buf.get(hj));
+        hj = hj + 1;
+      };
+      c.harm_buf.truncate(harm_base);
+      let hused: u32 = (hend - harm_base) as u32;
+      let hh: HirHandle = HirHandle { eff_idx: eidx, body: body_hid, arms: HirRange { start: hstart, len: hused } };
+      return mk(c, HirExprKind::Handle { hh }, res_ty, sp);
+};
+
+let expr_of_sym = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), ent: SymEntry, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  return match ent.kind {
+    Local(lid) => {
+      let lt: HirLocal = HirModule::local_at(ref_of(c.hir), lid);
+      mk(c, HirExprKind::Local { lid }, lt.ty, sp)
+    },
+    Func(fid) => mk(c, HirExprKind::Fn { fid }, intern(c, HirType::Fn { fid.idx }), sp),
+    ConstVal(cidx) => const_expr(ast, text, c, cidx, sp),
+    ContextDef(cidx) => {
+      let ci_k: u64 = c.const_ctxs.len();
+      while ci_k > 0 {
+        ci_k = ci_k - 1;
+        let ce: ConstCtxEntry = c.const_ctxs.get(ci_k);
+        if ce.ctx_idx == cidx { return ce.val_expr; }
+      };
+      let cinfo: ContextDefInfo = c.contexts.get(cidx as u64);
+      mk(c, HirExprKind::ContextRead(HirContextRead {
+        val_global: cinfo.val_global,
+        init_global: cinfo.init_global,
+        default_expr: cinfo.default_expr
+      }), cinfo.ty, sp)
+    },
+    _ => fail_sema(c, SemaErrKind::TypeMismatch, sp),
+  };
+};
+
+let check_expr_as = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId, want: Option(TypeId))
+  !{ OomErr, SemaFail } -> HirExprId
+{
+  if c.failed {
+    return HirExprId { idx: 0 };
+  };
+  let ex: Expr = ast.exprs.get(e.idx as u64);
+  let sp: Span = ast.expr_spans.get(e.idx as u64);
+  let hid: HirExprId = HirExprId { idx: 0 };
+  match ex {
+    Lit(lk) => {
+      let tid: TypeId = match want { Some(w) => w, None => c.i64_tid };
+      match lk {
+        Int => {
+          if let Some(v) = parse_i64(Span::slice(sp, text)) {
+            hid = mk(c, HirExprKind::IntConst(v), tid, sp);
+          } else {
+            fail_sema(c, SemaErrKind::TypeMismatch, sp);
+          }
+        },
+        Bool(b) => { hid = mk(c, HirExprKind::BoolConst { b }, c.bool_tid, sp); },
+        Str => {
+          let raw: Slice(u8) = Span::slice(sp, text);
+          let n: u64 = raw.len;
+          let buf: Vec(u8) = Vec(u8)::new();
+          let quoted: bool = (n >= 2) and (raw[0] == 34) and (raw[n - 1] == 34);
+          let lo: u64 = if quoted { 1 } else { 0 };
+          let hi: u64 = if quoted { n - 1 } else { n };
+          let i: u64 = lo;
+          let bad: bool = false;
+          while i < hi {
+            let ch: u8 = raw[i];
+            if (ch == 92) and ((i + 1) < hi) {
+              let esc: u8 = raw[i + 1];
+              let dec: u8 = if esc == 110 { 10 } else if esc == 114 { 13 } else if esc == 116 { 9 } else if esc == 48 { 0 } else if esc == 92 { 92 } else if esc == 34 { 34 } else { bad = true; 0 };
+              if bad == false { buf.push(dec); }
+              i = i + 2;
+            } else {
+              buf.push(ch);
+              i = i + 1;
+            }
+          };
+          if bad { fail_sema(c, SemaErrKind::Unsupported, sp); } else { hid = str_lit_hir(c, want, buf.as_slice(), sp); }
+        },
+        _ => {
+          sema_note(c, "LitUnsupported");
+          fail_sema(c, SemaErrKind::Unsupported, sp);
+        },
+      };
+    },
+    Ident(nsp) => {
+      let name: Slice(u8) = Span::slice(nsp, text);
+      if let Some(ent) = lookup_value_sym(c, name) {
+        hid = expr_of_sym(ast, text, c, ent, sp);
+      } else if c.cap_active and (c.outer_scope_ptrs.len() > 0) {
+        let found_cap: Option(HirLocalId) = Option(HirLocalId)::none();
+        let osp_u64: u64 = c.outer_scope_ptrs.get(c.outer_scope_ptrs.len() - 1);
+        let oscope: Ref(Scope::Self) = ptr_cast(Ref(Scope::Self), osp_u64);
+        if let Some(oent) = Scope::lookup(oscope, name) {
+          if let Local(olid) = oent.kind {
+            found_cap = Option(HirLocalId)::some(olid);
+          }
+        }
+        if let Some(olid) = found_cap {
+          let oloc: HirLocal = HirModule::local_at(ref_of(c.hir), olid);
+          let fidx_cap: u32 = 0;
+          let already_cap: bool = false;
+          for ci_c in 0..c.cap_vars.len() {
+            let cv: CaptureVar = c.cap_vars.get(ci_c);
+            if cv.outer_lid.idx == olid.idx {
+              fidx_cap = cv.field_idx;
+              already_cap = true;
+            }
+          };
+          if already_cap == false {
+            fidx_cap = c.cap_vars.len() as u32;
+            c.cap_vars.push(CaptureVar { outer_lid: olid, name: name, ty: oloc.ty, field_idx: fidx_cap });
+          }
+          let mut_u8_c: TypeId = intern(c, HirType::Mut { inner: c.u8_tid });
+          let env_param_ex: HirExprId = mk(c, HirExprKind::Local { c.cap_env_param_lid }, mut_u8_c, sp);
+          let mut_env_tid: TypeId = intern(c, HirType::Mut { inner: c.cap_env_tid });
+          let env_cast: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: env_param_ex, to: mut_env_tid } }, mut_env_tid, sp);
+          let env_deref: HirExprId = mk(c, HirExprKind::Deref { env_cast }, c.cap_env_tid, sp);
+          hid = mk(c, HirExprKind::Field { HirField { base: env_deref, struct_idx: c.cap_env_sidx, field: fidx_cap } }, oloc.ty, sp);
+          c.cap_patch_exprs.push(hid.idx);
+        } else {
+          fail_sema(c, SemaErrKind::UnknownIdent, sp);
+        }
+      } else if let Some(bv) = ct_lookup(c, name) {
+        let tid_ct: TypeId = match want { Some(w) => w, None => c.u64_tid };
+        match bv {
+          Int(v) => { hid = mk(c, HirExprKind::IntConst(v as i64), tid_ct, sp); },
+          Field(_) => { fail_sema(c, SemaErrKind::Unsupported, sp); },
+        };
+      } else {
+        fail_sema(c, SemaErrKind::UnknownIdent, sp);
+      }
+    },
+    Path(r) => {
+      if let Some(h) = enum_path_expr(ast, text, c, r, sp) {
+        hid = h;
+      } else if r.len == 0 {
+        fail_sema(c, SemaErrKind::Unsupported, sp);
+      } else if let Some(ent) = resolve_path_sym(ast, text, c, r) {
+        hid = expr_of_sym(ast, text, c, ent, sp);
+      } else {
+        fail_sema(c, SemaErrKind::UnknownIdent, sp);
+      }
+    },
+    Unary(u) => {
+      let inner: HirExprId = check_expr_as(ast, text, c, u.operand, Option(TypeId)::none());
+      let it: TypeId = expr_ty(c, inner);
+      let k: HirExprKind = HirExprKind::Unary { HirUnary { op: u.op, operand: inner } };
+      match u.op {
+        Not => {
+          if same_type(c, it, c.bool_tid) {
+            hid = mk(c, k, c.bool_tid, sp);
+          } else {
+            fail_sema(c, SemaErrKind::TypeMismatch, sp);
+          }
+        },
+        _ => {
+          hid = mk(c, k, it, sp);
+        },
+      };
+    },
+    Binary(b) => {
+      let lhs_exp: Option(TypeId) = want;
+      let is_cmp: bool = is_comparison(b.op);
+      if is_cmp {
+        lhs_exp = Option(TypeId)::none();
+      }
+      let lhs_is_int: bool = match ast.exprs.get(b.lhs.idx as u64) {
+        Lit(lk) => match lk { Int => true, _ => false },
+        _ => false,
+      };
+      let lhs_has_exp: bool = match lhs_exp {
+        Some(_) => true,
+        None => false,
+      };
+      let lhs: HirExprId = HirExprId { idx: 0 };
+      let rhs: HirExprId = HirExprId { idx: 0 };
+      let lt: TypeId = void_t();
+      let rt: TypeId = void_t();
+      if lhs_is_int and (lhs_has_exp == false) {
+        rhs = check_expr_as(ast, text, c, b.rhs, Option(TypeId)::none());
+        rt = expr_ty(c, rhs);
+        lhs = check_expr_as(ast, text, c, b.lhs, Option(TypeId)::some(rt));
+        lt = expr_ty(c, lhs);
+      } else {
+        lhs = check_expr_as(ast, text, c, b.lhs, lhs_exp);
+        lt = expr_ty(c, lhs);
+        let pe0: Option(TypeId) = ptr_elem_type(c, lt);
+        let is_pl0: bool = match pe0 { Some(_) => true, None => false };
+        let is_padd: bool = is_add_op(b.op) and is_pl0;
+        if is_padd {
+          rhs = check_expr_as(ast, text, c, b.rhs, Option(TypeId)::some(c.u64_tid));
+          rt = c.u64_tid;
+        } else {
+          rhs = check_expr_as(ast, text, c, b.rhs, Option(TypeId)::some(lt));
+          rt = expr_ty(c, rhs);
+        }
+      }
+      if let Some(ptr_elem) = ptr_elem_type(c, lt) {
+        if is_add_op(b.op) {
+          let po: HirPtrOffset = HirPtrOffset { base: lhs, index: rhs, elem_size: type_size(c, ptr_elem) };
+          hid = mk(c, HirExprKind::PtrOffset { po }, lt, sp);
+        } else {
+          let k: HirExprKind = HirExprKind::Binary { HirBinary { op: b.op, lhs: lhs, rhs: rhs } };
+          if is_cmp { hid = mk(c, k, c.bool_tid, sp); }
+          else if same_type(c, lt, rt) { hid = mk(c, k, lt, sp); }
+          else { sema_note(c, "BinTypeMismatch"); fail_sema(c, SemaErrKind::TypeMismatch, sp); }
+        }
+      } else {
+        let k: HirExprKind = HirExprKind::Binary { HirBinary { op: b.op, lhs: lhs, rhs: rhs } };
+        if is_cmp { hid = mk(c, k, c.bool_tid, sp); }
+        else if same_type(c, lt, rt) { hid = mk(c, k, lt, sp); }
+        else { sema_note(c, "BinTypeMismatch"); fail_sema(c, SemaErrKind::TypeMismatch, sp); }
+      }
+    },
+    Field(f) => {
+      if let Some(bv) = ct_var_bind(ast, text, c, f.base) {
+        hid = ct_field_value(c, want, bv, f, text, sp);
+      } else {
+        hid = check_field_expr(ast, text, c, f, sp);
+      }
+    },
+    Splice(spx) => {
+      let base: HirExprId = check_expr_as(ast, text, c, spx.base, Option(TypeId)::none());
+      let bt: TypeId = expr_ty(c, base);
+      let Some(fname) = ct_str_of(ast, text, c, spx.name) else {
+        return fail_sema(c, SemaErrKind::Unsupported, sp);
+      };
+      let Some(idx) = struct_index(c, bt) else {
+        sema_note(c, "StructLitNotStruct");
+        return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+      };
+      let found: Option(u32) = HirModule::find_field(ref_of(c.hir), idx, fname);
+      let abs: u32 = match found {
+        Some(v) => v,
+        None => {
+          return fail_sema(c, SemaErrKind::UnknownField, sp);
+        },
+      };
+      let info: FieldInfo = HirModule::field_at(ref_of(c.hir), abs);
+      hid = mk(c, HirExprKind::Field { HirField { base: base, struct_idx: idx, field: abs } }, info.ty, sp);
+    },
+    Range(r) => {
+      sema_note(c, "RangeOutsideComptimeFor");
+      fail_sema(c, SemaErrKind::Unsupported, sp);
+    },
+    Call(call) => {
+      let is_resume_call: bool = false;
+      let resume_hid: HirExprId = HirExprId { idx: 0 };
+      if let Some(rt_tid) = c.resume_ret_tid {
+        let is_res_id: bool = match ast.exprs.get(call.callee.idx as u64) {
+          Ident(csp) => eq(Span::slice(csp, text), "resume"),
+          _ => false,
+        };
+        if is_res_id {
+          is_resume_call = true;
+          let val_hid: HirExprId = void_expr(c, sp);
+          if same_type(c, rt_tid, void_t()) {
+            if call.args.len != 0 {
+              fail_sema(c, SemaErrKind::ArityMismatch, sp);
+            }
+          } else {
+            if call.args.len != 1 {
+              fail_sema(c, SemaErrKind::ArityMismatch, sp);
+            } else {
+              let a0_id: ExprId = ast.expr_lists.get(call.args.start as u64);
+              val_hid = check_expr_as(ast, text, c, a0_id, Option(TypeId)::some(rt_tid));
+            }
+          }
+          c.resume_used = true;
+          let res_ty_r: TypeId = match want {
+            Some(wt) => wt,
+            None => rt_tid,
+          };
+          resume_hid = mk(c, HirExprKind::Resume(val_hid), res_ty_r, sp);
+        }
+      }
+      if is_resume_call {
+        hid = resume_hid;
+      } else if let Some(h) = enum_call_expr(ast, text, c, call, sp) {
+        hid = h;
+      } else if let Some(h) = intrinsic_expr(ast, text, c, call, sp, want) {
+        hid = h;
+      } else if let Some(h) = generic_call_expr(ast, text, c, call, sp) {
+        hid = h;
+      } else {
+        let did_ufcs: bool = false;
+        if let Field(cf) = ast.exprs.get(call.callee.idx as u64) {
+          let cmo: Option(u32) = resolve_module_expr(ast, text, c, cf.base, sp);
+          let has_cm: bool = match cmo { Some(_) => true, None => false };
+          if has_cm == false {
+            let recv_h: HirExprId = check_expr_as(ast, text, c, cf.base, Option(TypeId)::none());
+            let rty: TypeId = expr_ty(c, recv_h);
+            let base_ty: TypeId = strip_refs(c, rty);
+            let fname_u: Slice(u8) = Span::slice(cf.field, text);
+            let uf_fid: HirFnId = HirFnId { idx: 0 };
+            let found_uf: bool = false;
+            let mi_u: u64 = 0;
+            while (mi_u < c.modules.len()) and (found_uf == false) {
+              let minf: Ref(ModuleDefInfo) = c.modules.get_ref(mi_u);
+              let match_self: bool = match minf.self_tid {
+                Some(st) => st.idx == base_ty.idx,
+                None => false
+              };
+              if match_self {
+                if let Some(me) = mod_lookup(c, mi_u as u32, fname_u) {
+                  if let Func(fid_u) = me.kind { uf_fid = fid_u; found_uf = true; }
+                }
+              }
+              mi_u = mi_u + 1;
+            };
+            if found_uf {
+              did_ufcs = true;
+              let f_u: HirFn = HirModule::fn_at(ref_of(c.hir), uf_fid);
+              let recv_arg: HirExprId = if f_u.params.len > 0 {
+                let p0_u: HirParam = HirModule::param_at(ref_of(c.hir), f_u.params.start);
+                let p0_ptr: bool = match HirModule::type_at(ref_of(c.hir), p0_u.ty) { Ref(_) => true, Mut(_) => true, _ => false };
+                let r_ptr: bool = match HirModule::type_at(ref_of(c.hir), rty) { Ref(_) => true, Mut(_) => true, _ => false };
+                if p0_ptr and (r_ptr == false) { mk(c, HirExprKind::AddrOf { recv_h }, p0_u.ty, sp) } else { recv_h }
+              } else {
+                recv_h
+              };
+              let ftid_u: TypeId = intern(c, HirType::Fn { uf_fid.idx });
+              let cal_u: HirExprId = mk(c, HirExprKind::Fn { uf_fid }, ftid_u, sp);
+              hid = finish_fn_call(ast, text, c, uf_fid.idx, cal_u, Option(HirExprId)::some(recv_arg), call.args, sp);
+            }
+          }
+        }
+        if did_ufcs == false {
+          hid = check_call_non_ufcs(ast, text, c, call, sp);
+        }
+      }
+    },
+    Cast(cs) => {
+      let inner: HirExprId = check_expr_as(ast, text, c, cs.expr, Option(TypeId)::none());
+      let target: TypeId = resolve_type(ast, text, c, cs.ty, sp);
+      let k: HirExprKind = HirExprKind::Cast { HirCast { expr: inner, to: target } };
+      hid = mk(c, k, target, sp);
+    },
+    Reloc(inner) => {
+      let h: HirExprId = check_expr_as(ast, text, c, inner, Option(TypeId)::none());
+      let it: TypeId = expr_ty(c, h);
+      hid = mk(c, HirExprKind::Reloc { h }, it, sp);
+    },
+    Perform(pe) => {
+      let eo: Option(u32) = resolve_effect_instance(ast, text, c, pe.eff, sp);
+      let has_e: bool = false;
+      let eidx: u32 = 0;
+      match eo {
+        Some(v) => { eidx = v; has_e = true; },
+        None => {},
+      };
+      if has_e == false {
+        return fail_sema(c, SemaErrKind::UnknownIdent, sp);
+      }
+      let ed: EffectDefInfo = c.effects.get(eidx as u64);
+      if eff_allowed(c, eidx) == false {
+        return fail_sema(c, SemaErrKind::UnhandledEffect, sp);
+      }
+      let op_name: Slice(u8) = Span::slice(pe.op_name, text);
+      let op_opt: Option(u32) = find_effect_op(ast, text, c, eidx, op_name);
+      let has_op: bool = false;
+      let op_idx: u32 = 0;
+      match op_opt {
+        Some(v) => { op_idx = v; has_op = true; },
+        None => {},
+      };
+      if has_op == false {
+        return fail_sema(c, SemaErrKind::UnknownIdent, pe.op_name);
+      }
+      let eop: EffectOp = ast.effect_ops.get((ed.ops.start as u64) + (op_idx as u64));
+      if (pe.args.len as u64) != (eop.params.len as u64) {
+        return fail_sema(c, SemaErrKind::ArityMismatch, sp);
+      }
+      if ed.has_tp {
+        Scope::push_scope(mut_of(c.type_params));
+        Scope::define(mut_of(c.type_params), ed.tp_name, SymKind::BuiltinTy(ed.tp_tid), sp);
+      }
+      let saved_cm_pf: Option(u32) = c.cur_mod;
+      match ed.def_mod {
+        Some(dm_pf) => { c.cur_mod = Option(u32)::some(dm_pf); },
+        None => { c.cur_mod = Option(u32)::none(); },
+      };
+      let pbase: u64 = c.tid_buf.len();
+      let pi: u64 = 0;
+      while pi < (pe.args.len as u64) {
+        let op_p0: Param = ast.params.get((eop.params.start as u64) + pi);
+        c.tid_buf.push(resolve_type(ast, text, c, op_p0.ty, op_p0.span));
+        pi = pi + 1;
+      };
+      let rtid: TypeId = void_t();
+      match eop.ret_ty {
+        Some(re) => { rtid = resolve_type(ast, text, c, re, eop.span); },
+        None => {},
+      };
+      c.cur_mod = saved_cm_pf;
+      let abase: u64 = c.arg_buf.len();
+      let ai: u64 = 0;
+      while ai < (pe.args.len as u64) {
+        let aid: ExprId = ast.expr_lists.get((pe.args.start as u64) + ai);
+        let ptid: TypeId = c.tid_buf.get(pbase + ai);
+        let ah: HirExprId = check_expr_as(ast, text, c, aid, Option(TypeId)::some(ptid));
+        c.arg_buf.push(ah);
+        ai = ai + 1;
+      };
+      c.tid_buf.truncate(pbase);
+      if ed.has_tp {
+  Scope::pop_scope(mut_of(c.type_params));
+      }
+      let astart: u32 = c.hir.expr_lists.len() as u32;
+      let aend: u64 = c.arg_buf.len();
+      let aj: u64 = abase;
+      while aj < aend {
+        HirModule::add_expr_id(mut_of(c.hir), c.arg_buf.get(aj));
+        aj = aj + 1;
+      };
+      c.arg_buf.truncate(abase);
+      let used: u32 = (aend - abase) as u32;
+      let hp: HirPerform = HirPerform { eff_idx: eidx, op_idx: op_idx, args: HirRange { start: astart, len: used } };
+      hid = mk(c, HirExprKind::Perform { hp }, rtid, sp);
+    },
+    Handle(he) => {
+      hid = check_handle_expr(ast, text, c, he, sp, want);
+    },
+    ContextBlock(cbe) => {
+      hid = check_context_block(ast, text, c, cbe, sp, want);
+    },
+    ArrayRepeat(ar) => {
+      let want_elem: Option(TypeId) = match want {
+        Some(wt) => {
+          let wht: HirType = HirModule::type_at(ref_of(c.hir), wt);
+          match wht {
+            Array(ai) => Option(TypeId)::some(ai.elem),
+            _ => Option(TypeId)::none()
+          }
+        },
+        None => Option(TypeId)::none()
+      };
+      let elem_h: HirExprId = check_expr_as(ast, text, c, ar.elem, want_elem);
+      let ety: TypeId = expr_ty(c, elem_h);
+      let cnt_ex: Expr = ast.exprs.get(ar.count.idx as u64);
+      let cnt_sp: Span = ast.expr_spans.get(ar.count.idx as u64);
+      let cnt_val: u64 = match cnt_ex {
+        Lit(lk) => match lk {
+          Int => match parse_i64(Span::slice(cnt_sp, text)) {
+            Some(v) => v as u64,
+            None => 0
+          },
+          _ => 0
+        },
+        _ => 0
+      };
+      let esz: u32 = type_size(c, ety);
+      let eal: u32 = type_align(c, ety);
+      let ainfo: ArrayInfo = ArrayInfo { elem: ety, len: cnt_val, size: esz * (cnt_val as u32), align: eal };
+      let atid: TypeId = intern(c, HirType::Array { ainfo });
+      hid = mk(c, HirExprKind::ArrayRepeat { HirArrayRepeat { elem: elem_h, count: cnt_val, elem_size: esz } }, atid, sp);
+    },
+    ArrayLit(alx) => {
+      let want_elem: Option(TypeId) = match want {
+        Some(wt) => {
+          let wht: HirType = HirModule::type_at(ref_of(c.hir), wt);
+          match wht {
+            Array(ai) => Option(TypeId)::some(ai.elem),
+            _ => Option(TypeId)::none()
+          }
+        },
+        None => Option(TypeId)::none()
+      };
+      let wl: u64 = alx.len as u64;
+      let hb: ArgVec = ArgVec::new();
+      for ai in 0..wl {
+        let eid: ExprId = ast.expr_lists.get((alx.start as u64) + ai);
+        let eh: HirExprId = check_expr_as(ast, text, c, eid, want_elem);
+        hb.push(eh);
+      };
+      let ety: TypeId = if wl > 0 {
+        expr_ty(c, hb.get(0))
+      } else {
+        match want_elem {
+          Some(we) => we,
+          None => c.u64_tid
+        }
+      };
+      if wl > 0 {
+        for vi in 0..wl {
+          if same_type(c, expr_ty(c, hb.get(vi)), ety) == false {
+            return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+          }
+        };
+      };
+      let estart: u32 = c.hir.expr_lists.len() as u32;
+      for pu in 0..wl {
+        HirModule::add_expr_id(mut_of(c.hir), hb.get(pu));
+      };
+      let esz: u32 = type_size(c, ety);
+      let eal: u32 = type_align(c, ety);
+      let ainfo: ArrayInfo = ArrayInfo { elem: ety, len: wl, size: esz * (wl as u32), align: eal };
+      let atid: TypeId = intern(c, HirType::Array { ainfo });
+      hid = mk(c, HirExprKind::ArrayLit { HirArrayLit { elems: HirRange { start: estart, len: wl as u32 }, elem_size: esz } }, atid, sp);
+    },
+    If(ifx) => {
+      let cond: HirExprId = check_expr_as(ast, text, c, ifx.cond, Option(TypeId)::some(c.bool_tid));
+      let pure: bool = is_pure_const_hir(ref_of(c.hir), cond);
+      if pure {
+        let cv: bool = eval_hir_bool(ref_of(c.hir), cond, c.bool_tid, sp)!;
+        if cv {
+          hid = check_expr_as(ast, text, c, ifx.then_block, want);
+        } else {
+          match ifx.else_expr {
+            Some(ee) => {
+              hid = check_expr_as(ast, text, c, ee, want);
+            },
+            None => {
+              hid = void_expr(c, sp);
+            },
+          };
+        }
+      } else {
+        let then_id: HirExprId = check_expr_as(ast, text, c, ifx.then_block, want);
+        let tt: TypeId = expr_ty(c, then_id);
+        let alt: Option(HirExprId) = Option(HirExprId)::none();
+        let rty: TypeId = void_t();
+        match ifx.else_expr {
+          Some(ee) => {
+            let eh: HirExprId = check_expr_as(ast, text, c, ee, Option(TypeId)::some(tt));
+            let et: TypeId = expr_ty(c, eh);
+            let tt_never: bool = is_never_ty(c, tt);
+            let et_never: bool = is_never_ty(c, et);
+            if tt_never {
+              tt = et;
+            } else if et_never {
+              et = tt;
+            } else if same_type(c, tt, et) == false {
+              let has_w: bool = match want { Some(_) => true, None => false };
+              if (has_w == false) and (c.failed == false) {
+                let then2: HirExprId = check_expr_as(ast, text, c, ifx.then_block, Option(TypeId)::some(et));
+                let tt2: TypeId = expr_ty(c, then2);
+                if (c.failed == false) and same_type(c, tt2, et) {
+                  then_id = then2;
+                  tt = tt2;
+                }
+              }
+            }
+            if same_type(c, tt, et) == false {
+              sema_note(c, "IfTypeMismatch");
+              return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+            }
+            alt = Option(HirExprId)::some(eh);
+            rty = tt;
+          },
+          None => {
+            if (same_type(c, tt, void_t()) == false) and (is_never_ty(c, tt) == false) {
+              sema_note(c, "IfVoidMismatch");
+              return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+            }
+          },
+        };
+        let k: HirExprKind = HirExprKind::If { HirIf { cond: cond, then_block: then_id, else_expr: alt } };
+        hid = mk(c, k, rty, sp);
+      }
+    },
+    Block(bl) => {
+      Scope::push_scope(mut_of(c.locals));
+      let sbase: u64 = c.stmt_buf.len();
+      check_stmt_range(ast, text, c, bl.stmts);
+      let tail: Option(HirExprId) = Option(HirExprId)::none();
+      let rty: TypeId = void_t();
+      if let Some(te) = bl.tail {
+        let th: HirExprId = check_expr_as(ast, text, c, te, want);
+        tail = Option(HirExprId)::some(th);
+        rty = expr_ty(c, th);
+      }
+      Scope::pop_scope(mut_of(c.locals));
+      let sstart: u32 = c.hir.stmt_lists.len() as u32;
+      let send: u64 = c.stmt_buf.len();
+      let sj: u64 = sbase;
+      while sj < send {
+        HirModule::add_stmt_id(mut_of(c.hir), c.stmt_buf.get(sj));
+        sj = sj + 1;
+      };
+      c.stmt_buf.truncate(sbase);
+      let used: u32 = (send - sbase) as u32;
+      let k: HirExprKind = HirExprKind::Block { HirBlock { stmts: HirRange { start: sstart, len: used }, tail: tail } };
+      hid = mk(c, k, rty, sp);
+    },
+    StructLit(sl) => {
+      if let Some(h) = enum_struct_lit_expr(ast, text, c, sl, sp) {
+        hid = h;
+      } else {
+        let tid: TypeId = resolve_type(ast, text, c, sl.ty, sp);
+        let Some(idx) = struct_index(c, tid) else {
+          sema_note(c, "StructLitNotStruct");
+          return fail_sema(c, SemaErrKind::TypeMismatch, sp);
+        };
+        let ibase: u64 = c.init_buf.len();
+        for ii in 0..(sl.inits.len as u64) {
+          let fi: FieldInit = ast.inits.get((sl.inits.start as u64) + ii);
+          let Some(abs) = HirModule::find_field(ref_of(c.hir), idx, Span::slice(fi.name, text)) else {
+            c.init_buf.truncate(ibase);
+            return fail_sema(c, SemaErrKind::UnknownField, fi.span);
+          };
+          let info: FieldInfo = HirModule::field_at(ref_of(c.hir), abs);
+          let vh: HirExprId = check_expr_as(ast, text, c, fi.val, Option(TypeId)::some(info.ty));
+          c.init_buf.push(HirFieldInit { index: abs, val: vh });
+        };
+        let sinfo_d: StructInfo = HirModule::struct_at(ref_of(c.hir), idx);
+        let fdi: u32 = 0;
+        while fdi < sinfo_d.fields.len {
+          let abs_d: u32 = sinfo_d.fields.start + fdi;
+          let already_d: bool = false;
+          for ci_d in ibase..c.init_buf.len() {
+            if c.init_buf.get(ci_d).index == abs_d {
+              already_d = true;
+            }
+          };
+          if already_d == false {
+            for fdk in 0..c.field_defaults.len() {
+              let fd_entry: FieldDefault = c.field_defaults.get(fdk);
+              if fd_entry.abs_field_idx == abs_d {
+                let info_d: FieldInfo = HirModule::field_at(ref_of(c.hir), abs_d);
+                let saved_cm_d: Option(u32) = c.cur_mod;
+                if fd_entry.mod_idx >= 0 {
+                  c.cur_mod = Option(u32)::some(fd_entry.mod_idx as u32);
+                }
+                let vh_d: HirExprId = check_expr_as(ast, text, c, ExprId { idx: fd_entry.expr_idx }, Option(TypeId)::some(info_d.ty));
+                c.cur_mod = saved_cm_d;
+                c.init_buf.push(HirFieldInit { index: abs_d, val: vh_d });
+              }
+            };
+          }
+          fdi = fdi + 1;
+        };
+        let istart: u32 = c.hir.inits.len() as u32;
+        for li in ibase..c.init_buf.len() {
+          HirModule::add_init(mut_of(c.hir), c.init_buf.get(li));
+        };
+        let used: u32 = (c.init_buf.len() - ibase) as u32;
+        c.init_buf.truncate(ibase);
+        hid = mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: idx, inits: HirRange { start: istart, len: used } } }, tid, sp);
+      }
+    },
+    Match(mx) => {
+      hid = check_match(ast, text, c, mx, want, sp);
+    },
+    Index(ix) => {
+      let base_h: HirExprId = check_expr_as(ast, text, c, ix.base, Option(TypeId)::none());
+      let idx_h: HirExprId = check_expr_as(ast, text, c, ix.index, Option(TypeId)::some(c.u64_tid));
+      hid = finish_index_expr(c, base_h, idx_h, sp);
+    },
+    Loop(le) => {
+      Scope::push_scope(mut_of(c.locals));
+      let pbase: u32 = HirModule::loop_local_count(ref_of(c.hir));
+      let tbase: u32 = c.loop_param_tys.len() as u32;
+      let abase: u64 = c.arg_buf.len();
+      let rty: TypeId = void_t();
+      for pi in 0..(le.params.len as u64) {
+        let lp: LoopParam = ast.loop_params.get((le.params.start as u64) + pi);
+        let pty: TypeId = resolve_type(ast, text, c, lp.ty, lp.span);
+        let init: HirExprId = check_expr_as(ast, text, c, lp.init, Option(TypeId)::some(pty));
+        let ity: TypeId = expr_ty(c, init);
+        if same_type(c, pty, ity) == false {
+          sema_note(c, "LoopParamTypeMismatch");
+          return fail_sema(c, SemaErrKind::TypeMismatch, lp.span);
+        };
+        let pname: Slice(u8) = Span::slice(lp.name, text);
+        let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: pname, ty: pty });
+        HirModule::add_loop_local(mut_of(c.hir), lid);
+        let kind: SymKind = SymKind::Local { lid };
+        Scope::define(mut_of(c.locals), pname, kind, lp.span);
+        c.loop_param_tys.push(pty);
+        c.arg_buf.push(init);
+        rty = pty;
+      };
+      let plen: u32 = (c.loop_param_tys.len() as u32) - tbase;
+      let istart: u32 = c.hir.expr_lists.len() as u32;
+      let ij: u64 = abase;
+      while ij < c.arg_buf.len() {
+        HirModule::add_expr_id(mut_of(c.hir), c.arg_buf.get(ij));
+        ij = ij + 1;
+      };
+      c.arg_buf.truncate(abase);
+      c.loop_stack.push(LoopKind { label: le.label, result_ty: rty, param_start: tbase, param_len: plen });
+      let och: Option(HirExprId) = Option(HirExprId)::none();
+      if let Some(ce) = le.cond {
+        let ch: HirExprId = check_expr_as(ast, text, c, ce, Option(TypeId)::some(c.bool_tid));
+        och = Option(HirExprId)::some(ch);
+      }
+      let body: HirExprId = check_expr_as(ast, text, c, le.body, Option(TypeId)::none());
+      c.loop_stack.truncate(c.loop_stack.len() - 1);
+      Scope::pop_scope(mut_of(c.locals));
+      let hl: HirLoop = HirLoop { params: HirRange { start: pbase, len: plen }, inits: HirRange { start: istart, len: plen }, cond: och, body: body, result_ty: rty, span: sp };
+      let hlid: HirLoopId = HirModule::add_loop(mut_of(c.hir), hl);
+      hid = mk(c, HirExprKind::Loop { hlid }, rty, sp);
+    },
+    Func(fe) => {
+      let pbase_l: u64 = c.tid_buf.len();
+      for pi_l in 0..(fe.params.len as u64) {
+        let pm_l: Param = ast.params.get((fe.params.start as u64) + pi_l);
+        c.tid_buf.push(resolve_type(ast, text, c, pm_l.ty, pm_l.span));
+      };
+      let rtid_l: TypeId = void_t();
+      if let Some(re_l) = fe.ret_ty { rtid_l = resolve_type(ast, text, c, re_l, sp); }
+      let ebase_l: u64 = c.fptr_eff_buf.len();
+      resolve_effect_list_into(ast, text, c, fe.effects, mut_of(c.fptr_eff_buf), 0, sp);
+      let elen_l: u32 = (c.fptr_eff_buf.len() - ebase_l) as u32;
+      let user_fp_tid: TypeId = intern_fn_ptr(c, pbase_l, fe.params.len, rtid_l, ebase_l, elen_l);
+      let want_closure: bool = match want {
+        Some(wt) => match closure_ty_index(c, wt) { Some(_) => true, None => false },
+        None => false,
+      };
+      let env_sidx: u32 = HirModule::add_struct(mut_of(c.hir), StructInfo {
+        name: "__ClosureEnv",
+        fields: HirRange { start: 0, len: 0 },
+        size: 0,
+        align: 1,
+      });
+      let env_tid: TypeId = intern(c, HirType::Struct { idx: env_sidx });
+      c.struct_tys.push(env_tid);
+      c.struct_exprs.push(StructExprInfo { expr: ExprId { idx: 0 }, mod_idx: -1 });
+      let mut_u8_l: TypeId = intern(c, HirType::Mut { inner: c.u8_tid });
+      let lam_pstart: u32 = c.hir.params.len() as u32;
+      HirModule::add_param(mut_of(c.hir), HirParam { name: "__env", ty: mut_u8_l, local: HirLocalId { idx: 0 } });
+      for pi_l2 in 0..(fe.params.len as u64) {
+        let pm_l2: Param = ast.params.get((fe.params.start as u64) + pi_l2);
+        let ptid_l2: TypeId = c.tid_buf.get(pbase_l + pi_l2);
+        HirModule::add_param(mut_of(c.hir), HirParam { name: Span::slice(pm_l2.name, text), ty: ptid_l2, local: HirLocalId { idx: 0 } });
+      };
+      let lam_fid: HirFnId = HirModule::add_fn(mut_of(c.hir), HirFn {
+        name: "__lambda",
+        is_pub: false,
+        is_extern: false,
+        link_name: "",
+        params: HirRange { start: lam_pstart, len: fe.params.len + 1 },
+        locals: HirRange { start: 0, len: 0 },
+        ret_ty: rtid_l,
+        body: HirExprId { idx: 0 },
+        span: sp,
+      });
+      c.fn_checked.push(true);
+      record_fn_effects(ast, text, c, fe.effects);
+      let saved_loc_l: Scope = Scope::swap(mut_of(c.locals), Scope::new());
+      let saved_ret_l: TypeId = c.cur_ret;
+      let saved_cap_act: bool = c.cap_active;
+      let saved_env_tid: TypeId = c.cap_env_tid;
+      let saved_env_sidx: u32 = c.cap_env_sidx;
+      let saved_env_plid: HirLocalId = c.cap_env_param_lid;
+      let cap_vbase: u64 = c.cap_vars.len();
+      let cap_pbase: u64 = c.cap_patch_exprs.len();
+      c.outer_scope_ptrs.push(ref_of(saved_loc_l) as u64);
+      Scope::push_scope(mut_of(c.locals));
+      let lstart_l: u32 = c.hir.locals.len() as u32;
+      let env_plid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: "__env", ty: mut_u8_l });
+      HirModule::set_param_local(mut_of(c.hir), lam_pstart, env_plid);
+      for pi_l3 in 0..(fe.params.len as u64) {
+        let pidx_l3: u32 = lam_pstart + (1 as u32) + (pi_l3 as u32);
+        let hp_l3: HirParam = HirModule::param_at(ref_of(c.hir), pidx_l3);
+        let lid_l3: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: hp_l3.name, ty: hp_l3.ty });
+        HirModule::set_param_local(mut_of(c.hir), pidx_l3, lid_l3);
+        Scope::define_at(mut_of(c.locals), hp_l3.name, SymKind::Local { lid: lid_l3 }, sp, text);
+      };
+      c.cur_ret = rtid_l;
+      c.cap_active = true;
+      c.cap_env_tid = env_tid;
+      c.cap_env_sidx = env_sidx;
+      c.cap_env_param_lid = env_plid;
+      let ebase_cur: u64 = push_cur_effs(ast, text, c, fe.effects);
+      let lbody_h: HirExprId = check_expr_as(ast, text, c, fe.body, Option(TypeId)::none());
+      c.cur_effs.truncate(ebase_cur);
+      let lused_l: u32 = (c.hir.locals.len() as u32) - lstart_l;
+      let _spent_l: Scope = Scope::swap(mut_of(c.locals), reloc(saved_loc_l));
+      Scope::deinit(mut_of(_spent_l));
+      c.outer_scope_ptrs.truncate(c.outer_scope_ptrs.len() - 1);
+      c.cur_ret = saved_ret_l;
+      c.cap_active = saved_cap_act;
+      c.cap_env_tid = saved_env_tid;
+      c.cap_env_sidx = saved_env_sidx;
+      c.cap_env_param_lid = saved_env_plid;
+      let ncaps: u64 = c.cap_vars.len() - cap_vbase;
+      if (ncaps == 0) and (want_closure == false) {
+        let lam_f: Mut(HirFn) = c.hir.fns.get_mut(lam_fid.idx as u64);
+        lam_f.params = HirRange { start: lam_pstart + (1 as u32), len: fe.params.len };
+        HirModule::set_fn_body(mut_of(c.hir), lam_fid, lbody_h, HirRange { start: lstart_l + (1 as u32), len: lused_l - (1 as u32) });
+        c.cap_patch_exprs.truncate(cap_pbase);
+        hid = mk(c, HirExprKind::Fn { lam_fid }, user_fp_tid, sp);
+      } else {
+        HirModule::set_fn_body(mut_of(c.hir), lam_fid, lbody_h, HirRange { start: lstart_l, len: lused_l });
+        let fstart_e: u32 = c.hir.fields.len() as u32;
+        let off_e: u32 = 0;
+        let max_al_e: u32 = 1;
+        for ci_e in cap_vbase..c.cap_vars.len() {
+          let cv_e: CaptureVar = c.cap_vars.get(ci_e);
+          let fa_e: u32 = type_align(c, cv_e.ty);
+          let fsz_e: u32 = type_size(c, cv_e.ty);
+          if fa_e > max_al_e { max_al_e = fa_e; }
+          let rem_e: u32 = off_e % fa_e;
+          if rem_e != 0 { off_e = off_e + (fa_e - rem_e); }
+          HirModule::add_field(mut_of(c.hir), FieldInfo { name: cv_e.name, ty: cv_e.ty, offset: off_e });
+          off_e = off_e + fsz_e;
+        };
+        let rem_tot: u32 = off_e % max_al_e;
+        let tot_e: u32 = if rem_tot != 0 { off_e + (max_al_e - rem_tot) } else { off_e };
+        if tot_e == 0 { tot_e = 1; }
+        HirModule::set_struct_layout(mut_of(c.hir), env_sidx, HirRange { start: fstart_e, len: ncaps as u32 }, tot_e, max_al_e);
+        for pei in cap_pbase..c.cap_patch_exprs.len() {
+          let he_m: Mut(HirExpr) = c.hir.exprs.get_mut(c.cap_patch_exprs.get(pei) as u64);
+          if let Field(hf_m) = he_m.kind {
+            he_m.kind = HirExprKind::Field { HirField { base: hf_m.base, struct_idx: hf_m.struct_idx, field: fstart_e + hf_m.field } };
+          }
+        };
+        c.cap_patch_exprs.truncate(cap_pbase);
+        let init_start_e: u32 = c.hir.inits.len() as u32;
+        for ci_i in cap_vbase..c.cap_vars.len() {
+          let cv_i: CaptureVar = c.cap_vars.get(ci_i);
+          let lv_i: HirExprId = mk(c, HirExprKind::Local { cv_i.outer_lid }, cv_i.ty, sp);
+          HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fstart_e + ((ci_i - cap_vbase) as u32), val: lv_i });
+        };
+        c.cap_vars.truncate(cap_vbase);
+        let env_lit: HirExprId = mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: env_sidx, inits: HirRange { start: init_start_e, len: ncaps as u32 } } }, env_tid, sp);
+        let env_lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: "__env_val", ty: env_tid });
+        let env_let: HirStmtId = HirModule::add_stmt(mut_of(c.hir), HirStmt::Let { HirLet { local: env_lid, init: env_lit } });
+        let st_start_c: u32 = c.hir.stmt_lists.len() as u32;
+        HirModule::add_stmt_id(mut_of(c.hir), env_let);
+        let env_lref: HirExprId = mk(c, HirExprKind::Local { env_lid }, env_tid, sp);
+        let mut_env_t: TypeId = intern(c, HirType::Mut { inner: env_tid });
+        let env_addr: HirExprId = mk(c, HirExprKind::AddrOf { env_lref }, mut_env_t, sp);
+        let env_u8: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: env_addr, to: mut_u8_l } }, mut_u8_l, sp);
+        let cl_tid: TypeId = intern_closure_type(c, pbase_l, fe.params.len, rtid_l, ebase_l, elen_l);
+        let cl_ci: u32 = match closure_ty_index(c, cl_tid) { Some(v) => v, None => 0 as u32 };
+        let inner_fp_tid_c: TypeId = intern(c, HirType::FnPtr { idx: c.closure_tys.get(cl_ci as u64).inner_fp_idx });
+        let fn_val: HirExprId = mk(c, HirExprKind::Fn { lam_fid }, inner_fp_tid_c, sp);
+        let cl_sidx: u32 = type_index(HirModule::type_at(ref_of(c.hir), cl_tid));
+        let cl_sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), cl_sidx);
+        let cl_istart: u32 = c.hir.inits.len() as u32;
+        HirModule::add_init(mut_of(c.hir), HirFieldInit { index: cl_sinfo.fields.start, val: fn_val });
+        HirModule::add_init(mut_of(c.hir), HirFieldInit { index: cl_sinfo.fields.start + (1 as u32), val: env_u8 });
+        let cl_lit: HirExprId = mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: cl_sidx, inits: HirRange { start: cl_istart, len: 2 } } }, cl_tid, sp);
+        hid = mk(c, HirExprKind::Block { HirBlock { stmts: HirRange { start: st_start_c, len: 1 }, tail: Option(HirExprId)::some(cl_lit) } }, cl_tid, sp);
+      }
+    },
+    _ => {
+      sema_note(c, "UnsupportedExpr");
+      fail_sema(c, SemaErrKind::Unsupported, sp);
+    },
+  };
+  return hid;
+};
+
+let check_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fd: FlatDecl, ld: LetDecl, fe: FuncExpr, fidx: u32)
+  !{ OomErr, SemaFail }
+{
+  let slot: Mut(bool) = c.fn_checked.get_mut(fidx as u64);
+  deref(slot) = true;
+  let saved: Scope = Scope::swap(mut_of(c.locals), Scope::new());
+  let saved_ret: TypeId = c.cur_ret;
+  let sp: Span = ast.decl_spans.get(fd.id as u64);
+  let fid: HirFnId = HirFnId { idx: fidx };
+  let f: HirFn = HirModule::fn_at(ref_of(c.hir), fid);
+  Scope::push_scope(mut_of(c.locals));
+  let lstart: u32 = c.hir.locals.len() as u32;
+  let pcount: u64 = f.params.len as u64;
+  for pi in 0..pcount {
+    let pidx: u32 = f.params.start + (pi as u32);
+    let p: HirParam = HirModule::param_at(ref_of(c.hir), pidx);
+    let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: p.name, ty: p.ty });
+    HirModule::set_param_local(mut_of(c.hir), pidx, lid);
+    let kind: SymKind = SymKind::Local { lid };
+    Scope::define_at(mut_of(c.locals), p.name, kind, sp, text);
+  };
+  bind_fn_contexts(ast, text, c, fe.contexts);
+  c.cur_ret = f.ret_ty;
+  collect_effects(ast, text, c, fe.effects, sp);
+  let ebase: u64 = push_cur_effs(ast, text, c, fe.effects);
+  let has_wit: bool = (fe.witnesses.len as u64) > 0;
+  if has_wit {
+    Scope::push_scope(mut_of(c.type_params));
+    for wi in 0..(fe.witnesses.len as u64) {
+      let wp: WitnessParam = ast.witnesses.get((fe.witnesses.start as u64) + wi);
+      if let Some(dm) = wp.default_expr {
+        let mo: Option(u32) = resolve_module_expr(ast, text, c, dm, wp.span);
+        if let Some(mi) = mo {
+          let wname: Slice(u8) = Span::slice(wp.name, text);
+          let mkind: SymKind = SymKind::ModuleDef { mi };
+          Scope::define(mut_of(c.type_params), wname, mkind, wp.span);
+        }
+      }
+    };
+  }
+  let body: HirExprId = check_expr_as(ast, text, c, fe.body, Option(TypeId)::none());
+  c.cur_effs.truncate(ebase);
+  if has_wit {
+  Scope::pop_scope(mut_of(c.type_params));
+  }
+  let used: u32 = (c.hir.locals.len() as u32) - lstart;
+  HirModule::set_fn_body(mut_of(c.hir), fid, body, HirRange { start: lstart, len: used });
+  let _spent: Scope = Scope::swap(mut_of(c.locals), reloc(saved));
+  Scope::deinit(mut_of(_spent));
+  c.cur_ret = saved_ret;
+};
+
+let check_fn_decl = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fd: FlatDecl, fidx: u32)
+  !{ OomErr, SemaFail }
+{
+  if let Let(ld) = ast.decls.get(fd.id as u64) {
+    if let Func(fe) = ast.exprs.get(ld.init.idx as u64) {
+      check_fn(ast, text, c, fd, ld, fe, fidx);
+    }
+  }
+};
+
+let check_deferred_mod_inst = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), inst: GenericModInst)
+  !{ OomErr, SemaFail }
+{
+  let gf: GenericFnDef = c.generic_fns.get(inst.gidx as u64);
+  let gd: Decl = ast.decls.get(gf.decl_id as u64);
+  let gld: LetDecl = match gd {
+    Let(x) => x,
+    _ => { return; }
+  };
+  let gex: Expr = ast.exprs.get(gld.init.idx as u64);
+  let gfe: FuncExpr = match gex {
+    Func(x) => x,
+    _ => { return; }
+  };
+  let sp: Span = ast.decl_spans.get(gf.decl_id as u64);
+  let saved_tp: Scope = Scope::swap(mut_of(c.type_params), Scope::new());
+  Scope::push_scope(mut_of(c.type_params));
+  for bi in 0..(inst.args_len as u64) {
+    let p: Param = ast.params.get((gfe.params.start as u64) + bi);
+    let pname: Slice(u8) = Span::slice(p.name, text);
+    let btid: TypeId = c.generic_type_args.get((inst.args_start as u64) + bi);
+    Scope::define(mut_of(c.type_params), pname, SymKind::BuiltinTy(btid), p.span);
+  };
+  let has_dm: bool = match gf.def_mod { Some(_) => true, None => false };
+  let dm_v: u32 = match gf.def_mod { Some(v) => v, None => 0 as u32 };
+  for wi in 0..(gfe.witnesses.len as u64) {
+    let wp: WitnessParam = ast.witnesses.get((gfe.witnesses.start as u64) + wi);
+    let wname: Slice(u8) = Span::slice(wp.name, text);
+    if let Some(dm) = wp.default_expr {
+      let saved_cm_w: Option(u32) = c.cur_mod;
+      if has_dm {
+        c.cur_mod = Option(u32)::some(dm_v);
+      }
+      let dm_mi: Option(u32) = resolve_module_expr(ast, text, c, dm, wp.span);
+      c.cur_mod = saved_cm_w;
+      if let Some(mi_gm) = dm_mi {
+        Scope::define(mut_of(c.type_params), wname, SymKind::ModuleDef { mi_gm }, wp.span);
+      }
+    }
+  };
+  let ret_ok: bool = false;
+  let bs_start: u64 = 0;
+  let bs_len: u64 = 0;
+  let _rex: ExprId = extract_returned_expr_with_stmts(ast, gfe.body, mut_of(ret_ok), mut_of(bs_start), mut_of(bs_len));
+  let dm_signed: i64 = if has_dm { dm_v as i64 } else { -1 };
+  bind_mod_body_lets(ast, text, c, bs_start, bs_len, dm_signed, sp);
+  for mi in 0..c.mod_fns.len() {
+    let mf: ModFnEntry = c.mod_fns.get(mi);
+    if (mf.mod_idx == inst.mod_idx) and (c.fn_checked.get(mf.fid.idx as u64) == false) {
+      let saved_cm_b: Option(u32) = c.cur_mod;
+      c.cur_mod = Option(u32)::some(mf.mod_idx);
+      check_fn_decl(ast, text, c, FlatDecl { id: mf.decl_id, is_pub: false }, mf.fid.idx);
+      c.cur_mod = saved_cm_b;
+    }
+  };
+  Scope::pop_scope(mut_of(c.type_params));
+  let _spent_tp: Scope = Scope::swap(mut_of(c.type_params), reloc(saved_tp));
+  Scope::deinit(mut_of(_spent_tp));
+};
+
+let ensure_fn_checked = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fidx: u32)
+  !{ OomErr, SemaFail }
+{
+  if c.failed {
+    return;
+  };
+  let done: bool = c.fn_checked.get(fidx as u64);
+  let saved_cm_e: Option(u32) = c.cur_mod;
+  if done == false {
+    for m_i in 0..c.mod_fns.len() {
+      let mf: ModFnEntry = c.mod_fns.get(m_i);
+      if mf.fid.idx == fidx {
+        for gi in 0..c.generic_mod_insts.len() {
+          let ginst: GenericModInst = c.generic_mod_insts.get(gi);
+          if ginst.mod_idx == mf.mod_idx {
+            check_deferred_mod_inst(ast, text, c, ginst);
+            c.cur_mod = saved_cm_e;
+            return;
+          }
+        };
+        c.cur_mod = Option(u32)::some(mf.mod_idx);
+      }
+    };
+    check_fn_decl(ast, text, c, c.fn_decls.get(fidx as u64), fidx);
+    c.cur_mod = saved_cm_e;
+  }
+};
+
+let check_bodies = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
+  !{ OomErr, SemaFail }
+{
+  c.in_bodies = true;
+  let pre_gmi_n: u64 = c.generic_mod_insts.len();
+  for gmi in 0..pre_gmi_n {
+    let inst: GenericModInst = c.generic_mod_insts.get(gmi);
+    check_deferred_mod_inst(ast, text, c, inst);
+  };
+  for mi in 0..c.mod_fns.len() {
+    let mf: ModFnEntry = c.mod_fns.get(mi);
+    if c.fn_checked.get(mf.fid.idx as u64) == false {
+      let saved_cm_b: Option(u32) = c.cur_mod;
+      c.cur_mod = Option(u32)::some(mf.mod_idx);
+      check_fn_decl(ast, text, c, FlatDecl { id: mf.decl_id, is_pub: false }, mf.fid.idx);
+      c.cur_mod = saved_cm_b;
+    }
+  };
+  for i in 0..c.fn_decls.len() {
+    if c.fn_checked.get(i) == false {
+      check_fn_decl(ast, text, c, c.fn_decls.get(i), i as u32);
+    }
+  };
+};
+
+
+let ensure_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cidx: u32)
+  !{ OomErr, SemaFail }
+{
+  let cd0: ConstDecl = c.consts.get(cidx as u64);
+  let done: bool = cd0.evaluated;
+  if done == false {
+    let saved_cm: Option(u32) = c.cur_mod;
+    if cd0.mod_idx >= 0 {
+      c.cur_mod = Option(u32)::some(cd0.mod_idx as u32);
+    }
+    let saved: Scope = Scope::swap(mut_of(c.locals), Scope::new());
+    let cd: ConstDecl = c.consts.get(cidx as u64);
+    let slot: Mut(ConstDecl) = c.consts.get_mut(cidx as u64);
+    slot.evaluated = true;
+    let sp: Span = ast.decl_spans.get(cd.decl_id as u64);
+    let d: Decl = ast.decls.get(cd.decl_id as u64);
+    match d {
+      Let(ld) => {
+        if is_type_expr_at(ast, text, c, ld.init, 0) == false {
+          let want: Option(TypeId) = Option(TypeId)::none();
+          if let Some(te) = ld.ty {
+            want = Option(TypeId)::some(resolve_type(ast, text, c, te, sp));
+          }
+          let init: HirExprId = check_expr_as(ast, text, c, ld.init, want);
+          let ity: TypeId = expr_ty(c, init);
+          let iht: HirType = HirModule::type_at(ref_of(c.hir), ity);
+          let is_agg: bool = match iht {
+            Struct(_) => true,
+            Array(_) => true,
+            _ => false,
+          };
+          let v: u64 = 0;
+          if is_agg == false {
+            let iex: HirExpr = HirModule::expr_at(ref_of(c.hir), init);
+            match iex.kind {
+              IntConst(iv) => { v = iv as u64; },
+              BoolConst(bv) => { v = if bv { 1 } else { 0 }; },
+              _ => { v = eval_hir_u64(ref_of(c.hir), init, ity, sp)!; },
+            };
+          } else {
+            ensure_type_laid_out(ast, text, c, ity);
+            let gname: Slice(u8) = Span::slice(ld.name, text);
+            let gidx: u32 = HirModule::add_global(mut_of(c.hir), HirGlobal { name: gname, size: type_size(c, ity) })!;
+            v = gidx as u64;
+          }
+          let out: Mut(ConstDecl) = c.consts.get_mut(cidx as u64);
+          out.ty = ity;
+          out.val = v;
+          out.evaluated = true;
+          out.is_global = is_agg;
+        }
+      },
+      _ => {
+        sema_note(c, "Unsupported");
+        fail_sema(c, SemaErrKind::Unsupported, sp);
+      },
+    };
+    let _spent: Scope = Scope::swap(mut_of(c.locals), reloc(saved));
+    Scope::deinit(mut_of(_spent));
+    c.cur_mod = saved_cm;
+  }
+};
+
+let eval_all_consts = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
+  !{ OomErr, SemaFail }
+{
+  for i in 0..c.consts.len() {
+    ensure_const(ast, text, c, i as u32);
+  };
+};
+
+let apply_uses_and_aliases = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
+  !{ OomErr, SemaFail }
+{
+  for ui in 0..c.decls.len() {
+    let ufd: FlatDecl = c.decls.get(ui);
+    let ud: Decl = ast.decls.get(ufd.id as u64);
+    if let Use(u) = ud {
+      let tsp: Span = ast.expr_spans.get(u.target.idx as u64);
+      let mod_opt: Option(u32) = resolve_module_expr(ast, text, c, u.target, tsp);
+      let has_mid: bool = false;
+      let midx: u32 = 0;
+      if let Some(mi) = mod_opt {
+        has_mid = true;
+        midx = mi;
+      }
+      if has_mid == false {
+        fail_sema(c, SemaErrKind::UnknownIdent, tsp);
+      } else {
+        if u.is_open {
+          open_module_into_globals(ast, c, midx)!;
+        }
+        if (u.is_open == false) and (u.names.len == 0) {
+          c.active_mods.push(ActiveMod { mi: midx, depth: 0 });
+        }
+        for nj in 0..(u.names.len as u64) {
+          let nsp: Span = ast.path_segs.get((u.names.start as u64) + nj);
+          let mem_name: Slice(u8) = Span::slice(nsp, text);
+          let mem_found: Option(SymEntry) = mod_lookup(c, midx, mem_name);
+          let mem_ok: bool = false;
+          if let Some(me) = mem_found {
+            let ek: SymKind = me.kind;
+            let have: Option(SymEntry) = Scope::lookup(ref_of(c.globals), mem_name);
+            let present: bool = match have { Some(_) => true, None => false };
+            if present == false {
+              Scope::define(mut_of(c.globals), mem_name, ek, nsp);
+            }
+            mem_ok = true;
+          }
+          if mem_ok == false {
+            fail_sema(c, SemaErrKind::UnknownIdent, nsp);
+          }
+        };
+      }
+    }
+  };
+};
+
+let check_expr_cb_wrap = func(ast: Ref(AstModule()), text: Slice(u8), raw_c: Mut(u8), eidx: u32, has_want: bool, want_idx: u32)
+  !{ OomErr, SemaFail } -> u32
+{
+  let want: Option(TypeId) = if has_want { Option(TypeId)::some(TypeId { idx: want_idx }) } else { Option(TypeId)::none() };
+  let h: HirExprId = check_expr_as(ast, text, ptr_cast(Mut(Ctx), raw_c), ExprId { idx: eidx }, want);
+  return h.idx;
+};
+
+let run = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
+  !{ OomErr, SemaFail }
+{
+  c.check_expr_cb = check_expr_cb_wrap;
+  seed_builtins(c, Span::empty(ast.src, 0));
+  flatten_decls(ast, text, c)!;
+  declare_modules_and_sigs(ast, text, c)!;
+  apply_uses_and_aliases(ast, text, c)!;
+  declare_structs(ast, text, c)!;
+  declare_enums(ast, text, c)!;
+  declare_effect_instances(ast, text, c)!;
+  declare_fns(ast, text, c)!;
+  check_bodies(ast, text, c)!;
+  eval_all_consts(ast, text, c)!;
+};
+
+pub let check_module_with_target_alloc = func(ast: Ref(AstModule()), text: Slice(u8), target_os: u64, alloc: AllocHandle.Self)
+  !{ OomErr, SemaFail } -> HirModule
+{
+  let c0: Ctx = new_ctx_with_alloc(text, alloc);
+  let c: Mut(Ctx) = mut_of(c0);
+  c.target_os = target_os;
+  let ok: bool = handle run(ast, text, c) with {
+    return(_) => true,
+    fail(e) => {
+      report_sema_err(c, e);
+      false
+    },
+  };
+  if (ok == false) or c.failed {
+    let err: SemaErr = c.first_err;
+    deinit_ctx(c);
+    perform SemaFail::fail(err);
+  }
+  let res: HirModule = HirModule::take(mut_of(c.hir));
+  deinit_ctx(c);
+  return reloc(res);
+};
+
+pub let check_module_with_target = func(ast: Ref(AstModule()), text: Slice(u8), target_os: u64)
+  !{ OomErr, SemaFail } -> HirModule
+{
+  return check_module_with_target_alloc(ast, text, target_os, UnifiedAlloc::new())!;
+};
+
+pub let check_module = func(ast: Ref(AstModule()), text: Slice(u8))
+  !{ OomErr, SemaFail } -> HirModule
+{
+  return check_module_with_target(ast, text, default_os())!;
+};

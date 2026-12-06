@@ -1,0 +1,960 @@
+let diag = import("std::diag");
+let io = import("std::io");
+let os = import("std::os");
+let fs = import("std::fs");
+let str = import("std::str");
+use import("std::collections")::{ Vec };
+use import("std::io")::{ Sink, SliceCursor, StdoutSink };
+use import("std::mem")::{ UnifiedAlloc, AllocHandle, ChunkArena, OomErr, allocator };
+use import("frontend::syntax::span")::{ SourceId };
+use import("frontend::syntax::raw_ast")::{ RawAst, SyntaxFail };
+use import("frontend::syntax::reader")::{ read };
+use import("frontend::expand::env")::{ SyntaxEnv };
+use import("frontend::expand::sugar")::{ ExpandFail };
+use import("frontend::expand::expand")::{ expand };
+use import("frontend::ast::model")::{ AstModule };
+use import("frontend::ast::parser")::{ parse, ParseFail, ParseErr };
+use import("frontend::sema::hir")::{ HirModule, SemaFail, SemaErr, SemaErrKind };
+use import("frontend::sema::target")::{ default_os, OS_PORTABLE_C99 };
+use import("frontend::sema::checker")::{ check_module, check_module_with_target, check_module_with_target_alloc };
+use import("frontend::lower::emit")::{ lower_module, lower_module_with_pool, lower_module_with_prefix, LowerFail, lower_err_kind, lower_err_pos };
+use import("kernel::ir::model")::{ IrModule, Proc };
+use import("kernel::ir::verify")::{ verify_module, VerifyErr, verify_err_kind };
+use import("kernel::ir::opt")::{ optimize_module_with_opts, optimize_module_with_pool };
+let pool = import("std::pool");
+let exec = import("std::execution");
+let sync = import("std::sync");
+let thread = import("std::thread");
+use import("kernel::vm::trap")::{ VmTrap };
+use import("kernel::vm::engine")::{ SliceOutcome };
+use import("kernel::vm::sched")::{ Limits, Sched };
+let c99 = import("kernel::backend::c99");
+let x64 = import("kernel::backend::x64");
+let cli = import("std::cli");
+let trace = import("std::trace");
+let loader = import("driver::loader");
+let depgraph = import("driver::depgraph");
+let meta = import("driver::meta");
+let syntax_macros = import("driver::syntax_macros");
+use import("driver::macros")::{ expand_with_macros };
+
+pub context out_fp: Mut(u8) = null_ref(Mut(u8));
+
+let FileSink: Sink = module {
+  pub let write = func(s: Slice(u8)) @{ out_fp } -> () {
+    if is_null(out_fp) == false {
+      if s.len > 0 {
+        let _w: u64 = os::c_fwrite(s.ptr, 1, s.len, out_fp) as u64;
+      }
+    }
+  };
+};
+
+pub {
+  let RunResult = struct {
+    ok: bool,
+    stage: u64,
+    value: u64
+  };
+};
+
+let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Mut(pool::ThreadPool)) !{ OomErr, VerifyErr } -> u64 {
+  if cli::has_flag("--skip-verify") == false {
+    let tv0: u64 = trace::span_begin();
+    verify_module(ir);
+    trace::span_end("verify", "compiler", tv0, 0);
+  };
+  let to0: u64 = trace::span_begin();
+  if use_pool {
+    optimize_module_with_pool(ir, entry, cli::has_flag("--opt"), p);
+  } else {
+    optimize_module_with_opts(ir, entry, cli::has_flag("--opt"));
+  }
+  trace::span_end("opt", "compiler", to0, 0);
+  return 0;
+};
+
+let run_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Mut(pool::ThreadPool)) -> u64 {
+  return handle do_verify_opt(ir, entry, use_pool, p) with {
+    return(v) => v,
+    oom(_) => 1,
+    fail(vf) => {
+      let vp: Ref(Proc) = ir.procs.get_ref(vf.proc_id);
+      diag::emit_msg("verify", verify_err_kind(vf.err));
+      diag::emit_msg("verify", vp.name);
+      diag::emit_msg_u64("verify", "pc", vf.pc);
+      100 + vf.pc
+    }
+  };
+};
+
+let do_sched = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut(RunResult)) !{ OomErr, VmTrap } -> u64 {
+  let limits: Limits = Limits {
+    fuel_slice: 100000,
+    max_call_depth: 64,
+    stack_cap: 65536,
+    heap_cap: 131072
+  };
+  let empty_args: Slice(u64) = make_slice(Slice(u64), null_ref(Ref(u64)), 0);
+  let out: SliceOutcome = Sched::apply(ir, deref(entry), empty_args, limits);
+  match out {
+    Done(val) => {
+      deref(res_out) = RunResult { ok: true, stage: 0, value: val };
+    },
+    FuelSlice => {
+      diag::emit_msg("vm", "FuelSlice exhausted");
+      deref(res_out) = RunResult { ok: false, stage: 7, value: 1 };
+    },
+    Blocked(_) => {
+      diag::emit_msg("vm", "Blocked (no entry or waiting on endpoint)");
+      deref(res_out) = RunResult { ok: false, stage: 7, value: 2 };
+    },
+    Trapped(tr) => {
+      diag::emit_msg("vm", "Trapped");
+      deref(res_out) = RunResult { ok: false, stage: 7, value: tr.pc };
+    }
+  };
+  return 0;
+};
+
+let run_sched_only = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut(RunResult)) -> u64 {
+  return handle do_sched(ir, entry, res_out) with {
+    return(v) => v,
+    oom(_) => 99,
+    fail(tr) => {
+      deref(res_out) = RunResult { ok: false, stage: 8, value: tr.pc };
+      100 + tr.pc
+    }
+  };
+};
+
+let run_after_lower = func(hir: Mut(HirModule), text: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), ir_out: Mut(IrModule), res_out: Mut(RunResult), use_pool: bool, p: Mut(pool::ThreadPool)) -> bool {
+  let tl0: u64 = trace::span_begin();
+  let ok: bool = handle lower_module_with_prefix(hir, mod_prefix, use_pool, p) with {
+    return(ir) => {
+      trace::span_end("lower", "compiler", tl0, 0);
+      deref(ir_out) = reloc(ir);
+      true
+    },
+    oom(_) => {
+      trace::span_end("lower", "compiler", tl0, 0);
+      diag::emit_msg("lower", "Out of memory during lowering");
+      deref(res_out) = RunResult { ok: false, stage: 5, value: 1 };
+      false
+    },
+    fail(e) => {
+      trace::span_end("lower", "compiler", tl0, 0);
+      diag::emit_span("lower", lower_err_kind(e), text, lower_err_pos(e));
+      deref(res_out) = RunResult { ok: false, stage: 5, value: 2 };
+      false
+    }
+  };
+  HirModule::deinit(hir);
+  return ok;
+};
+
+let sema_err_code = func(e: SemaErr) -> u64 {
+  let base: u64 = match e.kind {
+    UnknownIdent => 10000,
+    TypeMismatch => 20000,
+    ArityMismatch => 30000,
+    UnknownField => 40000,
+    UnhandledEffect => 50000,
+    DuplicateSym => 60000,
+    Unsupported => 70000,
+    ComptimeTrap => 80000,
+    BadLoopBreak => 90000,
+    MissingWitness => 100000,
+    AmbiguousWitness => 110000
+  };
+  return base + (e.span.start as u64);
+};
+
+let run_sema_stage = func(ast: Mut(AstModule()), text: Slice(u8), target_os: u64, sema_al: AllocHandle.Self, hir_out: Mut(HirModule), res_out: Mut(RunResult)) -> bool {
+  let sm0: u64 = trace::span_begin();
+  let ok: bool = handle check_module_with_target_alloc(ast, text, target_os, sema_al) with {
+    return(hir) => {
+      trace::span_end("sema", "compiler", sm0, 0);
+      if hir.failed {
+        HirModule::deinit(mut_of(hir));
+        deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
+        false
+      } else {
+        deref(hir_out) = reloc(hir);
+        true
+      }
+    },
+    oom(_) => {
+      trace::span_end("sema", "compiler", sm0, 0);
+      diag::emit_msg("sema", "Out of memory during semantic analysis");
+      deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
+      false
+    },
+    fail(e) => {
+      trace::span_end("sema", "compiler", sm0, 0);
+      let code: u64 = sema_err_code(e);
+      if code == 99999 {
+        diag::emit_msg("sema", "Unknown or unmapped SemaErr variant");
+      }
+      deref(res_out) = RunResult { ok: false, stage: 4, value: code };
+      false
+    }
+  };
+  AstModule()::deinit(ast);
+  return ok;
+};
+
+let parse_err_pos = func(e: ParseErr) -> u64 {
+  return match e {
+    UnexpectedToken(sp) => sp.start as u64,
+    UnexpectedEof(sp) => sp.start as u64,
+    ExpectedIdent(sp) => sp.start as u64,
+    ExpectedPunct(sp) => sp.start as u64,
+    InvalidExpr(sp) => sp.start as u64,
+    _ => 99999
+  };
+};
+
+let run_parse_stage = func(expanded: Mut(RawAst()), text: Slice(u8), al: AllocHandle.Self, ast_out: Mut(AstModule()), res_out: Mut(RunResult)) -> bool {
+  let tp0: u64 = trace::span_begin();
+  let ok: bool = handle parse(expanded, text, al) with {
+    return(ast) => {
+      trace::span_end("parse", "compiler", tp0, 0);
+      deref(ast_out) = reloc(ast);
+      true
+    },
+    oom(_) => {
+      trace::span_end("parse", "compiler", tp0, 0);
+      diag::emit_msg("parse", "Out of memory during parsing");
+      deref(res_out) = RunResult { ok: false, stage: 3, value: 1 };
+      false
+    },
+    fail(e) => {
+      trace::span_end("parse", "compiler", tp0, 0);
+      deref(res_out) = RunResult { ok: false, stage: 3, value: parse_err_pos(e) };
+      false
+    }
+  };
+  RawAst()::deinit(expanded);
+  return ok;
+};
+
+let run_expand_body = func(raw: Ref(RawAst()), text: Slice(u8), al: AllocHandle.Self) !{ OomErr, SyntaxFail, ExpandFail } -> RawAst() {
+  let _senv: SyntaxEnv = SyntaxEnv::new();
+  return expand_with_macros(raw, text, al);
+};
+
+let run_expand_stage = func(raw: Mut(RawAst()), text: Slice(u8), al: AllocHandle.Self, exp_out: Mut(RawAst()), res_out: Mut(RunResult)) -> bool {
+  let te0: u64 = trace::span_begin();
+  let ok: bool = handle run_expand_body(raw, text, al) with {
+    return(expanded) => {
+      trace::span_end("expand", "compiler", te0, 0);
+      deref(exp_out) = reloc(expanded);
+      true
+    },
+    oom(_) => {
+      trace::span_end("expand", "compiler", te0, 0);
+      diag::emit_msg("expand", "Out of memory during macro expansion");
+      deref(res_out) = RunResult { ok: false, stage: 2, value: 1 };
+      false
+    },
+    fail(_) => {
+      trace::span_end("expand", "compiler", te0, 0);
+      deref(res_out) = RunResult { ok: false, stage: 2, value: 2 };
+      false
+    }
+  };
+  RawAst()::deinit(raw);
+  return ok;
+};
+
+let compile_unit_to_ir = func(
+  effective: Slice(u8),
+  entry: Slice(u8),
+  mod_prefix: Slice(u8),
+  dep_specs: Ref(Vec(Slice(u8))),
+  target_os: u64,
+  ir_out: Mut(IrModule),
+  res_out: Mut(RunResult),
+  lmeta_out: Mut(Vec(u8)),
+  want_lmeta: bool,
+  allow_inner_pool: bool
+) !{ OomErr } -> bool {
+  let tm: u64 = trace::span_begin();
+  let rewritten: Slice(u8) = "";
+  let rw_ok: bool = handle syntax_macros::rewrite(effective) with {
+    return(s) => {
+      rewritten = s;
+      true
+    },
+    oom(_) => {
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 1 };
+      false
+    },
+    fail(_) => {
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 2 };
+      false
+    }
+  };
+  trace::span_end("syntax_macros", "compiler", tm, 0);
+  if rw_ok == false {
+    return false;
+  }
+  let src: SourceId = SourceId { idx: 0 };
+  let cur: SliceCursor = SliceCursor::new(rewritten);
+  let raw_arena: ChunkArena = ChunkArena::new();
+  let raw_al: AllocHandle.Self = ChunkArena::allocator(mut_of(raw_arena));
+  let td: u64 = trace::span_begin();
+  let raw: RawAst() = RawAst()::empty(src, raw_al);
+  let rd_ok: bool = handle read(src, mut_of(cur), raw_al) with {
+    return(r) => {
+      raw = reloc(r);
+      true
+    },
+    oom(_) => {
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 1 };
+      false
+    },
+    fail(_) => {
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 2 };
+      false
+    }
+  };
+  trace::span_end("read", "compiler", td, 0);
+  if rd_ok == false {
+    RawAst()::deinit(mut_of(raw));
+    ChunkArena::drop(mut_of(raw_arena));
+    return false;
+  }
+  let expanded: RawAst() = RawAst()::empty(src, raw_al);
+  if run_expand_stage(mut_of(raw), rewritten, raw_al, mut_of(expanded), res_out) == false {
+    ChunkArena::drop(mut_of(raw_arena));
+    return false;
+  }
+  let ast_arena: ChunkArena = ChunkArena::new();
+  let ast_al: AllocHandle.Self = ChunkArena::allocator(mut_of(ast_arena));
+  let ast: AstModule() = AstModule()::with_alloc(src, ast_al);
+  if run_parse_stage(mut_of(expanded), rewritten, ast_al, mut_of(ast), res_out) == false {
+    ChunkArena::drop(mut_of(raw_arena));
+    ChunkArena::drop(mut_of(ast_arena));
+    return false;
+  }
+  ChunkArena::drop(mut_of(raw_arena));
+  if want_lmeta {
+    meta::emit_lmeta(ref_of(ast), rewritten, mod_prefix, dep_specs, lmeta_out);
+  }
+  let sema_arena: ChunkArena = ChunkArena::new();
+  let sema_al: AllocHandle.Self = ChunkArena::allocator(mut_of(sema_arena));
+  let hir: HirModule = HirModule::with_alloc(sema_al);
+  if run_sema_stage(mut_of(ast), rewritten, target_os, sema_al, mut_of(hir), res_out) == false {
+    ChunkArena::drop(mut_of(ast_arena));
+    ChunkArena::drop(mut_of(sema_arena));
+    return false;
+  }
+  ChunkArena::drop(mut_of(ast_arena));
+  let use_pool: bool = false;
+  if allow_inner_pool and (is_portable_c99() == false) {
+    if hir.fn_count() >= (128 as u32) {
+      use_pool = true;
+    }
+  }
+  let shared_p: Mut(pool::ThreadPool) = if use_pool {
+    pool::pool_new(os::cpu_count(), 32)
+  } else {
+    ptr_cast(Mut(pool::ThreadPool), 0)
+  };
+  if run_after_lower(mut_of(hir), rewritten, entry, mod_prefix, ir_out, res_out, use_pool, shared_p) == false {
+    ChunkArena::drop(mut_of(sema_arena));
+    if use_pool {
+      pool::pool_shutdown(shared_p);
+    }
+    return false;
+  }
+  ChunkArena::drop(mut_of(sema_arena));
+  let vrc: u64 = run_verify_opt(ir_out, entry, use_pool, shared_p);
+  if use_pool {
+    pool::pool_shutdown(shared_p);
+  }
+  if vrc != 0 {
+    deref(res_out) = RunResult { ok: false, stage: 6, value: vrc };
+    return false;
+  }
+  return true;
+};
+
+pub let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: u64, ir_out: Mut(IrModule), res_out: Mut(RunResult)) !{ OomErr } -> bool {
+  let effective: Slice(u8) = text;
+  let load_ok: bool = true;
+  if loader::has_import(text) {
+    let tl: u64 = trace::span_begin();
+    load_ok = loader::bundle_to_slice(text, mut_of(effective));
+    trace::span_end("loader", "compiler", tl, 0);
+  }
+  if load_ok == false {
+    diag::emit_msg("loader", "Failed to load or bundle import");
+    deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
+    return false;
+  }
+  let dummy_specs: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let dummy_meta: Vec(u8) = Vec(u8)::new();
+  let ok: bool = compile_unit_to_ir(effective, entry, "", ref_of(dummy_specs), target_os, ir_out, res_out, mut_of(dummy_meta), false, true);
+  dummy_specs.deinit();
+  dummy_meta.deinit();
+  return ok;
+};
+
+let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+  let portable: bool = (target_os == OS_PORTABLE_C99());
+  if out_path.len > 0 {
+    let fp: Mut(u8) = os::open_file(out_path, "wb");
+    if is_null(fp) {
+      diag::emit_msg("c99", "Failed to open output file");
+      return false;
+    }
+    let ce0: u64 = trace::span_begin();
+    let ok: bool = @{ out_fp: fp } {
+      handle c99::emit_module_for_target(ir, entry, portable) ?{ out: FileSink } with {
+        return(v) => {
+          trace::span_end("c99_emit", "compiler", ce0, 0);
+          v
+        },
+        oom(_) => {
+          trace::span_end("c99_emit", "compiler", ce0, 0);
+          diag::emit_msg("c99", "Out of memory during C99 emission");
+          false
+        }
+      }
+    };
+    let _cl: c_int = os::c_fclose(fp);
+    return ok;
+  }
+  let cs0: u64 = trace::span_begin();
+  return handle c99::emit_module_for_target(ir, entry, portable) ?{ out: StdoutSink } with {
+    return(v) => {
+      trace::span_end("c99_emit", "compiler", cs0, 0);
+      v
+    },
+    oom(_) => {
+      trace::span_end("c99_emit", "compiler", cs0, 0);
+      diag::emit_msg("c99", "Out of memory during C99 emission");
+      false
+    }
+  };
+};
+
+pub {
+  let run_vm = func(text: Slice(u8), entry: Slice(u8)) -> RunResult {
+    let ir: IrModule = IrModule::new();
+    let res: RunResult = RunResult { ok: false, stage: 6, value: 0 };
+    let compiled: bool = handle compile_to_ir(text, entry, default_os(), mut_of(ir), mut_of(res)) with {
+      return(v) => v,
+      oom(_) => {
+        res = RunResult { ok: false, stage: 1, value: 1 };
+        false
+      }
+    };
+    if compiled {
+      let rc: u64 = run_sched_only(ref_of(ir), ref_of(entry), mut_of(res));
+      if rc != 0 {
+        res = RunResult { ok: false, stage: 7, value: rc };
+      }
+    }
+    // IrModule::deinit(mut_of(ir));
+    return res;
+  };
+
+  let write_link_libs = func(ir: Ref(IrModule), links_path: Slice(u8)) !{ OomErr } -> bool {
+    if links_path.len == 0 {
+      return true;
+    }
+    let buf: Vec(u8) = Vec(u8)::new();
+    for i in 0..deref(ir).link_libs.len() {
+      let lib: Slice(u8) = deref(ir).link_libs.get(i);
+      for j in 0..lib.len {
+        buf.push(lib[j]);
+      };
+      buf.push(10);
+    };
+    let ok: bool = fs::write_bytes(links_path, buf.as_slice());
+    buf.deinit();
+    return ok;
+  };
+
+  let emit_c99_with_links = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: u64) -> bool {
+    let ir: IrModule = IrModule::new();
+    let res: RunResult = RunResult { ok: false, stage: 6, value: 0 };
+    let ok: bool = false;
+    let compiled: bool = handle compile_to_ir(text, entry, target_os, mut_of(ir), mut_of(res)) with {
+      return(v) => v,
+      oom(_) => false
+    };
+    if compiled {
+      ok = emit_c99_with_target(ref_of(ir), entry, out_path, target_os);
+      if ok {
+        ok = handle write_link_libs(ref_of(ir), links_path) with {
+          return(v) => v,
+          oom(_) => false
+        };
+      }
+    }
+    // IrModule::deinit(mut_of(ir));
+    return ok;
+  };
+
+  let emit_c99_with_opts = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+    return emit_c99_with_links(text, entry, out_path, "", target_os);
+  };
+
+  let emit_c99_stdout = func(text: Slice(u8), entry: Slice(u8)) -> bool {
+    return emit_c99_with_opts(text, entry, "", default_os());
+  };
+
+  let emit_x64_obj = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: u64) -> bool {
+    let ir: IrModule = IrModule::new();
+    let res: RunResult = RunResult { ok: false, stage: 6, value: 0 };
+    let compiled: bool = handle compile_to_ir(text, entry, target_os, mut_of(ir), mut_of(res)) with {
+      return(v) => v,
+      oom(_) => false
+    };
+    if compiled == false { return false; }
+    if out_path.len == 0 { return false; }
+    let fp: Mut(u8) = os::open_file(out_path, "wb");
+    if is_null(fp) { return false; }
+    let x0: u64 = trace::span_begin();
+    let ok: bool = @{ out_fp: fp } {
+      handle x64::emit_coff_obj(ref_of(ir), entry) ?{ out: FileSink } with {
+        return(v) => {
+          trace::span_end("x64_emit", "compiler", x0, 0);
+          v
+        },
+        oom(_) => {
+          trace::span_end("x64_emit", "compiler", x0, 0);
+          false
+        }
+      }
+    };
+    let _cl: c_int = os::c_fclose(fp);
+    return ok;
+  };
+
+  let push_str_bytes = func(dst: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+    for i in 0..s.len {
+      dst.push(s[i]);
+    };
+  };
+
+  let clone_sl = func(s: Slice(u8)) !{ OomErr } -> Slice(u8) {
+    if s.len == 0 { return ""; }
+    let ms: MutSlice(u8) = os::alloc_slice(s.len);
+    for i in 0..s.len {
+      ms[i] = s[i];
+    };
+    return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), ms.len);
+  };
+
+  let emit_ir_x64_file = func(ir: Ref(IrModule), entry: Slice(u8), out_path: Slice(u8)) -> bool {
+    if out_path.len == 0 { return false; }
+    let fp: Mut(u8) = os::open_file(out_path, "wb");
+    if is_null(fp) { return false; }
+    let x0: u64 = trace::span_begin();
+    let ok: bool = @{ out_fp: fp } {
+      handle x64::emit_coff_obj(ir, entry) ?{ out: FileSink } with {
+        return(v) => {
+          trace::span_end("x64_emit", "compiler", x0, 0);
+          v
+        },
+        oom(_) => {
+          trace::span_end("x64_emit", "compiler", x0, 0);
+          false
+        }
+      }
+    };
+    let _cl: c_int = os::c_fclose(fp);
+    return ok;
+  };
+
+  let IncWaveCtx = struct {
+    graph: Ref(depgraph::DepGraph),
+    miss_indices: Ref(Vec(u64)),
+    dep_specs: Ref(Vec(Slice(u8))),
+    dep_metas: Mut(Vec(Slice(u8))),
+    meta_hashes: Mut(Vec(u64)),
+    obj_paths: Ref(Vec(Slice(u8))),
+    lmeta_paths: Ref(Vec(Slice(u8))),
+    node_ok: Mut(Vec(bool)),
+    entry: Slice(u8),
+    target_os: u64,
+    use_x64: bool,
+    emit_lock: Mut(sync::SpinLock),
+    in_flight: Mut(sync::AtomicU64)
+  };
+
+  let inc_compile_one_inner = func(ni: u64, ctx: Mut(IncWaveCtx)) !{ OomErr } -> bool {
+    let g: Ref(depgraph::DepGraph) = ctx.graph;
+    let n: u64 = deref(g).nodes.len();
+    let node: Ref(depgraph::DepNode) = deref(g).nodes.get_ref(ni);
+    let is_root: bool = (ni + 1) == n;
+    let node_entry: Slice(u8) = if is_root { ctx.entry } else { "" };
+    let unit_src: Slice(u8) = "";
+    if meta::bundle_with_lmeta_cache(node.src, ctx.dep_specs, ptr_cast(Ref(Vec(Slice(u8))), ctx.dep_metas), mut_of(unit_src)) == false {
+      sync::spin_lock(ctx.emit_lock);
+      diag::emit_msg("meta", "Failed to bundle module with .lmeta cache");
+      sync::spin_unlock(ctx.emit_lock);
+      return false;
+    }
+    let ir: IrModule = IrModule::new();
+    let res: RunResult = RunResult { ok: false, stage: 6, value: 0 };
+    let lmeta_out: Vec(u8) = Vec(u8)::new();
+    let allow_in: bool = sync::atomic_u64_load(ctx.in_flight, sync.MemOrder.Acquire as u64) <= 2;
+    let c_ok: bool = compile_unit_to_ir(unit_src, node_entry, node.mangled_prefix, ctx.dep_specs, ctx.target_os, mut_of(ir), mut_of(res), mut_of(lmeta_out), is_root == false, allow_in);
+    let mod_ok: bool = false;
+    if c_ok {
+      let obj_p: Slice(u8) = ctx.obj_paths.get(ni);
+      sync::spin_lock(ctx.emit_lock);
+      io::print("[compiling] ");
+      io::println(node.path);
+      sync::spin_unlock(ctx.emit_lock);
+      let emit_ok: bool = if ctx.use_x64 {
+        emit_ir_x64_file(ref_of(ir), node_entry, obj_p)
+      } else {
+        emit_c99_with_target(ref_of(ir), node_entry, obj_p, ctx.target_os)
+      };
+      if emit_ok {
+        if is_root == false {
+          let lmeta_sl: Slice(u8) = clone_sl(lmeta_out.as_slice());
+          let _wr: bool = fs::write_bytes(ctx.lmeta_paths.get(ni), lmeta_sl);
+          ctx.dep_metas.set(ni, lmeta_sl);
+          ctx.meta_hashes.set(ni, depgraph::fnv1a64(lmeta_sl));
+        }
+        mod_ok = true;
+      }
+    }
+    lmeta_out.deinit();
+    IrModule::deinit(mut_of(ir));
+    if unit_src.len > 0 {
+      os::free_bytes(ptr_cast(u64, unit_src.ptr));
+    }
+    return mod_ok;
+  };
+
+  let inc_compile_one = func(ni: u64, ctx: Mut(IncWaveCtx)) {
+    let ok_u: bool = handle inc_compile_one_inner(ni, ctx) with {
+      return(v) => v,
+      oom(_) => false
+    };
+    ctx.node_ok.set(ni, ok_u);
+  };
+
+  let inc_wave_work = func(idx: u64, raw_ctx: Mut(u8)) {
+    let ctx: Mut(IncWaveCtx) = ptr_cast(Mut(IncWaveCtx), raw_ctx);
+    let ni: u64 = ctx.miss_indices.get(idx);
+    inc_compile_one(ni, ctx);
+  };
+
+  let run_wave_with = func(wctx: Mut(IncWaveCtx), count: u64, sched: Mut(Sc::Self)) ?{ Sc: exec::Scheduler } !{ OomErr } {
+    exec::bulk(sched, count, ptr_cast(Mut(u8), wctx), inc_wave_work);
+  };
+
+  comptime if is_portable_c99() {
+    let inc_can_parallel = func() -> bool { return false; };
+    let make_inc_pool = func(_qcap: u64) -> Mut(pool::ThreadPool) {
+      return ptr_cast(Mut(pool::ThreadPool), 0);
+    };
+    let run_wave_parallel = func(wctx: Mut(IncWaveCtx), count: u64, _p: Mut(pool::ThreadPool)) !{ OomErr } {
+      let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
+      run_wave_with(wctx, count, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    };
+  } else {
+    let inc_can_parallel = func() -> bool { return true; };
+    let make_inc_pool = func(qcap: u64) -> Mut(pool::ThreadPool) {
+      return pool::pool_new(os::cpu_count(), qcap);
+    };
+    let run_wave_parallel = func(wctx: Mut(IncWaveCtx), count: u64, p: Mut(pool::ThreadPool)) !{ OomErr } {
+      let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+      run_wave_with(wctx, count, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+    };
+  }
+
+  let DagCtx = struct {
+    wctx: Mut(IncWaveCtx),
+    cache_dir: Slice(u8),
+    rem_deps: Mut(u64),
+    dependents: Ref(Vec(Vec(u64))),
+    pool: Mut(pool::ThreadPool),
+    use_p: bool,
+    pending: Mut(sync::AtomicU64),
+    any_fail: Mut(sync::AtomicU64),
+    tasks: u64
+  };
+
+  let DagTask = struct {
+    ni: u64,
+    dctx: Mut(DagCtx)
+  };
+
+  let dag_run_node_inner = func(raw_task: Mut(u8)) !{ OomErr } -> u64 {
+    let t: Mut(DagTask) = ptr_cast(Mut(DagTask), raw_task);
+    let ni: u64 = t.ni;
+    let dctx: Mut(DagCtx) = t.dctx;
+    let wctx: Mut(IncWaveCtx) = dctx.wctx;
+    let g: Ref(depgraph::DepGraph) = wctx.graph;
+    let n: u64 = deref(g).nodes.len();
+    let node: Ref(depgraph::DepNode) = deref(g).nodes.get_ref(ni);
+    let is_root: bool = (ni + 1) == n;
+    let node_entry: Slice(u8) = if is_root { wctx.entry } else { "" };
+
+    let kh: u64 = node.src_hash;
+    kh = kh ^ (wctx.target_os * 2654435761);
+    kh = kh ^ (if wctx.use_x64 { 918273645 } else { 123456789 });
+    kh = depgraph::fnv1a64_mix(kh, node_entry);
+    for di2 in 0..node.dep_indices.len() {
+      let didx: u64 = node.dep_indices.get(di2);
+      kh = kh ^ (wctx.meta_hashes.get(didx) * 11400714819323198485);
+    };
+
+    let base_buf: Vec(u8) = Vec(u8)::new();
+    push_str_bytes(mut_of(base_buf), dctx.cache_dir);
+    push_str_bytes(mut_of(base_buf), "/");
+    push_str_bytes(mut_of(base_buf), node.mangled_prefix);
+    push_str_bytes(mut_of(base_buf), "_");
+    depgraph::u64_to_hex(kh, mut_of(base_buf));
+
+    let lmeta_buf_p: Vec(u8) = Vec(u8)::new();
+    push_str_bytes(mut_of(lmeta_buf_p), base_buf.as_slice());
+    push_str_bytes(mut_of(lmeta_buf_p), ".lmeta");
+    let lmeta_path: Slice(u8) = clone_sl(lmeta_buf_p.as_slice());
+    lmeta_buf_p.deinit();
+
+    let obj_buf_p: Vec(u8) = Vec(u8)::new();
+    push_str_bytes(mut_of(obj_buf_p), base_buf.as_slice());
+    push_str_bytes(mut_of(obj_buf_p), if wctx.use_x64 { ".obj" } else { ".c" });
+    let obj_path: Slice(u8) = clone_sl(obj_buf_p.as_slice());
+    obj_buf_p.deinit();
+    base_buf.deinit();
+
+    wctx.lmeta_paths.set(ni, lmeta_path);
+    wctx.obj_paths.set(ni, obj_path);
+
+    let hit: bool = fs::exists(obj_path) and (is_root or fs::exists(lmeta_path));
+    if hit {
+      sync::spin_lock(wctx.emit_lock);
+      io::print("[cache hit] ");
+      io::println(node.path);
+      sync::spin_unlock(wctx.emit_lock);
+      if is_root == false {
+        let m_opt: cli::OptSlice.Opt = fs::read_bytes(lmeta_path);
+        let m_sl: Slice(u8) = cli::OptSlice.unwrap_or(m_opt, "");
+        wctx.dep_metas.set(ni, m_sl);
+        wctx.meta_hashes.set(ni, depgraph::fnv1a64(m_sl));
+      }
+      wctx.node_ok.set(ni, true);
+    } else {
+      inc_compile_one(ni, wctx);
+    }
+
+    if wctx.node_ok.get(ni) == false {
+      sync::atomic_u64_store(dctx.any_fail, 1, sync.MemOrder.Release as u64);
+    } else if sync::atomic_u64_load(dctx.any_fail, sync.MemOrder.Acquire as u64) == 0 {
+      let deps_of_ni: Ref(Vec(u64)) = deref(dctx.dependents).get_ref(ni);
+      let dj: u64 = 0;
+      let neg1: u64 = 0 - 1;
+      while dj < deps_of_ni.len() {
+        let child: u64 = deps_of_ni.get(dj);
+        let rslot: Mut(sync::AtomicU64) = ptr_cast(Mut(sync::AtomicU64), (dctx.rem_deps as u64) + (child * 8));
+        let prev_rem: u64 = sync::atomic_u64_add(rslot, neg1, sync.MemOrder.AcqRel as u64);
+        if prev_rem == 1 {
+          sync::atomic_u64_add(dctx.pending, 1, sync.MemOrder.AcqRel as u64);
+          let ctask_ptr: Mut(u8) = ptr_cast(Mut(u8), dctx.tasks + (child * size_of(DagTask)));
+          if dctx.use_p {
+            let _sub: bool = pool::pool_submit(dctx.pool, dag_run_node, ctask_ptr);
+          } else {
+            let _r0: u64 = dag_run_node(ctask_ptr);
+          }
+        }
+        dj = dj + 1;
+      };
+    }
+
+    let neg1_p: u64 = 0 - 1;
+    sync::atomic_u64_add(dctx.pending, neg1_p, sync.MemOrder.AcqRel as u64);
+    return 0;
+  };
+
+  let dag_run_node = func(raw_task: Mut(u8)) -> u64 {
+    return handle dag_run_node_inner(raw_task) with {
+      return(v) => v,
+      oom(_) => 0
+    };
+  };
+
+  let compile_incremental = func(
+    root_path: Slice(u8),
+    root_src: Slice(u8),
+    entry: Slice(u8),
+    out_exe: Slice(u8),
+    cache_dir: Slice(u8),
+    target_os: u64,
+    use_x64: bool
+  ) !{ OomErr } -> bool {
+    let graph: depgraph::DepGraph = depgraph::DepGraph { nodes: Vec(depgraph::DepNode)::new() };
+    if depgraph::build_dep_graph(root_path, root_src, mut_of(graph)) == false {
+      diag::emit_msg("depgraph", "Failed to build module dependency graph (missing import or cycle)");
+      return false;
+    }
+    depgraph::ensure_cache_dir(cache_dir);
+    let n: u64 = graph.nodes.len();
+    let dep_specs: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let dep_metas: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let meta_hashes: Vec(u64) = Vec(u64)::new();
+    let obj_paths: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let lmeta_paths: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let node_ok: Vec(bool) = Vec(bool)::new();
+    let dependents: Vec(Vec(u64)) = Vec(Vec(u64))::new();
+    let rem_deps_raw: u64 = os::alloc_bytes(if n == 0 { 8 } else { n * 8 });
+    let rem_deps: Mut(u64) = ptr_cast(Mut(u64), rem_deps_raw);
+
+    let ni: u64 = 0;
+    while ni < n {
+      let node: Ref(depgraph::DepNode) = graph.nodes.get_ref(ni);
+      deref(ptr_cast(Mut(u64), rem_deps_raw + (ni * 8))) = node.dep_indices.len();
+      dep_specs.push(node.spec);
+      dep_metas.push("");
+      meta_hashes.push(0);
+      obj_paths.push("");
+      lmeta_paths.push("");
+      node_ok.push(false);
+      dependents.push(Vec(u64)::new());
+      ni = ni + 1;
+    };
+
+    for ni2 in 0..n {
+      let node2: Ref(depgraph::DepNode) = graph.nodes.get_ref(ni2);
+      for di in 0..node2.dep_indices.len() {
+        let dep_i: u64 = node2.dep_indices.get(di);
+        dependents.get_mut(dep_i).push(ni2);
+      };
+    };
+
+    let emit_lock: sync::SpinLock = sync::spin_new();
+    let use_p: bool = inc_can_parallel() and (n >= 4);
+    let p: Mut(pool::ThreadPool) = if use_p { make_inc_pool(n + 16) } else { ptr_cast(Mut(pool::ThreadPool), 0) };
+    let dummy_miss: Vec(u64) = Vec(u64)::new();
+    let pending_cell: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let fail_cell: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let wctx: IncWaveCtx = IncWaveCtx {
+      graph: ref_of(graph),
+      miss_indices: ref_of(dummy_miss),
+      dep_specs: ref_of(dep_specs),
+      dep_metas: mut_of(dep_metas),
+      meta_hashes: mut_of(meta_hashes),
+      obj_paths: ref_of(obj_paths),
+      lmeta_paths: ref_of(lmeta_paths),
+      node_ok: mut_of(node_ok),
+      entry: entry,
+      target_os: target_os,
+      use_x64: use_x64,
+      emit_lock: mut_of(emit_lock),
+      in_flight: mut_of(pending_cell)
+    };
+    let tasks_raw: u64 = os::alloc_bytes(if n == 0 { 8 } else { n * size_of(DagTask) });
+    let dctx: DagCtx = DagCtx {
+      wctx: mut_of(wctx),
+      cache_dir: cache_dir,
+      rem_deps: rem_deps,
+      dependents: ref_of(dependents),
+      pool: p,
+      use_p: use_p,
+      pending: mut_of(pending_cell),
+      any_fail: mut_of(fail_cell),
+      tasks: tasks_raw
+    };
+
+    for ti in 0..n {
+      let tptr: Mut(DagTask) = ptr_cast(Mut(DagTask), tasks_raw + (ti * size_of(DagTask)));
+      deref(tptr) = DagTask { ni: ti, dctx: mut_of(dctx) };
+    };
+
+    for li in 0..n {
+      if deref(ptr_cast(Ref(u64), rem_deps_raw + (li * 8))) == 0 {
+        sync::atomic_u64_add(mut_of(pending_cell), 1, sync.MemOrder.AcqRel as u64);
+        let ltask_ptr: Mut(u8) = ptr_cast(Mut(u8), tasks_raw + (li * size_of(DagTask)));
+        if use_p {
+          let _s0: bool = pool::pool_submit(p, dag_run_node, ltask_ptr);
+        } else {
+          let _r1: u64 = dag_run_node(ltask_ptr);
+        }
+      }
+    };
+
+    let w_spins: u64 = 0;
+    while sync::atomic_u64_load(mut_of(pending_cell), sync.MemOrder.Acquire as u64) > 0 {
+      if w_spins < 256 {
+        w_spins = w_spins + 1;
+        thread::sleep_ms(0);
+      } else {
+        thread::sleep_ms(1);
+      }
+    };
+
+    let ok: bool = sync::atomic_u64_load(mut_of(fail_cell), sync.MemOrder.Acquire as u64) == 0;
+    if use_p {
+      pool::pool_shutdown(p);
+    }
+    os::free_bytes(tasks_raw);
+    os::free_bytes(rem_deps_raw);
+    for di_free in 0..dependents.len() {
+      dependents.get_mut(di_free).deinit();
+    };
+    dependents.deinit();
+    dummy_miss.deinit();
+
+    if ok and (out_exe.len > 0) {
+      let rsp_path_buf: Vec(u8) = Vec(u8)::new();
+      push_str_bytes(mut_of(rsp_path_buf), cache_dir);
+      push_str_bytes(mut_of(rsp_path_buf), "/link.rsp");
+      let rsp_path: Slice(u8) = clone_sl(rsp_path_buf.as_slice());
+      rsp_path_buf.deinit();
+
+      let rsp_body: Vec(u8) = Vec(u8)::new();
+      for oi in 0..obj_paths.len() {
+        push_str_bytes(mut_of(rsp_body), "\"");
+        let op_sl: Slice(u8) = obj_paths.get(oi);
+        for op_i in 0..op_sl.len {
+          let ch: u8 = op_sl[op_i];
+          rsp_body.push(if ch == 92 { 47 } else { ch });
+        };
+        push_str_bytes(mut_of(rsp_body), "\"\n");
+      };
+      let has_rt: bool = use_x64 and fs::exists("kernel/backend/lain_rt.c");
+      if has_rt {
+        push_str_bytes(mut_of(rsp_body), "\"kernel/backend/lain_rt.c\"\n");
+      }
+      let _wr_rsp: bool = fs::write_bytes(rsp_path, rsp_body.as_slice());
+      rsp_body.deinit();
+
+      let cmd: Vec(u8) = Vec(u8)::new();
+      push_str_bytes(mut_of(cmd), "clang \"@");
+      push_str_bytes(mut_of(cmd), rsp_path);
+      push_str_bytes(mut_of(cmd), "\" -o \"");
+      push_str_bytes(mut_of(cmd), out_exe);
+      push_str_bytes(mut_of(cmd), "\"");
+      if use_x64 and (has_rt == false) {
+        push_str_bytes(mut_of(cmd), " -Wl,/subsystem:console,/entry:lain_entry");
+      }
+      let lrc: u64 = os::exec(cmd.as_slice());
+      cmd.deinit();
+      if lrc != 0 {
+        ok = false;
+      }
+    }
+
+    dep_specs.deinit();
+    dep_metas.deinit();
+    meta_hashes.deinit();
+    obj_paths.deinit();
+    lmeta_paths.deinit();
+    node_ok.deinit();
+    graph.nodes.deinit();
+    return ok;
+  };
+};

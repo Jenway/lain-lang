@@ -1,0 +1,369 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+let os = import("std::os");
+let str = import("std::str");
+use import("std::str")::{ String };
+use import("driver::loader")::{ push_bytes };
+
+let clone_slice = func(src: Slice(u8)) !{ OomErr } -> Slice(u8) {
+  if src.len == 0 {
+    return "";
+  }
+  let ms: MutSlice(u8) = os::alloc_slice(src.len);
+  for i in 0..src.len {
+    ms[i] = src[i];
+  };
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), ms.len);
+};
+
+let read_all_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let fh: Mut(u8) = os::open_file(path, "rb");
+  if is_null(fh) {
+    return false;
+  }
+  let chunk: MutSlice(u8) = os::alloc_slice(4096);
+  let reading: bool = true;
+  while reading {
+    let got: u64 = os::c_fread(chunk.ptr, 1, chunk.len, fh) as u64;
+    if got == 0 {
+      reading = false;
+    } else {
+      for ci in 0..got {
+        out.push(chunk[ci]);
+      };
+    }
+  };
+  os::c_fclose(fh);
+  os::free_slice(chunk);
+  return true;
+};
+
+let match_kw_import = func(src: Slice(u8), pos: u64) -> bool {
+  let pat: Slice(u8) = "import(\"";
+  if (pos + pat.len) > src.len {
+    return false;
+  }
+  for i in 0..pat.len {
+    if src[pos + i] != pat[i] {
+      return false;
+    }
+  };
+  if pos > 0 {
+    let prev: u8 = src[pos - 1];
+    let is_id: bool = ((prev >= 97) and (prev <= 122)) or ((prev >= 65) and (prev <= 90)) or ((prev >= 48) and (prev <= 57)) or (prev == 95);
+    if is_id {
+      return false;
+    }
+  }
+  return true;
+};
+
+pub let fnv1a64 = func(data: Slice(u8)) -> u64 {
+  let h: u64 = 14695981039346656037 as u64;
+  let prime: u64 = 1099511628211 as u64;
+  for i in 0..data.len {
+    h = h ^ (data[i] as u64);
+    h = h * prime;
+  };
+  return h;
+};
+
+pub let fnv1a64_mix = func(h_in: u64, data: Slice(u8)) -> u64 {
+  let h: u64 = h_in;
+  let prime: u64 = 1099511628211 as u64;
+  for i in 0..data.len {
+    h = h ^ (data[i] as u64);
+    h = h * prime;
+  };
+  return h;
+};
+
+pub let u64_to_hex = func(v: u64, out: Mut(Vec(u8))) !{ OomErr } {
+  let hex: Slice(u8) = "0123456789abcdef";
+  let sh: u64 = 60;
+  for step in (0 as u64)..16 {
+    let nib: u64 = (v >> sh) & 15;
+    out.push(hex[nib]);
+    if step < 15 {
+      sh = sh - 4;
+    }
+  };
+};
+
+pub let spec_to_path = func(spec: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  let i: u64 = 0;
+  while i < spec.len {
+    let c: u8 = spec[i];
+    if (c == 58) and ((i + 1) < spec.len) and (spec[i + 1] == 58) {
+      out.push(47);
+      i = i + 2;
+    } else {
+      out.push(c);
+      i = i + 1;
+    }
+  };
+  push_bytes(out, ".lain");
+};
+
+pub let spec_to_mangled = func(spec: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  push_bytes(out, "lain__");
+  let i: u64 = 0;
+  while i < spec.len {
+    let c: u8 = spec[i];
+    if (c == 58) and ((i + 1) < spec.len) and (spec[i + 1] == 58) {
+      push_bytes(out, "__");
+      i = i + 2;
+    } else if (c == 47) or (c == 92) or (c == 46) or (c == 45) {
+      out.push(95);
+      i = i + 1;
+    } else {
+      out.push(c);
+      i = i + 1;
+    }
+  };
+};
+
+pub let scan_imports = func(src: Slice(u8), specs_out: Mut(Vec(Slice(u8)))) !{ OomErr } -> bool {
+  let i: u64 = 0;
+  while i < src.len {
+    let c: u8 = src[i];
+    if c == 34 {
+      i = i + 1;
+      let done_str: bool = false;
+      while (i < src.len) and (done_str == false) {
+        let sc: u8 = src[i];
+        i = i + 1;
+        if (sc == 92) and (i < src.len) {
+          i = i + 1;
+        } else if sc == 34 {
+          done_str = true;
+        }
+      };
+    } else if (c == 47) and ((i + 1) < src.len) and (src[i + 1] == 47) {
+      i = i + 2;
+      while (i < src.len) and (src[i] != 10) {
+        i = i + 1;
+      };
+    } else if match_kw_import(src, i) {
+      let sp_start: u64 = i + 8;
+      let j: u64 = sp_start;
+      let found_q: bool = false;
+      while (j < src.len) and (found_q == false) {
+        if src[j] == 34 {
+          found_q = true;
+        } else {
+          j = j + 1;
+        }
+      };
+      if (found_q == false) or ((j + 1) >= src.len) or (src[j + 1] != 41) {
+        return false;
+      }
+      let sp_buf: Vec(u8) = Vec(u8)::new();
+      let sk: u64 = sp_start;
+      while sk < j {
+        sp_buf.push(src[sk]);
+        sk = sk + 1;
+      };
+      let spec_sl: Slice(u8) = sp_buf.as_slice();
+      let dup: bool = false;
+      let k: u64 = 0;
+      while k < specs_out.len() {
+        if str::eq(specs_out.get(k), spec_sl) {
+          dup = true;
+          k = specs_out.len();
+        }
+        k = k + 1;
+      };
+      if dup == false {
+        specs_out.push(clone_slice(spec_sl));
+      }
+      sp_buf.deinit();
+      i = j + 2;
+    } else {
+      i = i + 1;
+    }
+  };
+  return true;
+};
+
+pub let DepNode = struct {
+  spec: Slice(u8),
+  path: Slice(u8),
+  mangled_prefix: Slice(u8),
+  src_hash: u64,
+  src: Slice(u8),
+  dep_indices: Vec(u64)
+};
+
+pub let DepGraph = struct {
+  nodes: Vec(DepNode)
+};
+
+let find_raw_idx = func(specs: Ref(Vec(Slice(u8))), spec: Slice(u8)) -> i64 {
+  let i: u64 = 0;
+  let n: u64 = specs.len();
+  while i < n {
+    if str::eq(specs.get(i), spec) {
+      return i as i64;
+    }
+    i = i + 1;
+  };
+  return -1;
+};
+
+let topo_visit = func(
+  raw_idx: u64,
+  raw_specs: Ref(Vec(Slice(u8))),
+  raw_paths: Ref(Vec(Slice(u8))),
+  raw_srcs: Ref(Vec(Slice(u8))),
+  raw_deps: Ref(Vec(Vec(u64))),
+  state: Mut(Vec(u64)),
+  topo_map: Mut(Vec(u64)),
+  nodes_out: Mut(Vec(DepNode))
+) !{ OomErr } -> bool {
+  let st: u64 = state.get(raw_idx);
+  if st == 2 {
+    return true;
+  }
+  if st == 1 {
+    return false;
+  }
+  state.set(raw_idx, 1);
+  let deps: Ref(Vec(u64)) = raw_deps.get_ref(raw_idx);
+  let di: u64 = 0;
+  while di < deps.len() {
+    let dep_raw: u64 = deps.get(di);
+    if topo_visit(dep_raw, raw_specs, raw_paths, raw_srcs, raw_deps, state, topo_map, nodes_out) == false {
+      return false;
+    }
+    di = di + 1;
+  };
+  state.set(raw_idx, 2);
+  let mapped_deps: Vec(u64) = Vec(u64)::new();
+  di = 0;
+  while di < deps.len() {
+    mapped_deps.push(topo_map.get(deps.get(di)));
+    di = di + 1;
+  };
+  let spec: Slice(u8) = raw_specs.get(raw_idx);
+  let m_buf: Vec(u8) = Vec(u8)::new();
+  if str::eq(spec, "<root>") {
+    push_bytes(mut_of(m_buf), "lain__root");
+  } else {
+    spec_to_mangled(spec, mut_of(m_buf));
+  }
+  let m_sl: Slice(u8) = clone_slice(m_buf.as_slice());
+  m_buf.deinit();
+  let src_sl: Slice(u8) = raw_srcs.get(raw_idx);
+  let tidx: u64 = nodes_out.len();
+  topo_map.set(raw_idx, tidx);
+  nodes_out.push(DepNode {
+    spec: spec,
+    path: raw_paths.get(raw_idx),
+    mangled_prefix: m_sl,
+    src_hash: fnv1a64(src_sl),
+    src: src_sl,
+    dep_indices: reloc(mapped_deps)
+  });
+  return true;
+};
+
+pub let build_dep_graph = func(root_path: Slice(u8), root_src: Slice(u8), out_graph: Mut(DepGraph)) !{ OomErr } -> bool {
+  let raw_specs: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let raw_paths: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let raw_srcs: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let raw_deps: Vec(Vec(u64)) = Vec(Vec(u64))::new();
+
+  raw_specs.push("<root>");
+  raw_paths.push(clone_slice(root_path));
+  raw_srcs.push(clone_slice(root_src));
+  raw_deps.push(Vec(u64)::new());
+
+  let qi: u64 = 0;
+  let ok: bool = true;
+  while (qi < raw_specs.len()) and ok {
+    let imp_specs: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    if scan_imports(raw_srcs.get(qi), mut_of(imp_specs)) == false {
+      ok = false;
+    } else {
+      let si: u64 = 0;
+      while (si < imp_specs.len()) and ok {
+        let sp: Slice(u8) = imp_specs.get(si);
+        let ex: i64 = find_raw_idx(ref_of(raw_specs), sp);
+        let child_idx: u64 = 0;
+        if ex >= 0 {
+          child_idx = ex as u64;
+        } else {
+          let pbuf: Vec(u8) = Vec(u8)::new();
+          spec_to_path(sp, mut_of(pbuf));
+          let path_sl: Slice(u8) = clone_slice(pbuf.as_slice());
+          pbuf.deinit();
+          let fbuf: Vec(u8) = Vec(u8)::new();
+          if read_all_file(path_sl, mut_of(fbuf)) == false {
+            fbuf.deinit();
+            ok = false;
+          } else {
+            let fsrc: Slice(u8) = clone_slice(fbuf.as_slice());
+            fbuf.deinit();
+            child_idx = raw_specs.len();
+            raw_specs.push(clone_slice(sp));
+            raw_paths.push(path_sl);
+            raw_srcs.push(fsrc);
+            raw_deps.push(Vec(u64)::new());
+          }
+        }
+        if ok {
+          let dvec: Mut(Vec(u64)) = raw_deps.get_mut(qi);
+          dvec.push(child_idx);
+        }
+        si = si + 1;
+      };
+    }
+    imp_specs.deinit();
+    qi = qi + 1;
+  };
+
+  let topo_ok: bool = false;
+  if ok {
+    let n: u64 = raw_specs.len();
+    let state: Vec(u64) = Vec(u64)::new();
+    let topo_map: Vec(u64) = Vec(u64)::new();
+    for k in 0..n {
+      state.push(0);
+      topo_map.push(0);
+    };
+    let nodes: Vec(DepNode) = Vec(DepNode)::new();
+    topo_ok = topo_visit(0, ref_of(raw_specs), ref_of(raw_paths), ref_of(raw_srcs), ref_of(raw_deps), mut_of(state), mut_of(topo_map), mut_of(nodes));
+    if topo_ok {
+      deref(out_graph) = DepGraph { nodes: reloc(nodes) };
+    } else {
+      nodes.deinit();
+    }
+    state.deinit();
+    topo_map.deinit();
+  }
+
+  raw_specs.deinit();
+  raw_paths.deinit();
+  raw_srcs.deinit();
+  for rdi in 0..raw_deps.len() {
+    raw_deps.get_mut(rdi).deinit();
+  };
+  raw_deps.deinit();
+  return topo_ok;
+};
+
+pub let ensure_cache_dir = func(dir_path: Slice(u8)) !{ OomErr } -> bool {
+  if dir_path.len == 0 {
+    return false;
+  }
+  let cmd: String::Self = String::new();
+  String::push_str(mut_of(cmd), "mkdir \"");
+  for i in 0..dir_path.len {
+    let c: u8 = dir_path[i];
+    String::push_byte(mut_of(cmd), if c == 47 { 92 } else { c });
+  };
+  String::push_str(mut_of(cmd), "\" 2>nul");
+  let _rc: u64 = os::exec(String::as_bytes(ref_of(cmd)));
+  return true;
+};

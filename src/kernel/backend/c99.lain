@@ -1,0 +1,943 @@
+use import("std::option")::{ Option };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, MemAxiom };
+let io = import("std::io");
+let str = import("std::str");
+
+let emit_u64 = func(v: u64) ?{ out: io::Sink } {
+  if v == 0 {
+    out::write("0");
+    return;
+  }
+  let buf: Array(u8, 32) = [0; 32];
+  let n: u64 = 0;
+  let cur: u64 = v;
+  while cur > 0 {
+    buf[n] = (48 + (cur % 10)) as u8;
+    n = n + 1;
+    cur = cur / 10;
+  };
+  let rev: Array(u8, 32) = [0; 32];
+  for i in 0..n {
+    rev[i] = buf[n - 1 - i];
+  };
+  out::write(make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(rev)), n));
+};
+
+let emit_val = func(id: u64) ?{ out: io::Sink } {
+  out::write("v");
+  emit_u64(id) ?{ out: out };
+};
+
+let emit_rval = func(id: u64, is_c: Ref(Vec(bool)), c_vals: Ref(Vec(u64))) ?{ out: io::Sink } {
+  if (id < is_c.len()) and is_c.get(id) {
+    emit_u64(c_vals.get(id)) ?{ out: out };
+    out::write("ULL");
+  } else {
+    emit_val(id) ?{ out: out };
+  }
+};
+
+let is_vec128_ty = func(t: Ty) -> bool {
+  return match t {
+    Vec(n) => n == 128,
+    _ => false,
+  };
+};
+
+let emit_c_ty = func(t: Ty) ?{ out: io::Sink } {
+  match t {
+    Void => out::write("void"),
+    Bits(_) => out::write("uint64_t"),
+    Float(n) => if n == 32 { out::write("float"); } else { out::write("double"); },
+    Vec(n) => if n == 128 { out::write("lain_v128_t"); } else { out::write("uint64_t"); },
+    Addr => out::write("uint64_t"),
+  };
+};
+
+let emit_extern_c_ty = func(t: Ty) ?{ out: io::Sink } {
+  match t {
+    Void => out::write("void"),
+    Bits(_) => out::write("uint64_t"),
+    Float(n) => if n == 32 { out::write("float"); } else { out::write("double"); },
+    Vec(_) => out::write("uint64_t"),
+    Addr => out::write("void *"),
+  };
+};
+
+let is_addr_ty = func(t: Ty) -> bool {
+  return match t {
+    Addr => true,
+    _ => false,
+  };
+};
+
+let is_stdio_wrapped_extern = func(name: Slice(u8)) -> bool {
+  return str::eq(name, "fopen") or str::eq(name, "fclose") or
+         str::eq(name, "fseek") or str::eq(name, "ftell") or str::eq(name, "fread") or
+         str::eq(name, "fwrite") or str::eq(name, "fflush") or str::eq(name, "remove") or
+         str::eq(name, "putchar");
+};
+
+let is_stdlib_wrapped_extern = func(name: Slice(u8)) -> bool {
+  return str::eq(name, "system") or str::eq(name, "getenv") or str::eq(name, "exit");
+};
+
+let is_stdio_extern = func(name: Slice(u8)) -> bool {
+  return is_stdio_wrapped_extern(name) or str::eq(name, "lain_os_eprint");
+};
+
+let is_argv_extern = func(name: Slice(u8)) -> bool {
+  return str::eq(name, "lain_os_argc") or str::eq(name, "lain_os_argv_len") or str::eq(name, "lain_os_argv_copy");
+};
+
+let is_atomic_extern = func(name: Slice(u8)) -> bool {
+  return str::eq(name, "lain_atomic_load") or str::eq(name, "lain_atomic_store") or
+         str::eq(name, "lain_atomic_add") or str::eq(name, "lain_atomic_cas") or
+         str::eq(name, "lain_atomic_fence");
+};
+
+let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: bool, need_memset: bool, need_atomic: bool, need_simd: bool, portable: bool) ?{ out: io::Sink } {
+  out::write("#include <stdint.h>\n");
+  if need_stdio {
+    out::write("#include <stdio.h>\n");
+  }
+  if need_stdlib {
+    out::write("#include <stdlib.h>\n");
+  }
+  out::write("\nextern void abort(void);\n");
+  if portable {
+    out::write("static inline void lain_memcpy(void *d, const void *s, uint64_t n) { uint8_t *dp = (uint8_t *)d; const uint8_t *sp = (const uint8_t *)s; uint64_t i = 0; while (i < n) { dp[i] = sp[i]; i++; } }\n");
+  } else {
+    out::write("static inline void lain_memcpy(void *d, const void *s, uint64_t n) { __builtin_memcpy(d, s, (__SIZE_TYPE__)n); }\n");
+  }
+  if need_memset {
+    if portable {
+      out::write("static inline void lain_memset(void *d, uint8_t v, uint64_t n) { uint8_t *dp = (uint8_t *)d; uint64_t i = 0; while (i < n) { dp[i] = v; i++; } }\n");
+    } else {
+      out::write("static inline void lain_memset(void *d, uint8_t v, uint64_t n) { __builtin_memset(d, v, (__SIZE_TYPE__)n); }\n");
+    }
+  }
+  if need_argv {
+    out::write("static inline uint64_t lain_strlen(const char *s) { uint64_t n = 0; while (s[n]) n++; return n; }\n");
+    out::write("static int g_lain_argc = 0;\nstatic char **g_lain_argv = 0;\n\n");
+    out::write("static inline uint64_t lain_os_argc(void) { return (uint64_t)(g_lain_argc > 0 ? g_lain_argc : 0); }\n");
+    out::write("static inline uint64_t lain_os_argv_len(uint64_t idx) { if (!g_lain_argv || idx >= (uint64_t)(g_lain_argc > 0 ? g_lain_argc : 0)) return 0; return lain_strlen(g_lain_argv[idx]); }\n");
+    out::write("static inline uint64_t lain_os_argv_copy(uint64_t idx, uint64_t buf, uint64_t cap) { uint64_t n; if (!g_lain_argv || idx >= (uint64_t)(g_lain_argc > 0 ? g_lain_argc : 0)) return 0; n = lain_strlen(g_lain_argv[idx]); if (n > cap) n = cap; if (n > 0 && buf) lain_memcpy((void*)(uintptr_t)buf, g_lain_argv[idx], n); return n; }\n");
+  }
+  if need_stdio {
+    out::write("static inline uint64_t lain_os_eprint(uint64_t ptr, uint64_t len) { if (len > 0 && ptr) fwrite((const void*)(uintptr_t)ptr, 1, (size_t)len, stderr); return len; }\n");
+    out::write("static inline uint64_t lain_ext_fopen(uint64_t p, uint64_t m) { return (uint64_t)(uintptr_t)fopen((const char*)(uintptr_t)p, (const char*)(uintptr_t)m); }\n");
+    out::write("static inline uint64_t lain_ext_fclose(uint64_t f) { return (uint64_t)(int64_t)fclose((FILE*)(uintptr_t)f); }\n");
+    out::write("static inline uint64_t lain_ext_fseek(uint64_t f, uint64_t o, uint64_t w) { return (uint64_t)(int64_t)fseek((FILE*)(uintptr_t)f, (long)(int64_t)o, (int)(int64_t)w); }\n");
+    out::write("static inline uint64_t lain_ext_ftell(uint64_t f) { return (uint64_t)(int64_t)ftell((FILE*)(uintptr_t)f); }\n");
+    out::write("static inline uint64_t lain_ext_fread(uint64_t b, uint64_t s, uint64_t n, uint64_t f) { return (uint64_t)fread((void*)(uintptr_t)b, (size_t)s, (size_t)n, (FILE*)(uintptr_t)f); }\n");
+    out::write("static inline uint64_t lain_ext_fwrite(uint64_t b, uint64_t s, uint64_t n, uint64_t f) { return (uint64_t)fwrite((const void*)(uintptr_t)b, (size_t)s, (size_t)n, (FILE*)(uintptr_t)f); }\n");
+    out::write("static inline uint64_t lain_ext_fflush(uint64_t f) { return (uint64_t)(int64_t)fflush((FILE*)(uintptr_t)f); }\n");
+    out::write("static inline uint64_t lain_ext_remove(uint64_t p) { return (uint64_t)(int64_t)remove((const char*)(uintptr_t)p); }\n");
+    out::write("static inline uint64_t lain_ext_putchar(uint64_t c) { return (uint64_t)(int64_t)putchar((int)(int64_t)c); }\n\n");
+  }
+  if need_stdlib {
+    out::write("static inline uint64_t lain_ext_system(uint64_t c) { return (uint64_t)(int64_t)system((const char*)(uintptr_t)c); }\n");
+    out::write("static inline uint64_t lain_ext_getenv(uint64_t n) { return (uint64_t)(uintptr_t)getenv((const char*)(uintptr_t)n); }\n");
+    out::write("static inline void lain_ext_exit(uint64_t c) { exit((int)c); }\n\n");
+  }
+  out::write("static inline uint64_t lain_udiv(uint64_t a, uint64_t b) { if (!b) abort(); return a / b; }\n");
+  out::write("static inline uint64_t lain_urem(uint64_t a, uint64_t b) { if (!b) abort(); return a % b; }\n");
+  out::write("static inline uint64_t lain_sdiv(uint64_t a, uint64_t b) { if (!b) abort(); if (((int64_t)a == INT64_MIN) && ((int64_t)b == -1)) abort(); return (uint64_t)((int64_t)a / (int64_t)b); }\n");
+  out::write("static inline uint64_t lain_srem(uint64_t a, uint64_t b) { if (!b) abort(); if (((int64_t)a == INT64_MIN) && ((int64_t)b == -1)) abort(); return (uint64_t)((int64_t)a % (int64_t)b); }\n");
+  out::write("static inline uint64_t lain_shl(uint64_t a, uint64_t b, uint64_t w) { if (b >= w) abort(); return a << b; }\n");
+  out::write("static inline uint64_t lain_lshr(uint64_t a, uint64_t b, uint64_t w) { if (b >= w) abort(); return a >> b; }\n");
+  out::write("static inline uint64_t lain_ashr(uint64_t a, uint64_t b, uint64_t w) { if (b >= w) abort(); return (uint64_t)((int64_t)a >> b); }\n");
+  out::write("static inline uint64_t lain_load(uint64_t addr, uint64_t n) { uint64_t v = 0; lain_memcpy(&v, (const void*)(uintptr_t)addr, n); return v; }\n");
+  out::write("static inline void lain_store(uint64_t addr, uint64_t v, uint64_t n) { lain_memcpy((void*)(uintptr_t)addr, &v, n); }\n");
+  if need_simd {
+    if portable {
+      out::write("typedef struct { uint64_t lo; uint64_t hi; } lain_v128_t;\n");
+      out::write("static inline lain_v128_t lain_v128_zero(void) { lain_v128_t r = {0, 0}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_splat_u8(uint8_t v) { uint64_t w = (uint64_t)v * 0x0101010101010101ULL; lain_v128_t r = {w, w}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { lain_v128_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 16); return r; }\n");
+      out::write("static inline uint32_t lain_v128_eq_mask_u8(lain_v128_t a, lain_v128_t b) { uint32_t m = 0; uint8_t ba[16], bb[16]; lain_memcpy(ba, &a, 16); lain_memcpy(bb, &b, 16); uint32_t i = 0; while (i < 16) { if (ba[i] == bb[i]) m |= (1u << i); i++; } return m; }\n");
+      out::write("static inline lain_v128_t lain_v128_and(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo & b.lo, a.hi & b.hi}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_or(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo | b.lo, a.hi | b.hi}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo ^ b.lo, a.hi ^ b.hi}; return r; }\n");
+      out::write("static inline uint32_t lain_ctz32(uint32_t x) { if (!x) return 32u; uint32_t n = 0; while ((x & 1u) == 0u) { x >>= 1; n++; } return n; }\n");
+    } else {
+      out::write("#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)\n");
+      out::write("#include <emmintrin.h>\n");
+      out::write("typedef __m128i lain_v128_t;\n");
+      out::write("static inline lain_v128_t lain_v128_zero(void) { return _mm_setzero_si128(); }\n");
+      out::write("static inline lain_v128_t lain_v128_splat_u8(uint8_t v) { return _mm_set1_epi8((char)v); }\n");
+      out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { return _mm_loadu_si128((const __m128i*)(uintptr_t)p); }\n");
+      out::write("static inline uint32_t lain_v128_eq_mask_u8(lain_v128_t a, lain_v128_t b) { return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)); }\n");
+      out::write("static inline lain_v128_t lain_v128_and(lain_v128_t a, lain_v128_t b) { return _mm_and_si128(a, b); }\n");
+      out::write("static inline lain_v128_t lain_v128_or(lain_v128_t a, lain_v128_t b) { return _mm_or_si128(a, b); }\n");
+      out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { return _mm_xor_si128(a, b); }\n");
+      out::write("#else\n");
+      out::write("typedef struct { uint64_t lo; uint64_t hi; } lain_v128_t;\n");
+      out::write("static inline lain_v128_t lain_v128_zero(void) { lain_v128_t r = {0, 0}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_splat_u8(uint8_t v) { uint64_t w = (uint64_t)v * 0x0101010101010101ULL; lain_v128_t r = {w, w}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { lain_v128_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 16); return r; }\n");
+      out::write("static inline uint32_t lain_v128_eq_mask_u8(lain_v128_t a, lain_v128_t b) { uint32_t m = 0; uint8_t ba[16], bb[16]; lain_memcpy(ba, &a, 16); lain_memcpy(bb, &b, 16); uint32_t i = 0; while (i < 16) { if (ba[i] == bb[i]) m |= (1u << i); i++; } return m; }\n");
+      out::write("static inline lain_v128_t lain_v128_and(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo & b.lo, a.hi & b.hi}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_or(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo | b.lo, a.hi | b.hi}; return r; }\n");
+      out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo ^ b.lo, a.hi ^ b.hi}; return r; }\n");
+      out::write("#endif\n");
+      out::write("static inline uint32_t lain_ctz32(uint32_t x) { return x ? (uint32_t)__builtin_ctz(x) : 32u; }\n");
+    }
+  }
+  if need_atomic {
+    out::write("static inline int lain_memorder(uint64_t o) { if (o == 0) return __ATOMIC_RELAXED; if (o == 1) return __ATOMIC_ACQUIRE; if (o == 2) return __ATOMIC_RELEASE; if (o == 3) return __ATOMIC_ACQ_REL; return __ATOMIC_SEQ_CST; }\n");
+    out::write("static inline uint64_t lain_atomic_load(uint64_t p, uint64_t o) { return __atomic_load_n((uint64_t*)(uintptr_t)p, lain_memorder(o)); }\n");
+    out::write("static inline void lain_atomic_store(uint64_t p, uint64_t v, uint64_t o) { __atomic_store_n((uint64_t*)(uintptr_t)p, v, lain_memorder(o)); }\n");
+    out::write("static inline uint64_t lain_atomic_add(uint64_t p, uint64_t d, uint64_t o) { return __atomic_fetch_add((uint64_t*)(uintptr_t)p, d, lain_memorder(o)); }\n");
+    out::write("static inline uint64_t lain_atomic_cas(uint64_t p, uint64_t e, uint64_t d, uint64_t o) { uint64_t old = e; __atomic_compare_exchange_n((uint64_t*)(uintptr_t)p, &old, d, 0, lain_memorder(o), __ATOMIC_RELAXED); return old; }\n");
+    out::write("static inline void lain_atomic_fence(uint64_t o) { __atomic_thread_fence(lain_memorder(o)); }\n");
+  }
+  out::write("\n");
+};
+
+let emit_data = func(m: Ref(IrModule), portable: bool) ?{ out: io::Sink } {
+  let i: u64 = 0;
+  let n: u64 = m.datas.len();
+  while i < n {
+    let seg: Ref(DataSeg) = m.datas.get_ref(i);
+    if seg.mutable {
+      if (portable == false) and (str::eq(seg.name, "_eff_state") or str::starts_with(seg.name, "_tls_")) {
+        out::write("static _Thread_local uint8_t d_");
+      } else {
+        out::write("static uint8_t d_");
+      }
+    } else {
+      out::write("static const uint8_t d_");
+    }
+    emit_u64(i) ?{ out: out };
+    out::write("[] = { ");
+    let j: u64 = 0;
+    let blen: u64 = seg.bytes.len();
+    if blen == 0 {
+      out::write("0");
+    } else {
+      while j < blen {
+        if j > 0 { out::write(", "); }
+        emit_u64(seg.bytes.get(j) as u64) ?{ out: out };
+        j = j + 1;
+      };
+    }
+    out::write(" };\n");
+    i = i + 1;
+  };
+  if n > 0 { out::write("\n"); }
+};
+
+let is_c_wrapped_extern = func(name: Slice(u8)) -> bool {
+  return is_stdio_wrapped_extern(name) or is_stdlib_wrapped_extern(name);
+};
+
+let is_preamble_extern = func(name: Slice(u8)) -> bool {
+  return is_stdio_extern(name) or is_stdlib_wrapped_extern(name) or is_argv_extern(name) or is_atomic_extern(name);
+};
+
+let emit_proc_sig = func(p: Ref(Proc), id: u64) ?{ out: io::Sink } {
+  let is_mangled: bool = is_mangled_export(p.link_name);
+  if p.is_extern {
+    out::write("extern ");
+    if is_mangled {
+      emit_c_ty(p.ret_ty) ?{ out: out };
+    } else {
+      emit_extern_c_ty(p.ret_ty) ?{ out: out };
+    }
+    out::write(" ");
+    out::write(p.link_name);
+  } else {
+    out::write("/* ");
+    out::write(p.name);
+    out::write(" */\n");
+    out::write("static ");
+    emit_c_ty(p.ret_ty) ?{ out: out };
+    out::write(" p_");
+    emit_u64(id) ?{ out: out };
+  }
+  out::write("(");
+  let np: u64 = p.params.len();
+  if np == 0 {
+    out::write("void");
+  } else {
+    for i in 0..np {
+      if i > 0 { out::write(", "); }
+      if p.is_extern and (is_mangled == false) {
+        emit_extern_c_ty(p.params.get(i)) ?{ out: out };
+      } else {
+        emit_c_ty(p.params.get(i)) ?{ out: out };
+      }
+      out::write(" a");
+      emit_u64(i) ?{ out: out };
+    };
+  }
+  out::write(")");
+};
+
+let emit_bin_sym = func(op: Op) ?{ out: io::Sink } {
+  if op == Op::Add { out::write(" + "); }
+  else if op == Op::Sub { out::write(" - "); }
+  else if op == Op::Mul { out::write(" * "); }
+  else if op == Op::And { out::write(" & "); }
+  else if op == Op::Or { out::write(" | "); }
+  else if op == Op::Xor { out::write(" ^ "); }
+  else if op == Op::Eq { out::write(" == "); }
+  else if op == Op::Ne { out::write(" != "); }
+  else if op == Op::Ult { out::write(" < "); }
+  else if op == Op::Ule { out::write(" <= "); }
+  else if op == Op::Ugt { out::write(" > "); }
+  else { out::write(" >= "); }
+};
+
+let emit_signed_cmp_sym = func(op: Op) ?{ out: io::Sink } {
+  if op == Op::Slt { out::write(" < "); }
+  else if op == Op::Sle { out::write(" <= "); }
+  else if op == Op::Sgt { out::write(" > "); }
+  else { out::write(" >= "); }
+};
+
+let find_value_block = func(p: Ref(Proc), pc: u64) -> Option(u64) {
+  let i: u64 = pc;
+  let depth: u64 = 0;
+  while i > 0 {
+    i = i - 1;
+    let ins: Ref(Inst) = p.insts.get_ref(i);
+    if (ins.op == Op::EndIf) or (ins.op == Op::EndLoop) or (ins.op == Op::EndSwitch) {
+      depth = depth + 1;
+    } else if (ins.op == Op::If) or (ins.op == Op::Loop) or (ins.op == Op::Switch) {
+      if depth > 0 {
+        depth = depth - 1;
+      } else if (ins.op == Op::If) or (ins.op == Op::Switch) {
+        return Option(u64)::some(i);
+      } else {
+        return Option(u64)::none();
+      };
+    };
+  };
+  return Option(u64)::none();
+};
+
+let find_loop_pc = func(p: Ref(Proc), pc: u64, label: u64) -> Option(u64) {
+  let i: u64 = pc;
+  while i > 0 {
+    i = i - 1;
+    let ins: Ref(Inst) = p.insts.get_ref(i);
+    if (ins.op == Op::Loop) and (ins.a == label) {
+      return Option(u64)::some(i);
+    };
+  };
+  return Option(u64)::none();
+};
+
+let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, is_c: Ref(Vec(bool)), c_vals: Ref(Vec(u64))) ?{ out: io::Sink } {
+  let ins: Ref(Inst) = p.insts.get_ref(pc);
+  let op: Op = ins.op;
+  let k: u64 = op as u64;
+  if op == Op::Const {
+    if (ins.dst != 0) and ((ins.dst >= is_c.len()) or (is_c.get(ins.dst) == false)) {
+      out::write("  ");
+      emit_val(ins.dst) ?{ out: out };
+      out::write(" = ");
+      emit_u64(ins.imm) ?{ out: out };
+      out::write("ULL;\n");
+    }
+  } else if op == Op::Param {
+    out::write("  abort();\n");
+  } else if op == Op::SymAddr {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = (uint64_t)(uintptr_t)");
+    if ins.aux == 0 {
+      out::write("d_");
+      emit_u64(ins.a) ?{ out: out };
+    } else {
+      out::write("p_");
+      emit_u64(ins.a) ?{ out: out };
+    }
+    out::write(";\n");
+  } else if (op == Op::Udiv) or (op == Op::Urem) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    if op == Op::Udiv { out::write(" = lain_udiv("); } else { out::write(" = lain_urem("); }
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if (op == Op::Sdiv) or (op == Op::Srem) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    if op == Op::Sdiv { out::write(" = lain_sdiv("); } else { out::write(" = lain_srem("); }
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if (op == Op::Shl) or (op == Op::Lshr) or (op == Op::Ashr) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    if op == Op::Shl { out::write(" = lain_shl("); }
+    else if op == Op::Lshr { out::write(" = lain_lshr("); }
+    else { out::write(" = lain_ashr("); }
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(", 64);\n");
+  } else if ((k >= (Op::Add as u64)) and (k <= (Op::Xor as u64))) or ((k >= (Op::Eq as u64)) and (k <= (Op::Uge as u64))) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = (uint64_t)(");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    emit_bin_sym(op) ?{ out: out };
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if (k >= (Op::Slt as u64)) and (k <= (Op::Sge as u64)) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = (uint64_t)((int64_t)");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    emit_signed_cmp_sym(op) ?{ out: out };
+    out::write("(int64_t)");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if (op == Op::Bitcast) or (op == Op::Zext) or (op == Op::Sext) or (op == Op::Trunc) {
+    if ins.dst != 0 {
+      out::write("  ");
+      emit_val(ins.dst) ?{ out: out };
+      out::write(" = ");
+      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      out::write(";\n");
+    }
+  } else if op == Op::Alloca {
+    out::write("  ");
+    let bytes: u64 = ins.imm * ins.ty.bytes();
+    if (loop_depth > 0) and (bytes > 0) {
+      out::write("lain_memset(a_");
+      emit_val(ins.dst) ?{ out: out };
+      out::write(", 0, ");
+      emit_u64(bytes) ?{ out: out };
+      out::write("); ");
+    }
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = (uint64_t)(uintptr_t)a_");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(";\n");
+  } else if op == Op::Lea {
+    if ins.dst != 0 {
+      out::write("  ");
+      emit_val(ins.dst) ?{ out: out };
+      out::write(" = ");
+      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      if (ins.b != 0) and (ins.c != 0) {
+        out::write(" + ");
+        emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+        if ins.c != 1 {
+          out::write(" * ");
+          emit_u64(ins.c) ?{ out: out };
+          out::write("ULL");
+        }
+      }
+      if ins.imm != 0 {
+        out::write(" + ");
+        emit_u64(ins.imm) ?{ out: out };
+        out::write("ULL");
+      }
+      out::write(";\n");
+    }
+  } else if op == Op::Load {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    if is_vec128_ty(ins.ty) {
+      out::write(" = lain_v128_loadu(");
+      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      out::write(");\n");
+    } else {
+      out::write(" = lain_load(");
+      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      out::write(", ");
+      emit_u64(ins.ty.bytes()) ?{ out: out };
+      out::write(");\n");
+    }
+  } else if op == Op::Store {
+    if is_vec128_ty(ins.ty) {
+      out::write("  lain_memcpy((void*)(uintptr_t)");
+      emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+      out::write(", &");
+      emit_val(ins.a) ?{ out: out };
+      out::write(", 16);\n");
+    } else {
+      out::write("  lain_store(");
+      emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+      out::write(", ");
+      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      out::write(", ");
+      emit_u64(ins.ty.bytes()) ?{ out: out };
+      out::write(");\n");
+    }
+  } else if op == Op::Ctz {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = (uint64_t)lain_ctz32((uint32_t)");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecSplat {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = lain_v128_splat_u8((uint8_t)");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecLoad {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = lain_v128_loadu(");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecEqMask {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = (uint64_t)lain_v128_eq_mask_u8(");
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_val(ins.b) ?{ out: out };
+    out::write(");\n");
+  } else if (op == Op::VecAnd) or (op == Op::VecOr) or (op == Op::VecXor) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(if op == Op::VecAnd { " = lain_v128_and(" } else if op == Op::VecOr { " = lain_v128_or(" } else { " = lain_v128_xor(" });
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_val(ins.b) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::Call {
+    out::write("  ");
+    let callee: Ref(Proc) = m.procs.get_ref(ins.a);
+    let ext_raw: bool = callee.is_extern and (is_preamble_extern(callee.link_name) == false) and (is_mangled_export(callee.link_name) == false);
+    if ins.dst != 0 {
+      emit_val(ins.dst) ?{ out: out };
+      out::write(" = ");
+      if ext_raw and is_addr_ty(callee.ret_ty) {
+        out::write("(uint64_t)(uintptr_t)");
+      }
+    }
+    if callee.is_extern {
+      if is_c_wrapped_extern(callee.link_name) {
+        out::write("lain_ext_");
+      }
+      out::write(callee.link_name);
+    } else {
+      out::write("p_");
+      emit_u64(ins.a) ?{ out: out };
+    }
+    out::write("(");
+    for ai in 0..ins.c {
+      if ai > 0 { out::write(", "); }
+      if ext_raw and (ai < callee.params.len()) and is_addr_ty(callee.params.get(ai)) {
+        out::write("(void *)(uintptr_t)");
+      }
+      emit_rval(p.call_args.get(ins.b + ai), is_c, c_vals) ?{ out: out };
+    };
+    out::write(");\n");
+  } else if op == Op::CallIndirect {
+    out::write("  ");
+    if ins.dst != 0 {
+      emit_val(ins.dst) ?{ out: out };
+      out::write(" = ");
+    }
+    out::write("((");
+    emit_c_ty(ins.ty) ?{ out: out };
+    out::write("(*)(");
+    if ins.c == 0 {
+      out::write("void");
+    } else {
+      for ti in 0..ins.c {
+        if ti > 0 { out::write(", "); }
+        out::write("uint64_t");
+      };
+    }
+    out::write("))(uintptr_t)");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(")(");
+    for ii in 0..ins.c {
+      if ii > 0 { out::write(", "); }
+      emit_rval(p.call_args.get(ins.b + ii), is_c, c_vals) ?{ out: out };
+    };
+    out::write(");\n");
+  } else if op == Op::If {
+    out::write("  if (");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(") {\n");
+  } else if op == Op::Else {
+    if ((pc + 1) < p.insts.len()) and (p.insts.get_ref(pc + 1).op == Op::EndIf) {
+      return;
+    }
+    out::write("  } else {\n");
+  } else if op == Op::EndIf {
+    out::write("  }\n");
+  } else if op == Op::Loop {
+    out::write("  L_loop_");
+    emit_u64(ins.a) ?{ out: out };
+    out::write(": while (1) {\n");
+  } else if op == Op::EndLoop {
+    let lp: Ref(Inst) = p.insts.get_ref(ins.a);
+    out::write("  break; } L_end_");
+    emit_u64(lp.a) ?{ out: out };
+    out::write(":;\n");
+  } else if op == Op::Break {
+    out::write("  ");
+    match find_loop_pc(p, pc, ins.a) {
+      Some(loop_pc) => {
+        let lp: Ref(Inst) = p.insts.get_ref(loop_pc);
+        if (lp.dst != 0) and (ins.b != 0) {
+          emit_val(lp.dst) ?{ out: out };
+          out::write(" = ");
+          emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+          out::write("; ");
+        };
+        out::write("goto L_end_");
+        emit_u64(ins.a) ?{ out: out };
+        out::write(";\n");
+      },
+      None => { out::write("abort();\n"); },
+    }
+  } else if op == Op::Continue {
+    out::write("  ");
+    match find_loop_pc(p, pc, ins.a) {
+      Some(_) => {
+        out::write("goto L_loop_");
+        emit_u64(ins.a) ?{ out: out };
+        out::write(";\n");
+      },
+      None => { out::write("abort();\n"); },
+    }
+  } else if op == Op::Switch {
+    out::write("  switch (");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    if (ins.b > 0) and (ins.b < 64) {
+      out::write(" & ");
+      emit_u64(((1 as u64) << ins.b) - 1) ?{ out: out };
+      out::write("ULL");
+    };
+    out::write(") { if (0) {\n");
+  } else if op == Op::Case {
+    out::write("  } break; case ");
+    emit_u64(ins.imm) ?{ out: out };
+    out::write("ULL: {\n");
+  } else if op == Op::Default {
+    out::write("  } break; default: {\n");
+  } else if op == Op::EndSwitch {
+    out::write("  } break; }\n");
+  } else if op == Op::Yield {
+    out::write("  ");
+    match find_value_block(p, pc) {
+      Some(h) => {
+        let hi: Ref(Inst) = p.insts.get_ref(h);
+        if (hi.dst != 0) and (ins.a != 0) {
+          emit_val(hi.dst) ?{ out: out };
+          out::write(" = ");
+          emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+          out::write(";\n");
+        };
+      },
+      None => { out::write("abort();\n"); },
+    }
+  } else if op == Op::Return {
+    out::write("  ");
+    if ins.a != 0 {
+      out::write("return ");
+      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      out::write(";\n");
+    } else {
+      let is_void_ret: bool = match p.ret_ty {
+        Void => true,
+        _ => false,
+      };
+      if is_void_ret {
+        out::write("return;\n");
+      } else {
+        out::write("return 0;\n");
+      }
+    }
+  } else if op == Op::Assume {
+    out::write("  if (!");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(") { abort(); }\n");
+  } else if op == Op::Unreachable {
+    out::write("  abort();\n");
+  }
+};
+
+let build_const_table = func(p: Ref(Proc), is_c: Mut(Vec(bool)), c_vals: Mut(Vec(u64))) !{ OomErr } {
+  let vc: u64 = p.val_count;
+  let def_cnt: Vec(u64) = Vec(u64)::new();
+  let i: u64 = 0;
+  while i <= vc {
+    def_cnt.push(0);
+    is_c.push(false);
+    c_vals.push(0);
+    i = i + 1;
+  };
+  let pi: u64 = 1;
+  while (pi <= p.params.len()) and (pi <= vc) {
+    def_cnt.set(pi, 1);
+    pi = pi + 1;
+  };
+  let pc: u64 = 0;
+  let n: u64 = p.insts.len();
+  while pc < n {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    if (ins.dst != 0) and (ins.dst <= vc) {
+      def_cnt.set(ins.dst, def_cnt.get(ins.dst) + 1);
+    }
+    if ins.op == Op::Break {
+      match find_loop_pc(p, pc, ins.a) {
+        Some(lpc) => {
+          let ldst: u64 = p.insts.get_ref(lpc).dst;
+          if (ldst != 0) and (ldst <= vc) {
+            def_cnt.set(ldst, def_cnt.get(ldst) + 1);
+          }
+        },
+        None => {},
+      }
+    } else if ins.op == Op::Yield {
+      match find_value_block(p, pc) {
+        Some(hpc) => {
+          let hdst: u64 = p.insts.get_ref(hpc).dst;
+          if (hdst != 0) and (hdst <= vc) {
+            def_cnt.set(hdst, def_cnt.get(hdst) + 1);
+          }
+        },
+        None => {},
+      }
+    }
+    pc = pc + 1;
+  };
+  pc = 0;
+  while pc < n {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    if (ins.op == Op::Const) and (ins.dst != 0) and (ins.dst <= vc) and (def_cnt.get(ins.dst) == 1) {
+      is_c.set(ins.dst, true);
+      c_vals.set(ins.dst, ins.imm);
+    }
+    pc = pc + 1;
+  };
+  def_cnt.deinit();
+};
+
+let is_mangled_export = func(name: Slice(u8)) -> bool {
+  if name.len < 7 { return false; }
+  return (name[0] == 108) and (name[1] == 97) and (name[2] == 105) and (name[3] == 110) and (name[4] == 95) and (name[5] == 95);
+};
+
+let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
+  let p: Ref(Proc) = m.procs.get_ref(id);
+  if p.is_extern {
+    return;
+  }
+  emit_proc_sig(p, id) ?{ out: out };
+  out::write(" {\n");
+  let is_c: Vec(bool) = Vec(bool)::new();
+  let c_vals: Vec(u64) = Vec(u64)::new();
+  build_const_table(p, mut_of(is_c), mut_of(c_vals));
+  let is_vec: Vec(bool) = Vec(bool)::new();
+  let vinit: u64 = 0;
+  while vinit <= p.val_count {
+    is_vec.push(false);
+    vinit = vinit + 1;
+  };
+  for vpi in 0..p.params.len() {
+    if is_vec128_ty(p.params.get(vpi)) and ((vpi + 1) <= p.val_count) {
+      is_vec.set(vpi + 1, true);
+    }
+  };
+  let scan_pc: u64 = 0;
+  let scan_n: u64 = p.insts.len();
+  while scan_pc < scan_n {
+    let sins: Ref(Inst) = p.insts.get_ref(scan_pc);
+    if (sins.dst > 0) and (sins.dst <= p.val_count) and is_vec128_ty(sins.ty) and (sins.op != Op::Alloca) {
+      is_vec.set(sins.dst, true);
+    }
+    if sins.op == Op::Alloca {
+      let sbytes: u64 = sins.imm * sins.ty.bytes();
+      let swords: u64 = ((if sbytes == 0 { 1 } else { sbytes }) + 7) / 8;
+      out::write("  uint64_t a_");
+      emit_val(sins.dst) ?{ out: out };
+      out::write("[");
+      emit_u64(swords) ?{ out: out };
+      out::write("] = {0};\n");
+    }
+    scan_pc = scan_pc + 1;
+  };
+  let vi: u64 = 1;
+  let emitted_vars: u64 = 0;
+  while vi <= p.val_count {
+    let skip_v: bool = ((vi < is_c.len()) and is_c.get(vi)) or is_vec.get(vi);
+    if skip_v == false {
+      if (emitted_vars % 12) == 0 {
+        if emitted_vars > 0 { out::write(";\n"); }
+        out::write("  uint64_t ");
+      } else {
+        out::write(", ");
+      }
+      emit_val(vi) ?{ out: out };
+      out::write("=0");
+      emitted_vars = emitted_vars + 1;
+    }
+    vi = vi + 1;
+  };
+  if emitted_vars > 0 {
+    out::write(";\n");
+  }
+  let vvi: u64 = 1;
+  while vvi <= p.val_count {
+    if is_vec.get(vvi) {
+      out::write("  lain_v128_t ");
+      emit_val(vvi) ?{ out: out };
+      out::write(" = lain_v128_zero();\n");
+    }
+    vvi = vvi + 1;
+  };
+  for pi in 0..p.params.len() {
+    out::write("  ");
+    emit_val(pi + 1) ?{ out: out };
+    out::write(" = a");
+    emit_u64(pi) ?{ out: out };
+    out::write(";\n");
+  };
+  let pc: u64 = 0;
+  let n: u64 = p.insts.len();
+  let cur_ld: u64 = 0;
+  while pc < n {
+    let cins: Ref(Inst) = p.insts.get_ref(pc);
+    if cins.op == Op::Loop {
+      cur_ld = cur_ld + 1;
+    } else if cins.op == Op::EndLoop {
+      if cur_ld > 0 { cur_ld = cur_ld - 1; }
+    }
+    emit_inst(m, p, pc, cur_ld, ref_of(is_c), ref_of(c_vals)) ?{ out: out };
+    pc = pc + 1;
+  };
+  is_c.deinit();
+  c_vals.deinit();
+  out::write("}\n\n");
+};
+
+pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _portable: bool) ?{ out: io::Sink } !{ OomErr } -> bool {
+  let need_stdio: bool = false;
+  let need_stdlib: bool = false;
+  let need_argv: bool = false;
+  let need_memset: bool = false;
+  let need_atomic: bool = false;
+  let need_simd: bool = false;
+  let si: u64 = 0;
+  let n: u64 = m.procs.len();
+  while si < n {
+    let sp: Ref(Proc) = m.procs.get_ref(si);
+    if sp.is_extern {
+      if is_stdio_extern(sp.link_name) { need_stdio = true; }
+      if is_stdlib_wrapped_extern(sp.link_name) { need_stdlib = true; }
+      if is_argv_extern(sp.link_name) { need_argv = true; }
+      if is_atomic_extern(sp.link_name) { need_atomic = true; }
+    } else {
+      let pc: u64 = 0;
+      let plen: u64 = sp.insts.len();
+      let scan_ld: u64 = 0;
+      while pc < plen {
+        let sins: Ref(Inst) = sp.insts.get_ref(pc);
+        if (sins.op == Op::Ctz) or ((sins.op as u64) >= (Op::VecSplat as u64)) or is_vec128_ty(sins.ty) {
+          need_simd = true;
+        }
+        if sins.op == Op::Loop {
+          scan_ld = scan_ld + 1;
+        } else if sins.op == Op::EndLoop {
+          if scan_ld > 0 { scan_ld = scan_ld - 1; }
+        } else if (sins.op == Op::Alloca) and (scan_ld > 0) {
+          if (sins.imm * sins.ty.bytes()) > 0 {
+            need_memset = true;
+          }
+        }
+        pc = pc + 1;
+      };
+    }
+    si = si + 1;
+  };
+  emit_preamble_for(need_stdio, need_stdlib, need_argv, need_memset, need_atomic, need_simd, _portable) ?{ out: out };
+  emit_data(m, _portable) ?{ out: out };
+  for i in 0..n {
+    let sp: Ref(Proc) = m.procs.get_ref(i);
+    if (sp.is_extern == false) or (is_preamble_extern(sp.link_name) == false) {
+      emit_proc_sig(sp, i) ?{ out: out };
+      out::write(";\n");
+    }
+  };
+  out::write("\n");
+  for j in 0..n {
+    emit_proc(m, j) ?{ out: out };
+    let ep: Ref(Proc) = m.procs.get_ref(j);
+    if (ep.is_extern == false) and is_mangled_export(ep.link_name) {
+      emit_c_ty(ep.ret_ty) ?{ out: out };
+      out::write(" ");
+      out::write(ep.link_name);
+      out::write("(");
+      let np: u64 = ep.params.len();
+      if np == 0 {
+        out::write("void");
+      } else {
+        for pi in 0..np {
+          if pi > 0 { out::write(", "); }
+          emit_c_ty(ep.params.get(pi)) ?{ out: out };
+          out::write(" a");
+          emit_u64(pi) ?{ out: out };
+        };
+      }
+      out::write(") { ");
+      let is_void: bool = match ep.ret_ty { Void => true, _ => false };
+      if is_void == false {
+        out::write("return ");
+      }
+      out::write("p_");
+      emit_u64(j) ?{ out: out };
+      out::write("(");
+      for pi2 in 0..np {
+        if pi2 > 0 { out::write(", "); }
+        out::write("a");
+        emit_u64(pi2) ?{ out: out };
+      };
+      out::write("); }\n");
+    }
+  };
+  if entry.len > 0 {
+    for ei in 0..n {
+      let ep: Ref(Proc) = m.procs.get_ref(ei);
+      if str::eq(ep.name, entry) {
+        let entry_is_void: bool = match ep.ret_ty {
+          Void => true,
+          _ => false,
+        };
+        if need_argv {
+          out::write("int main(int argc, char **argv) { g_lain_argc = argc; g_lain_argv = argv; ");
+        } else {
+          out::write("int main(void) { ");
+        }
+        if entry_is_void == false {
+          out::write("return (int)");
+        }
+        out::write("p_");
+        emit_u64(ei) ?{ out: out };
+        if entry_is_void {
+          out::write("(); return 0; }\n");
+        } else {
+          out::write("(); }\n");
+        }
+        return true;
+      }
+    };
+    return false;
+  }
+  return true;
+};
+
+pub let emit_module = func(m: Ref(IrModule), entry: Slice(u8)) ?{ out: io::Sink } !{ OomErr } -> bool {
+  return emit_module_for_target(m, entry, false) ?{ out: out };
+};

@@ -1,0 +1,165 @@
+use import("std::collections")::{ Vec };
+use import("std::str")::{ eq };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, IrModule };
+use import("kernel::ir::opt::cfg")::{ relink_structured_pcs };
+
+let is_inlinable_leaf = func(p: Ref(Proc), entry: Slice(u8)) -> bool {
+  if p.is_extern {
+    return false;
+  }
+  if (entry.len > 0) and eq(p.name, entry) {
+    return false;
+  }
+  let n: u64 = p.insts.len();
+  if (n == 0) or (n > 14) {
+    return false;
+  }
+  let pc: u64 = 0;
+  while pc < n {
+    let op: Op = p.insts.get_ref(pc).op;
+    if (op == Op::Loop) or (op == Op::EndLoop) or (op == Op::Break) or (op == Op::Continue) or
+       (op == Op::Switch) or (op == Op::Case) or (op == Op::Default) or (op == Op::EndSwitch) or
+       (op == Op::Alloca) or (op == Op::Call) or (op == Op::CallIndirect) or (op == Op::SymAddr) or
+       (op == Op::Param) or (op == Op::Assume) or (op == Op::Unreachable) {
+      return false;
+    }
+    if op == Op::Return {
+      if pc != (n - 1) {
+        return false;
+      }
+    }
+    pc = pc + 1;
+  };
+  return p.insts.get_ref(n - 1).op == Op::Return;
+};
+
+let remap_val = func(v: u64, base: u64, max_v: u64) -> u64 {
+  if (v > 0) and (v <= max_v) {
+    return v + base;
+  }
+  return v;
+};
+
+let inline_into_proc = func(m: Ref(IrModule), caller_id: u64, inlinable: Ref(Vec(bool))) !{ OomErr } -> u64 {
+  let p_ref: Ref(Proc) = m.procs.get_ref(caller_id);
+  if p_ref.is_extern {
+    return 0;
+  }
+  let n: u64 = p_ref.insts.len();
+  if (n == 0) or (n > 1200) {
+    return 0;
+  }
+  let has_target: bool = false;
+  let ci: u64 = 0;
+  while ci < n {
+    let ins: Ref(Inst) = p_ref.insts.get_ref(ci);
+    if (ins.op == Op::Call) and (ins.a != caller_id) and (ins.a < inlinable.len()) and inlinable.get(ins.a) {
+      let callee: Ref(Proc) = m.procs.get_ref(ins.a);
+      if ins.c == callee.params.len() {
+        has_target = true;
+        ci = n;
+      }
+    }
+    ci = ci + 1;
+  };
+  if has_target == false {
+    return 0;
+  }
+
+  let new_insts: Vec(Inst) = Vec(Inst)::new();
+  let cur_vc: u64 = p_ref.val_count;
+  let inlined: u64 = 0;
+  let pc: u64 = 0;
+  while pc < n {
+    let ins: Inst = p_ref.insts.get(pc);
+    if (ins.op == Op::Call) and (ins.a != caller_id) and (ins.a < inlinable.len()) and inlinable.get(ins.a) and (new_insts.len() <= 1600) {
+      let callee: Ref(Proc) = m.procs.get_ref(ins.a);
+      if ins.c == callee.params.len() {
+        let base: u64 = cur_vc;
+        let c_vc: u64 = callee.val_count;
+        cur_vc = cur_vc + c_vc;
+        for pi in 0..ins.c {
+          let arg_v: u64 = p_ref.call_args.get(ins.b + pi);
+          new_insts.push(Inst {
+            op: Op::Bitcast,
+            ty: callee.params.get(pi),
+            dst: base + pi + 1,
+            a: arg_v,
+            b: 0,
+            c: 0,
+            imm: 0,
+            aux: 0
+          });
+        };
+        let cpc: u64 = 0;
+        let cn: u64 = callee.insts.len();
+        while cpc < cn {
+          let cins: Inst = callee.insts.get(cpc);
+          if cins.op == Op::Return {
+            if (ins.dst != 0) and (cins.a != 0) {
+              new_insts.push(Inst {
+                op: Op::Bitcast,
+                ty: ins.ty,
+                dst: ins.dst,
+                a: remap_val(cins.a, base, c_vc),
+                b: 0,
+                c: 0,
+                imm: 0,
+                aux: 0
+              });
+            }
+          } else {
+            let ndst: u64 = remap_val(cins.dst, base, c_vc);
+            let na: u64 = if cins.op == Op::Else { 0 } else { remap_val(cins.a, base, c_vc) };
+            let nb: u64 = if cins.op == Op::If { 0 } else { remap_val(cins.b, base, c_vc) };
+            let nc: u64 = if cins.op == Op::If { 0 } else { cins.c };
+            new_insts.push(Inst {
+              op: cins.op,
+              ty: cins.ty,
+              dst: ndst,
+              a: na,
+              b: nb,
+              c: nc,
+              imm: cins.imm,
+              aux: cins.aux
+            });
+          }
+          cpc = cpc + 1;
+        };
+        inlined = inlined + 1;
+        pc = pc + 1;
+      } else {
+        new_insts.push(ins);
+        pc = pc + 1;
+      }
+    } else {
+      new_insts.push(ins);
+      pc = pc + 1;
+    }
+  };
+  if inlined > 0 {
+    let p_mut: Mut(Proc) = m.procs.get_mut(caller_id);
+    p_mut.val_count = cur_vc;
+    p_mut.insts.deinit();
+    p_mut.insts = reloc(new_insts);
+    relink_structured_pcs(p_mut);
+  } else {
+    new_insts.deinit();
+  }
+  return inlined;
+};
+
+pub let inline_small_procs = func(m: Mut(IrModule), entry: Slice(u8)) !{ OomErr } -> u64 {
+  let n: u64 = m.procs.len();
+  let inlinable: Vec(bool) = Vec(bool)::new();
+  for i in 0..n {
+    inlinable.push(is_inlinable_leaf(m.procs.get_ref(i), entry));
+  };
+  let total: u64 = 0;
+  for pid in 0..n {
+    total = total + inline_into_proc(ref_of(deref(m)), pid, ref_of(inlinable));
+  };
+  inlinable.deinit();
+  return total;
+};
