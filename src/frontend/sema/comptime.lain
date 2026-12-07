@@ -1,7 +1,7 @@
-use import("std::mem")::{ OomErr };
+use import("std::mem")::{ OomErr, align_up };
 use import("std::option")::{ Option };
 use import("frontend::syntax::span")::{ Span };
-use import("frontend::sema::hir")::{ HirModule, HirExprId, TypeId, SemaErr, SemaErrKind, SemaFail };
+use import("frontend::sema::hir")::{ HirModule, HirExprId, TypeId, StructInfo, FieldInfo, SemaErr, SemaErrKind, SemaFail };
 use import("frontend::lower::emit")::{ lower_eval_expr, LowerFail };
 use import("kernel::ir::model")::{ IrModule };
 use import("kernel::ir::verify")::{ verify_module, VerifyErr };
@@ -9,56 +9,157 @@ use import("kernel::ir::opt::reach")::{ prune_unreachable };
 use import("kernel::ir::opt")::{ optimize_module };
 use import("kernel::vm::trap")::{ VmTrap };
 use import("kernel::vm::engine")::{ SliceOutcome };
+use import("kernel::vm::vspace")::{ VSpace };
+use import("kernel::vm::cspace")::{ CSpace, CapEntry };
 use import("kernel::vm::sched")::{ Limits, Sched };
 
-let run_sched_eval = func(ir: Ref(IrModule), entry_name: Slice(u8))
-  !{ OomErr, VmTrap } -> Option(u64)
-{
-  let limits: Limits = Limits {
-    fuel_slice: 100000,
-    max_call_depth: 32,
-    stack_cap: 16384,
-    heap_cap: 65536
+pub {
+  let CT_SCALAR: u8 = 0;
+  let CT_TYPE: u8 = 1;
+  let CT_FIELD: u8 = 2;
+  let CT_SYNTAX: u8 = 3;
+  let ct_pack = func(tag: u8, payload: u64) -> u64 { return ((tag as u64) << 60) | (payload & 1152921504606846975);
   };
-  let empty_args: Slice(u64) = make_slice(Slice(u64), null_ref(Ref(u64)), 0);
-  let res: SliceOutcome = Sched::apply(ir, entry_name, empty_args, limits);
-  return match res {
-    Done(val) => Option(u64)::some(val),
-    _ => Option(u64)::none(),
+  let ct_tag = func(h: u64) -> u8 { return (h >> 60) as u8;
+  };
+  let ct_payload = func(h: u64) -> u64 { return h & 1152921504606846975;
+  };
+  let ct_pack_field = func(sidx: u32, fidx: u32) -> u64 { return ct_pack(CT_FIELD, ((sidx as u64) << 28) | (fidx as u64));
+  };
+  let ct_field_struct = func(h: u64) -> u32 { return (ct_payload(h) >> 28) as u32;
+  };
+  let ct_field_idx = func(h: u64) -> u32 { return (ct_payload(h) & 268435455) as u32;
   };
 };
 
-let run_verify_eval = func(ir: Mut(IrModule), entry_name: Slice(u8))
-  !{ OomErr, VerifyErr } -> Option(u64)
+let hir_type_kind = func(hir: Ref(HirModule), tid: TypeId) -> u64 {
+  return match hir.type_at(tid) {
+    Void => 0,
+    Bool => 1,
+    Int(_) => 2,
+    Float(_) => 3,
+    Ref(_) => 4,
+    Mut(_) => 4,
+    Fn(_) => 5,
+    FnPtr(_) => 5,
+    Struct(_) => 6,
+    Enum(_) => 7,
+    Array(_) => 8,
+    Simd(_) => 9,
+  };
+};
+
+let cap_target_os = func(ctx_raw: u64, _vs: Mut(VSpace), _args: Slice(u64)) -> u64 { return ctx_raw;
+};
+
+let cap_type_tid = func(h: u64) -> Option(TypeId) {
+  return if ct_tag(h) != CT_TYPE { Option(TypeId)::none() } else { Option(TypeId)::some(TypeId { idx: ct_payload(h) as u32 }) };
+};
+
+let cap_field_hdr = func(ctx_raw: u64, h: u64) -> Option(FieldInfo) {
+  if ct_tag(h) != CT_FIELD { return Option(FieldInfo)::none(); }
+  let hir: Ref(HirModule) = ptr_cast(Ref(HirModule), ctx_raw);
+  let si: StructInfo = hir.struct_at(ct_field_struct(h));
+  let fidx: u32 = ct_field_idx(h);
+  if fidx >= si.fields.len { return Option(FieldInfo)::none(); }
+  return Option(FieldInfo)::some(hir.field_at(si.fields.start + fidx));
+};
+
+let cap_type_size = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(tid) = cap_type_tid(args[0]) else { return 0; };
+  return ptr_cast(Ref(HirModule), ctx_raw).type_size(tid) as u64;
+};
+
+let cap_type_align = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(tid) = cap_type_tid(args[0]) else { return 0; };
+  return ptr_cast(Ref(HirModule), ctx_raw).type_align(tid) as u64;
+};
+
+let cap_type_kind = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(tid) = cap_type_tid(args[0]) else { return 0; };
+  return hir_type_kind(ptr_cast(Ref(HirModule), ctx_raw), tid);
+};
+
+let cap_field_count = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(tid) = cap_type_tid(args[0]) else { return 0; };
+  let hir: Ref(HirModule) = ptr_cast(Ref(HirModule), ctx_raw);
+  return match hir.type_at(tid) { Struct(sidx) => hir.struct_at(sidx).fields.len as u64, _ => 0 };
+};
+
+let cap_field_at = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(tid) = cap_type_tid(args[0]) else { return 0; };
+  let hir: Ref(HirModule) = ptr_cast(Ref(HirModule), ctx_raw);
+  return match hir.type_at(tid) {
+    Struct(sidx) => if args[1] < (hir.struct_at(sidx).fields.len as u64) { ct_pack_field(sidx, args[1] as u32) } else { 0 },
+    _ => 0,
+  };
+};
+
+let cap_field_offset = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(fi) = cap_field_hdr(ctx_raw, args[0]) else { return 0; };
+  return fi.offset as u64;
+};
+
+let cap_field_ty = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(fi) = cap_field_hdr(ctx_raw, args[0]) else { return 0; };
+  return ct_pack(CT_TYPE, fi.ty.idx as u64);
+};
+
+let cap_field_name_len = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(fi) = cap_field_hdr(ctx_raw, args[0]) else { return 0; };
+  return fi.name.len;
+};
+
+let cap_field_name_byte = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let Some(fi) = cap_field_hdr(ctx_raw, args[0]) else { return 0; };
+  return if args[1] < fi.name.len { fi.name[args[1]] as u64 } else { 0 };
+};
+
+pub let register_type_caps = func(cs: Mut(CSpace), hir: Ref(HirModule), target_os: u64) !{ OomErr } {
+  let hctx: u64 = ptr_of(deref(hir)) as u64;
+  cs.register(CapEntry { name: "__cap_target_os", param_count: 0, has_ret: true, handler: cap_target_os, ctx: target_os });
+  cs.register(CapEntry { name: "__cap_type_size", param_count: 1, has_ret: true, handler: cap_type_size, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_type_align", param_count: 1, has_ret: true, handler: cap_type_align, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_type_kind", param_count: 1, has_ret: true, handler: cap_type_kind, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_field_count", param_count: 1, has_ret: true, handler: cap_field_count, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_field_at", param_count: 2, has_ret: true, handler: cap_field_at, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_field_offset", param_count: 1, has_ret: true, handler: cap_field_offset, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_field_ty", param_count: 1, has_ret: true, handler: cap_field_ty, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_field_name_len", param_count: 1, has_ret: true, handler: cap_field_name_len, ctx: hctx });
+  cs.register(CapEntry { name: "__cap_field_name_byte", param_count: 2, has_ret: true, handler: cap_field_name_byte, ctx: hctx });
+};
+
+let run_sched_eval = func(ir: Ref(IrModule), entry_name: Slice(u8), cs: Ref(CSpace))
+!{ OomErr, VmTrap } -> Option(u64)
+{
+  let limits: Limits = Limits { fuel_slice: 100000, max_call_depth: 32, stack_cap: 16384, heap_cap: 65536 };
+  let empty_args: Slice(u64) = make_slice(Slice(u64), null_ref(Ref(u64)), 0);
+  let res: SliceOutcome = Sched::apply_with_caps(ir, entry_name, empty_args, cs, limits);
+  return match res { Done(val) => Option(u64)::some(val), _ => Option(u64)::none(), };
+};
+
+let run_verify_eval = func(ir: Mut(IrModule), entry_name: Slice(u8), cs: Ref(CSpace))
+!{ OomErr, VerifyErr } -> Option(u64)
 {
   prune_unreachable(ir, entry_name);
   verify_module(ir);
   optimize_module(ir);
-  return handle run_sched_eval(ir, entry_name) with {
-    return(v) => v,
-    fail(_) => Option(u64)::none(),
-  };
+  return handle run_sched_eval(ir, entry_name, cs) with { return(v) => v, fail(_) => Option(u64)::none(), };
 };
 
-let run_lower_eval = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, entry_name: Slice(u8))
-  !{ OomErr, LowerFail } -> Option(u64)
+let run_lower_eval = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, entry_name: Slice(u8), cs: Ref(CSpace))
+!{ OomErr, LowerFail } -> Option(u64)
 {
   let ir: IrModule = lower_eval_expr(hir, expr_id, ret_ty, entry_name);
-  let res: Option(u64) = handle run_verify_eval(mut_of(ir), entry_name) with {
-    return(v) => v,
-    fail(_) => Option(u64)::none(),
-  };
+  let res: Option(u64) = handle run_verify_eval(mut_of(ir), entry_name, cs) with { return(v) => v, fail(_) => Option(u64)::none(), };
   IrModule::deinit(mut_of(ir));
   return res;
 };
 
-pub let eval_hir_u64 = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, span: Span)
-  !{ OomErr, SemaFail } -> u64
+pub let eval_hir_with_caps = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, cs: Ref(CSpace), span: Span)
+!{ OomErr, SemaFail } -> u64
 {
-  let res: Option(u64) = handle run_lower_eval(hir, expr_id, ret_ty, "__ct_eval") with {
-    return(v) => v,
-    fail(_) => Option(u64)::none(),
-  };
+  let res: Option(u64) = handle run_lower_eval(hir, expr_id, ret_ty, "__ct_eval", cs) with { return(v) => v, fail(_) => Option(u64)::none(), };
   return match res {
     Some(v) => v,
     None => {
@@ -68,8 +169,18 @@ pub let eval_hir_u64 = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: Typ
   };
 };
 
-pub let eval_hir_bool = func(hir: Ref(HirModule), expr_id: HirExprId, bool_ty: TypeId, span: Span)
-  !{ OomErr, SemaFail } -> bool
+pub let eval_hir_u64 = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, target_os: u64, span: Span)
+!{ OomErr, SemaFail } -> u64
 {
-  return eval_hir_u64(hir, expr_id, bool_ty, span)! != 0;
+  let cs: CSpace = CSpace::new();
+  register_type_caps(mut_of(cs), hir, target_os);
+  cs.freeze();
+  let v: u64 = eval_hir_with_caps(hir, expr_id, ret_ty, ref_of(cs), span);
+  cs.entries.deinit();
+  return v;
+};
+
+pub let eval_hir_bool = func(hir: Ref(HirModule), expr_id: HirExprId, bool_ty: TypeId, target_os: u64, span: Span)
+!{ OomErr, SemaFail } -> bool
+{ return eval_hir_u64(hir, expr_id, bool_ty, target_os, span)! != 0;
 };

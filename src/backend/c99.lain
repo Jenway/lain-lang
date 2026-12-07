@@ -1,26 +1,23 @@
 use import("std::option")::{ Option };
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
-use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, MemAxiom };
+use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, MemAxiom, is_vec128_ty, is_mangled_export, find_loop_pc_before, find_value_block, build_def_counts, mask_bits };
 let io = import("std::io");
 let str = import("std::str");
 
 let emit_u64 = func(v: u64) ?{ out: io::Sink } {
-  if v == 0 {
-    out::write("0");
+  if v == 0 { out::write("0");
     return;
   }
   let buf: Array(u8, 32) = [0; 32];
   let n: u64 = 0;
   let cur: u64 = v;
-  while cur > 0 {
-    buf[n] = (48 + (cur % 10)) as u8;
+  while cur > 0 { buf[n] = (48 + (cur % 10)) as u8;
     n = n + 1;
     cur = cur / 10;
   };
   let rev: Array(u8, 32) = [0; 32];
-  for i in 0..n {
-    rev[i] = buf[n - 1 - i];
+  for i in 0..n { rev[i] = buf[n - 1 - i];
   };
   out::write(make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(rev)), n));
 };
@@ -39,72 +36,53 @@ let emit_rval = func(id: u64, is_c: Ref(Vec(bool)), c_vals: Ref(Vec(u64))) ?{ ou
   }
 };
 
-let is_vec128_ty = func(t: Ty) -> bool {
-  return match t {
-    Vec(n) => n == 128,
-    _ => false,
-  };
-};
-
-let emit_c_ty = func(t: Ty) ?{ out: io::Sink } {
+let emit_c_ty_impl = func(t: Ty, is_ext: bool) ?{ out: io::Sink } {
   match t {
     Void => out::write("void"),
     Bits(_) => out::write("uint64_t"),
-    Float(n) => if n == 32 { out::write("float"); } else { out::write("double"); },
-    Vec(n) => if n == 128 { out::write("lain_v128_t"); } else { out::write("uint64_t"); },
-    Addr => out::write("uint64_t"),
+    Float(n) => out::write(if n == 32 { "float" } else { "double" }),
+    Vec(n) => out::write(if (is_ext == false) and (n == 128) { "lain_v128_t" } else { "uint64_t" }),
+    Addr => out::write(if is_ext { "void *" } else { "uint64_t" }),
   };
 };
 
-let emit_extern_c_ty = func(t: Ty) ?{ out: io::Sink } {
-  match t {
-    Void => out::write("void"),
-    Bits(_) => out::write("uint64_t"),
-    Float(n) => if n == 32 { out::write("float"); } else { out::write("double"); },
-    Vec(_) => out::write("uint64_t"),
-    Addr => out::write("void *"),
-  };
+let emit_c_ty = func(t: Ty) ?{ out: io::Sink } { emit_c_ty_impl(t, false) ?{ out: out };
+};
+
+let emit_extern_c_ty = func(t: Ty) ?{ out: io::Sink } { emit_c_ty_impl(t, true) ?{ out: out };
 };
 
 let is_addr_ty = func(t: Ty) -> bool {
-  return match t {
-    Addr => true,
-    _ => false,
-  };
+  return match t { Addr => true, _ => false, };
 };
 
 let is_stdio_wrapped_extern = func(name: Slice(u8)) -> bool {
   return str::eq(name, "fopen") or str::eq(name, "fclose") or
-         str::eq(name, "fseek") or str::eq(name, "ftell") or str::eq(name, "fread") or
-         str::eq(name, "fwrite") or str::eq(name, "fflush") or str::eq(name, "remove") or
-         str::eq(name, "putchar");
+  str::eq(name, "fseek") or str::eq(name, "ftell") or str::eq(name, "fread") or
+  str::eq(name, "fwrite") or str::eq(name, "fflush") or str::eq(name, "remove") or
+  str::eq(name, "putchar");
 };
 
-let is_stdlib_wrapped_extern = func(name: Slice(u8)) -> bool {
-  return str::eq(name, "system") or str::eq(name, "getenv") or str::eq(name, "exit");
+let is_stdlib_wrapped_extern = func(name: Slice(u8)) -> bool { return str::eq(name, "system") or str::eq(name, "getenv") or str::eq(name, "exit");
 };
 
-let is_stdio_extern = func(name: Slice(u8)) -> bool {
-  return is_stdio_wrapped_extern(name) or str::eq(name, "lain_os_eprint");
+let is_stdio_extern = func(name: Slice(u8)) -> bool { return is_stdio_wrapped_extern(name) or str::eq(name, "lain_os_eprint");
 };
 
-let is_argv_extern = func(name: Slice(u8)) -> bool {
-  return str::eq(name, "lain_os_argc") or str::eq(name, "lain_os_argv_len") or str::eq(name, "lain_os_argv_copy");
+let is_argv_extern = func(name: Slice(u8)) -> bool { return str::eq(name, "lain_os_argc") or str::eq(name, "lain_os_argv_len") or str::eq(name, "lain_os_argv_copy");
 };
 
 let is_atomic_extern = func(name: Slice(u8)) -> bool {
   return str::eq(name, "lain_atomic_load") or str::eq(name, "lain_atomic_store") or
-         str::eq(name, "lain_atomic_add") or str::eq(name, "lain_atomic_cas") or
-         str::eq(name, "lain_atomic_fence");
+  str::eq(name, "lain_atomic_add") or str::eq(name, "lain_atomic_cas") or
+  str::eq(name, "lain_atomic_fence");
 };
 
 let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: bool, need_memset: bool, need_atomic: bool, need_simd: bool, portable: bool) ?{ out: io::Sink } {
   out::write("#include <stdint.h>\n");
-  if need_stdio {
-    out::write("#include <stdio.h>\n");
+  if need_stdio { out::write("#include <stdio.h>\n");
   }
-  if need_stdlib {
-    out::write("#include <stdlib.h>\n");
+  if need_stdlib { out::write("#include <stdlib.h>\n");
   }
   out::write("\nextern void abort(void);\n");
   if portable {
@@ -204,23 +182,20 @@ let emit_data = func(m: Ref(IrModule), portable: bool) ?{ out: io::Sink } {
   while i < n {
     let seg: Ref(DataSeg) = m.datas.get_ref(i);
     if seg.mutable {
-      if (portable == false) and (str::eq(seg.name, "_eff_state") or str::starts_with(seg.name, "_tls_")) {
-        out::write("static _Thread_local uint8_t d_");
-      } else {
-        out::write("static uint8_t d_");
+      if (portable == false) and (str::eq(seg.name, "_eff_state") or str::starts_with(seg.name, "_tls_")) { out::write("static _Thread_local uint8_t d_");
+      } else { out::write("static uint8_t d_");
       }
-    } else {
-      out::write("static const uint8_t d_");
+    } else { out::write("static const uint8_t d_");
     }
     emit_u64(i) ?{ out: out };
     out::write("[] = { ");
     let j: u64 = 0;
     let blen: u64 = seg.bytes.len();
-    if blen == 0 {
-      out::write("0");
+    if blen == 0 { out::write("0");
     } else {
       while j < blen {
-        if j > 0 { out::write(", "); }
+        if j > 0 { out::write(", ");
+        }
         emit_u64(seg.bytes.get(j) as u64) ?{ out: out };
         j = j + 1;
       };
@@ -228,15 +203,14 @@ let emit_data = func(m: Ref(IrModule), portable: bool) ?{ out: io::Sink } {
     out::write(" };\n");
     i = i + 1;
   };
-  if n > 0 { out::write("\n"); }
+  if n > 0 { out::write("\n");
+  }
 };
 
-let is_c_wrapped_extern = func(name: Slice(u8)) -> bool {
-  return is_stdio_wrapped_extern(name) or is_stdlib_wrapped_extern(name);
+let is_c_wrapped_extern = func(name: Slice(u8)) -> bool { return is_stdio_wrapped_extern(name) or is_stdlib_wrapped_extern(name);
 };
 
-let is_preamble_extern = func(name: Slice(u8)) -> bool {
-  return is_stdio_extern(name) or is_stdlib_wrapped_extern(name) or is_argv_extern(name) or is_atomic_extern(name);
+let is_preamble_extern = func(name: Slice(u8)) -> bool { return is_stdio_extern(name) or is_stdlib_wrapped_extern(name) or is_argv_extern(name) or is_atomic_extern(name);
 };
 
 let emit_proc_sig = func(p: Ref(Proc), id: u64) ?{ out: io::Sink } {
@@ -261,11 +235,11 @@ let emit_proc_sig = func(p: Ref(Proc), id: u64) ?{ out: io::Sink } {
   }
   out::write("(");
   let np: u64 = p.params.len();
-  if np == 0 {
-    out::write("void");
+  if np == 0 { out::write("void");
   } else {
     for i in 0..np {
-      if i > 0 { out::write(", "); }
+      if i > 0 { out::write(", ");
+      }
       if p.is_extern and (is_mangled == false) {
         emit_extern_c_ty(p.params.get(i)) ?{ out: out };
       } else {
@@ -279,58 +253,41 @@ let emit_proc_sig = func(p: Ref(Proc), id: u64) ?{ out: io::Sink } {
 };
 
 let emit_bin_sym = func(op: Op) ?{ out: io::Sink } {
-  if op == Op::Add { out::write(" + "); }
-  else if op == Op::Sub { out::write(" - "); }
-  else if op == Op::Mul { out::write(" * "); }
-  else if op == Op::And { out::write(" & "); }
-  else if op == Op::Or { out::write(" | "); }
-  else if op == Op::Xor { out::write(" ^ "); }
-  else if op == Op::Eq { out::write(" == "); }
-  else if op == Op::Ne { out::write(" != "); }
-  else if op == Op::Ult { out::write(" < "); }
-  else if op == Op::Ule { out::write(" <= "); }
-  else if op == Op::Ugt { out::write(" > "); }
-  else { out::write(" >= "); }
+  if op == Op::Add { out::write(" + ");
+  }
+  else if op == Op::Sub { out::write(" - ");
+  }
+  else if op == Op::Mul { out::write(" * ");
+  }
+  else if op == Op::And { out::write(" & ");
+  }
+  else if op == Op::Or { out::write(" | ");
+  }
+  else if op == Op::Xor { out::write(" ^ ");
+  }
+  else if op == Op::Eq { out::write(" == ");
+  }
+  else if op == Op::Ne { out::write(" != ");
+  }
+  else if op == Op::Ult { out::write(" < ");
+  }
+  else if op == Op::Ule { out::write(" <= ");
+  }
+  else if op == Op::Ugt { out::write(" > ");
+  }
+  else { out::write(" >= ");
+  }
 };
 
 let emit_signed_cmp_sym = func(op: Op) ?{ out: io::Sink } {
-  if op == Op::Slt { out::write(" < "); }
-  else if op == Op::Sle { out::write(" <= "); }
-  else if op == Op::Sgt { out::write(" > "); }
-  else { out::write(" >= "); }
-};
-
-let find_value_block = func(p: Ref(Proc), pc: u64) -> Option(u64) {
-  let i: u64 = pc;
-  let depth: u64 = 0;
-  while i > 0 {
-    i = i - 1;
-    let ins: Ref(Inst) = p.insts.get_ref(i);
-    if (ins.op == Op::EndIf) or (ins.op == Op::EndLoop) or (ins.op == Op::EndSwitch) {
-      depth = depth + 1;
-    } else if (ins.op == Op::If) or (ins.op == Op::Loop) or (ins.op == Op::Switch) {
-      if depth > 0 {
-        depth = depth - 1;
-      } else if (ins.op == Op::If) or (ins.op == Op::Switch) {
-        return Option(u64)::some(i);
-      } else {
-        return Option(u64)::none();
-      };
-    };
-  };
-  return Option(u64)::none();
-};
-
-let find_loop_pc = func(p: Ref(Proc), pc: u64, label: u64) -> Option(u64) {
-  let i: u64 = pc;
-  while i > 0 {
-    i = i - 1;
-    let ins: Ref(Inst) = p.insts.get_ref(i);
-    if (ins.op == Op::Loop) and (ins.a == label) {
-      return Option(u64)::some(i);
-    };
-  };
-  return Option(u64)::none();
+  if op == Op::Slt { out::write(" < ");
+  }
+  else if op == Op::Sle { out::write(" <= ");
+  }
+  else if op == Op::Sgt { out::write(" > ");
+  }
+  else { out::write(" >= ");
+  }
 };
 
 let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, is_c: Ref(Vec(bool)), c_vals: Ref(Vec(u64))) ?{ out: io::Sink } {
@@ -345,8 +302,7 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
       emit_u64(ins.imm) ?{ out: out };
       out::write("ULL;\n");
     }
-  } else if op == Op::Param {
-    out::write("  abort();\n");
+  } else if op == Op::Param { out::write("  abort();\n");
   } else if op == Op::SymAddr {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
@@ -359,32 +315,26 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
       emit_u64(ins.a) ?{ out: out };
     }
     out::write(";\n");
-  } else if (op == Op::Udiv) or (op == Op::Urem) {
+  } else if (op == Op::Udiv) or (op == Op::Urem) or (op == Op::Sdiv) or (op == Op::Srem) or (op == Op::Shl) or (op == Op::Lshr) or (op == Op::Ashr) {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
-    if op == Op::Udiv { out::write(" = lain_udiv("); } else { out::write(" = lain_urem("); }
+    let fname: Slice(u8) = match op {
+      Udiv => " = lain_udiv(", Urem => " = lain_urem(",
+      Sdiv => " = lain_sdiv(", Srem => " = lain_srem(",
+      Shl => " = lain_shl(", Lshr => " = lain_lshr(",
+      _ => " = lain_ashr(",
+    };
+    out::write(fname);
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     out::write(", ");
     emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    if (op == Op::Shl) or (op == Op::Lshr) or (op == Op::Ashr) {
+      let bw: u64 = ins.ty.bytes() * 8;
+      let sw: u64 = if bw == 0 { 64 } else { bw };
+      out::write(", ");
+      emit_u64(sw) ?{ out: out };
+    }
     out::write(");\n");
-  } else if (op == Op::Sdiv) or (op == Op::Srem) {
-    out::write("  ");
-    emit_val(ins.dst) ?{ out: out };
-    if op == Op::Sdiv { out::write(" = lain_sdiv("); } else { out::write(" = lain_srem("); }
-    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
-    out::write(", ");
-    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
-    out::write(");\n");
-  } else if (op == Op::Shl) or (op == Op::Lshr) or (op == Op::Ashr) {
-    out::write("  ");
-    emit_val(ins.dst) ?{ out: out };
-    if op == Op::Shl { out::write(" = lain_shl("); }
-    else if op == Op::Lshr { out::write(" = lain_lshr("); }
-    else { out::write(" = lain_ashr("); }
-    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
-    out::write(", ");
-    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
-    out::write(", 64);\n");
   } else if ((k >= (Op::Add as u64)) and (k <= (Op::Xor as u64))) or ((k >= (Op::Eq as u64)) and (k <= (Op::Uge as u64))) {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
@@ -407,7 +357,16 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
       out::write("  ");
       emit_val(ins.dst) ?{ out: out };
       out::write(" = ");
-      emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      let tbits: u64 = ins.ty.bytes() * 8;
+      if (op == Op::Trunc) and (tbits > 0) and (tbits < 64) {
+        out::write("(");
+        emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+        out::write(" & ");
+        emit_u64(mask_bits(tbits)) ?{ out: out };
+        out::write("ULL)");
+      } else {
+        emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+      }
       out::write(";\n");
     }
   } else if op == Op::Alloca {
@@ -446,10 +405,10 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
       }
       out::write(";\n");
     }
-  } else if op == Op::Load {
+  } else if (op == Op::Load) or (op == Op::VecLoad) {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
-    if is_vec128_ty(ins.ty) {
+    if (op == Op::VecLoad) or is_vec128_ty(ins.ty) {
       out::write(" = lain_v128_loadu(");
       emit_rval(ins.a, is_c, c_vals) ?{ out: out };
       out::write(");\n");
@@ -488,12 +447,6 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     out::write(" = lain_v128_splat_u8((uint8_t)");
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     out::write(");\n");
-  } else if op == Op::VecLoad {
-    out::write("  ");
-    emit_val(ins.dst) ?{ out: out };
-    out::write(" = lain_v128_loadu(");
-    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
-    out::write(");\n");
   } else if op == Op::VecEqMask {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
@@ -517,13 +470,11 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     if ins.dst != 0 {
       emit_val(ins.dst) ?{ out: out };
       out::write(" = ");
-      if ext_raw and is_addr_ty(callee.ret_ty) {
-        out::write("(uint64_t)(uintptr_t)");
+      if ext_raw and is_addr_ty(callee.ret_ty) { out::write("(uint64_t)(uintptr_t)");
       }
     }
     if callee.is_extern {
-      if is_c_wrapped_extern(callee.link_name) {
-        out::write("lain_ext_");
+      if is_c_wrapped_extern(callee.link_name) { out::write("lain_ext_");
       }
       out::write(callee.link_name);
     } else {
@@ -532,9 +483,9 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     }
     out::write("(");
     for ai in 0..ins.c {
-      if ai > 0 { out::write(", "); }
-      if ext_raw and (ai < callee.params.len()) and is_addr_ty(callee.params.get(ai)) {
-        out::write("(void *)(uintptr_t)");
+      if ai > 0 { out::write(", ");
+      }
+      if ext_raw and (ai < callee.params.len()) and is_addr_ty(callee.params.get(ai)) { out::write("(void *)(uintptr_t)");
       }
       emit_rval(p.call_args.get(ins.b + ai), is_c, c_vals) ?{ out: out };
     };
@@ -548,11 +499,11 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     out::write("((");
     emit_c_ty(ins.ty) ?{ out: out };
     out::write("(*)(");
-    if ins.c == 0 {
-      out::write("void");
+    if ins.c == 0 { out::write("void");
     } else {
       for ti in 0..ins.c {
-        if ti > 0 { out::write(", "); }
+        if ti > 0 { out::write(", ");
+        }
         out::write("uint64_t");
       };
     }
@@ -560,7 +511,8 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     out::write(")(");
     for ii in 0..ins.c {
-      if ii > 0 { out::write(", "); }
+      if ii > 0 { out::write(", ");
+      }
       emit_rval(p.call_args.get(ins.b + ii), is_c, c_vals) ?{ out: out };
     };
     out::write(");\n");
@@ -569,12 +521,10 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     out::write(") {\n");
   } else if op == Op::Else {
-    if ((pc + 1) < p.insts.len()) and (p.insts.get_ref(pc + 1).op == Op::EndIf) {
-      return;
+    if ((pc + 1) < p.insts.len()) and (p.insts.get_ref(pc + 1).op == Op::EndIf) { return;
     }
     out::write("  } else {\n");
-  } else if op == Op::EndIf {
-    out::write("  }\n");
+  } else if op == Op::EndIf { out::write("  }\n");
   } else if op == Op::Loop {
     out::write("  L_loop_");
     emit_u64(ins.a) ?{ out: out };
@@ -586,7 +536,7 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
     out::write(":;\n");
   } else if op == Op::Break {
     out::write("  ");
-    match find_loop_pc(p, pc, ins.a) {
+    match find_loop_pc_before(p, pc, ins.a) {
       Some(loop_pc) => {
         let lp: Ref(Inst) = p.insts.get_ref(loop_pc);
         if (lp.dst != 0) and (ins.b != 0) {
@@ -599,24 +549,26 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
         emit_u64(ins.a) ?{ out: out };
         out::write(";\n");
       },
-      None => { out::write("abort();\n"); },
+      None => { out::write("abort();\n");
+      },
     }
   } else if op == Op::Continue {
     out::write("  ");
-    match find_loop_pc(p, pc, ins.a) {
+    match find_loop_pc_before(p, pc, ins.a) {
       Some(_) => {
         out::write("goto L_loop_");
         emit_u64(ins.a) ?{ out: out };
         out::write(";\n");
       },
-      None => { out::write("abort();\n"); },
+      None => { out::write("abort();\n");
+      },
     }
   } else if op == Op::Switch {
     out::write("  switch (");
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     if (ins.b > 0) and (ins.b < 64) {
       out::write(" & ");
-      emit_u64(((1 as u64) << ins.b) - 1) ?{ out: out };
+      emit_u64(mask_bits(ins.b)) ?{ out: out };
       out::write("ULL");
     };
     out::write(") { if (0) {\n");
@@ -640,7 +592,8 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
           out::write(";\n");
         };
       },
-      None => { out::write("abort();\n"); },
+      None => { out::write("abort();\n");
+      },
     }
   } else if op == Op::Return {
     out::write("  ");
@@ -649,22 +602,16 @@ let emit_inst = func(m: Ref(IrModule), p: Ref(Proc), pc: u64, loop_depth: u64, i
       emit_rval(ins.a, is_c, c_vals) ?{ out: out };
       out::write(";\n");
     } else {
-      let is_void_ret: bool = match p.ret_ty {
-        Void => true,
-        _ => false,
-      };
-      if is_void_ret {
-        out::write("return;\n");
-      } else {
-        out::write("return 0;\n");
+      let is_void_ret: bool = match p.ret_ty { Void => true, _ => false, };
+      if is_void_ret { out::write("return;\n");
+      } else { out::write("return 0;\n");
       }
     }
   } else if op == Op::Assume {
     out::write("  if (!");
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     out::write(") { abort(); }\n");
-  } else if op == Op::Unreachable {
-    out::write("  abort();\n");
+  } else if op == Op::Unreachable { out::write("  abort();\n");
   }
 };
 
@@ -672,43 +619,32 @@ let build_const_table = func(p: Ref(Proc), is_c: Mut(Vec(bool)), c_vals: Mut(Vec
   let vc: u64 = p.val_count;
   let def_cnt: Vec(u64) = Vec(u64)::new();
   let i: u64 = 0;
-  while i <= vc {
-    def_cnt.push(0);
+  while i <= vc { def_cnt.push(0);
     is_c.push(false);
     c_vals.push(0);
     i = i + 1;
   };
   let pi: u64 = 1;
-  while (pi <= p.params.len()) and (pi <= vc) {
-    def_cnt.set(pi, 1);
+  while (pi <= p.params.len()) and (pi <= vc) { def_cnt.set(pi, 1);
     pi = pi + 1;
   };
   let pc: u64 = 0;
   let n: u64 = p.insts.len();
   while pc < n {
     let ins: Ref(Inst) = p.insts.get_ref(pc);
-    if (ins.dst != 0) and (ins.dst <= vc) {
-      def_cnt.set(ins.dst, def_cnt.get(ins.dst) + 1);
+    if (ins.dst != 0) and (ins.dst <= vc) { def_cnt.set(ins.dst, def_cnt.get(ins.dst) + 1);
     }
     if ins.op == Op::Break {
-      match find_loop_pc(p, pc, ins.a) {
-        Some(lpc) => {
-          let ldst: u64 = p.insts.get_ref(lpc).dst;
-          if (ldst != 0) and (ldst <= vc) {
-            def_cnt.set(ldst, def_cnt.get(ldst) + 1);
-          }
-        },
-        None => {},
+      if let Some(lpc) = find_loop_pc_before(p, pc, ins.a) {
+        let ldst: u64 = p.insts.get_ref(lpc).dst;
+        if (ldst != 0) and (ldst <= vc) { def_cnt.set(ldst, def_cnt.get(ldst) + 1);
+        }
       }
     } else if ins.op == Op::Yield {
-      match find_value_block(p, pc) {
-        Some(hpc) => {
-          let hdst: u64 = p.insts.get_ref(hpc).dst;
-          if (hdst != 0) and (hdst <= vc) {
-            def_cnt.set(hdst, def_cnt.get(hdst) + 1);
-          }
-        },
-        None => {},
+      if let Some(hpc) = find_value_block(p, pc) {
+        let hdst: u64 = p.insts.get_ref(hpc).dst;
+        if (hdst != 0) and (hdst <= vc) { def_cnt.set(hdst, def_cnt.get(hdst) + 1);
+        }
       }
     }
     pc = pc + 1;
@@ -725,15 +661,9 @@ let build_const_table = func(p: Ref(Proc), is_c: Mut(Vec(bool)), c_vals: Mut(Vec
   def_cnt.deinit();
 };
 
-let is_mangled_export = func(name: Slice(u8)) -> bool {
-  if name.len < 7 { return false; }
-  return (name[0] == 108) and (name[1] == 97) and (name[2] == 105) and (name[3] == 110) and (name[4] == 95) and (name[5] == 95);
-};
-
 let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
   let p: Ref(Proc) = m.procs.get_ref(id);
-  if p.is_extern {
-    return;
+  if p.is_extern { return;
   }
   emit_proc_sig(p, id) ?{ out: out };
   out::write(" {\n");
@@ -742,21 +672,18 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
   build_const_table(p, mut_of(is_c), mut_of(c_vals));
   let is_vec: Vec(bool) = Vec(bool)::new();
   let vinit: u64 = 0;
-  while vinit <= p.val_count {
-    is_vec.push(false);
+  while vinit <= p.val_count { is_vec.push(false);
     vinit = vinit + 1;
   };
   for vpi in 0..p.params.len() {
-    if is_vec128_ty(p.params.get(vpi)) and ((vpi + 1) <= p.val_count) {
-      is_vec.set(vpi + 1, true);
+    if is_vec128_ty(p.params.get(vpi)) and ((vpi + 1) <= p.val_count) { is_vec.set(vpi + 1, true);
     }
   };
   let scan_pc: u64 = 0;
   let scan_n: u64 = p.insts.len();
   while scan_pc < scan_n {
     let sins: Ref(Inst) = p.insts.get_ref(scan_pc);
-    if (sins.dst > 0) and (sins.dst <= p.val_count) and is_vec128_ty(sins.ty) and (sins.op != Op::Alloca) {
-      is_vec.set(sins.dst, true);
+    if (sins.dst > 0) and (sins.dst <= p.val_count) and is_vec128_ty(sins.ty) and (sins.op != Op::Alloca) { is_vec.set(sins.dst, true);
     }
     if sins.op == Op::Alloca {
       let sbytes: u64 = sins.imm * sins.ty.bytes();
@@ -775,10 +702,10 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
     let skip_v: bool = ((vi < is_c.len()) and is_c.get(vi)) or is_vec.get(vi);
     if skip_v == false {
       if (emitted_vars % 12) == 0 {
-        if emitted_vars > 0 { out::write(";\n"); }
+        if emitted_vars > 0 { out::write(";\n");
+        }
         out::write("  uint64_t ");
-      } else {
-        out::write(", ");
+      } else { out::write(", ");
       }
       emit_val(vi) ?{ out: out };
       out::write("=0");
@@ -786,8 +713,7 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
     }
     vi = vi + 1;
   };
-  if emitted_vars > 0 {
-    out::write(";\n");
+  if emitted_vars > 0 { out::write(";\n");
   }
   let vvi: u64 = 1;
   while vvi <= p.val_count {
@@ -810,16 +736,17 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
   let cur_ld: u64 = 0;
   while pc < n {
     let cins: Ref(Inst) = p.insts.get_ref(pc);
-    if cins.op == Op::Loop {
-      cur_ld = cur_ld + 1;
+    if cins.op == Op::Loop { cur_ld = cur_ld + 1;
     } else if cins.op == Op::EndLoop {
-      if cur_ld > 0 { cur_ld = cur_ld - 1; }
+      if cur_ld > 0 { cur_ld = cur_ld - 1;
+      }
     }
     emit_inst(m, p, pc, cur_ld, ref_of(is_c), ref_of(c_vals)) ?{ out: out };
     pc = pc + 1;
   };
   is_c.deinit();
   c_vals.deinit();
+  is_vec.deinit();
   out::write("}\n\n");
 };
 
@@ -835,26 +762,28 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
   while si < n {
     let sp: Ref(Proc) = m.procs.get_ref(si);
     if sp.is_extern {
-      if is_stdio_extern(sp.link_name) { need_stdio = true; }
-      if is_stdlib_wrapped_extern(sp.link_name) { need_stdlib = true; }
-      if is_argv_extern(sp.link_name) { need_argv = true; }
-      if is_atomic_extern(sp.link_name) { need_atomic = true; }
+      if is_stdio_extern(sp.link_name) { need_stdio = true;
+      }
+      if is_stdlib_wrapped_extern(sp.link_name) { need_stdlib = true;
+      }
+      if is_argv_extern(sp.link_name) { need_argv = true;
+      }
+      if is_atomic_extern(sp.link_name) { need_atomic = true;
+      }
     } else {
       let pc: u64 = 0;
       let plen: u64 = sp.insts.len();
       let scan_ld: u64 = 0;
       while pc < plen {
         let sins: Ref(Inst) = sp.insts.get_ref(pc);
-        if (sins.op == Op::Ctz) or ((sins.op as u64) >= (Op::VecSplat as u64)) or is_vec128_ty(sins.ty) {
-          need_simd = true;
+        if (sins.op == Op::Ctz) or ((sins.op as u64) >= (Op::VecSplat as u64)) or is_vec128_ty(sins.ty) { need_simd = true;
         }
-        if sins.op == Op::Loop {
-          scan_ld = scan_ld + 1;
+        if sins.op == Op::Loop { scan_ld = scan_ld + 1;
         } else if sins.op == Op::EndLoop {
-          if scan_ld > 0 { scan_ld = scan_ld - 1; }
+          if scan_ld > 0 { scan_ld = scan_ld - 1;
+          }
         } else if (sins.op == Op::Alloca) and (scan_ld > 0) {
-          if (sins.imm * sins.ty.bytes()) > 0 {
-            need_memset = true;
+          if (sins.imm * sins.ty.bytes()) > 0 { need_memset = true;
           }
         }
         pc = pc + 1;
@@ -881,11 +810,11 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
       out::write(ep.link_name);
       out::write("(");
       let np: u64 = ep.params.len();
-      if np == 0 {
-        out::write("void");
+      if np == 0 { out::write("void");
       } else {
         for pi in 0..np {
-          if pi > 0 { out::write(", "); }
+          if pi > 0 { out::write(", ");
+          }
           emit_c_ty(ep.params.get(pi)) ?{ out: out };
           out::write(" a");
           emit_u64(pi) ?{ out: out };
@@ -893,14 +822,14 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
       }
       out::write(") { ");
       let is_void: bool = match ep.ret_ty { Void => true, _ => false };
-      if is_void == false {
-        out::write("return ");
+      if is_void == false { out::write("return ");
       }
       out::write("p_");
       emit_u64(j) ?{ out: out };
       out::write("(");
       for pi2 in 0..np {
-        if pi2 > 0 { out::write(", "); }
+        if pi2 > 0 { out::write(", ");
+        }
         out::write("a");
         emit_u64(pi2) ?{ out: out };
       };
@@ -911,17 +840,12 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
     for ei in 0..n {
       let ep: Ref(Proc) = m.procs.get_ref(ei);
       if str::eq(ep.name, entry) {
-        let entry_is_void: bool = match ep.ret_ty {
-          Void => true,
-          _ => false,
-        };
+        let entry_is_void: bool = match ep.ret_ty { Void => true, _ => false, };
         if need_argv {
           out::write("int main(int argc, char **argv) { g_lain_argc = argc; g_lain_argv = argv; ");
-        } else {
-          out::write("int main(void) { ");
+        } else { out::write("int main(void) { ");
         }
-        if entry_is_void == false {
-          out::write("return (int)");
+        if entry_is_void == false { out::write("return (int)");
         }
         out::write("p_");
         emit_u64(ei) ?{ out: out };
@@ -938,6 +862,5 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
   return true;
 };
 
-pub let emit_module = func(m: Ref(IrModule), entry: Slice(u8)) ?{ out: io::Sink } !{ OomErr } -> bool {
-  return emit_module_for_target(m, entry, false) ?{ out: out };
+pub let emit_module = func(m: Ref(IrModule), entry: Slice(u8)) ?{ out: io::Sink } !{ OomErr } -> bool { return emit_module_for_target(m, entry, false) ?{ out: out };
 };

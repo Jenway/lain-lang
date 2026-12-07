@@ -17,8 +17,7 @@ let find_entry = func(m: Ref(IrModule), name: Slice(u8)) -> Option(u64) {
   let n: u64 = m.procs.len();
   while i < n {
     let p: Ref(Proc) = m.procs.get_ref(i);
-    if str::eq(p.name, name) {
-      return Option(u64)::some(i);
+    if str::eq(p.name, name) { return Option(u64)::some(i);
     }
     i = i + 1;
   };
@@ -26,30 +25,23 @@ let find_entry = func(m: Ref(IrModule), name: Slice(u8)) -> Option(u64) {
 };
 
 pub {
-  let Limits = struct {
-    fuel_slice: u64,
-    max_call_depth: u64,
-    stack_cap: u64,
-    heap_cap: u64
-  };
+  let Limits = struct { fuel_slice: u64, max_call_depth: u64, stack_cap: u64, heap_cap: u64 };
 
   let Sched = module {
     pub {
       let Self = struct {
-        tcbs: Vec(Tcb),
-        ready: Vec(TcbId),
-        ready_head: u64,
-        endpoints: Vec(Endpoint),
-        fuel_slice: u64
+        tcbs: Vec(Tcb), ready: Vec(TcbId), ready_head: u64, endpoints: Vec(Endpoint), fuel_slice: u64, fuel_total: u64,
+        max_fuel: u64
       };
 
       let new = func(fuel_slice: u64) -> Self {
+        let cap: u64 = fuel_slice * 1024;
+        if cap < fuel_slice { cap = 1048576;
+        }
         return Self {
-          tcbs: Vec(Tcb)::new(),
-          ready: Vec(TcbId)::new(),
-          ready_head: 0,
-          endpoints: Vec(Endpoint)::new(),
-          fuel_slice: fuel_slice
+          tcbs: Vec(Tcb)::new(), ready: Vec(TcbId)::new(), ready_head: 0, endpoints: Vec(Endpoint)::new(), fuel_slice: fuel_slice,
+          fuel_total: 0,
+          max_fuel: cap
         };
       };
 
@@ -60,21 +52,15 @@ pub {
       };
 
       let spawn = func(
-        s: Mut(Self),
-        vs: Mut(VSpace),
-        proc_id: u64,
-        slot_count: u64,
-        args: Slice(u64),
-        stack_cap: u64,
-        max_depth: u64
+      s: Mut(Self), vs: Mut(VSpace), proc_id: u64, slot_count: u64, args: Slice(u64), stack_cap: u64,
+      max_depth: u64
       ) !{ VmTrap, OomErr } -> TcbId {
         let sid: SegId = vs.alloc_stack(stack_cap);
         vs.borrow(sid);
         let tid: TcbId = TcbId { id: s.tcbs.len() };
         let t: Tcb = Tcb::new(tid, sid, max_depth);
         t.push_frame(proc_id, 0, slot_count, 0, 0, false);
-        for i in 0..args.len {
-          t.slots.set(i + 1, args[i]);
+        for i in 0..args.len { t.slots.set(i + 1, args[i]);
         };
         s.tcbs.push(reloc(t));
         s.ready.push(tid);
@@ -84,12 +70,10 @@ pub {
       let ep_send = func(s: Mut(Self), ep_id: EpId, sender: TcbId, msg: u64) !{ OomErr } -> bool {
         let ep: Mut(Endpoint) = s.endpoints.get_mut(ep_id.id);
         return match ep.try_send(sender, msg) {
-          Some(peer) => {
-            let pt: Mut(Tcb) = s.tcbs.get_mut(peer.id);
+          Some(peer) => { let pt: Mut(Tcb) = s.tcbs.get_mut(peer.id);
             pt.status = VmStatus::Ready;
             s.ready.push(peer);
-            true
-          },
+            true },
           None => false,
         };
       };
@@ -116,11 +100,18 @@ pub {
           let out: SliceOutcome = Engine::run_slice(img, vs, cs, tcb, s.fuel_slice);
           match out {
             FuelSlice => {
+              s.fuel_total = s.fuel_total + s.fuel_slice;
+              if (s.max_fuel > 0) and (s.fuel_total >= s.max_fuel) {
+                vs.set_accessible(tcb.stack_seg, 0);
+                vs.end_borrow(tcb.stack_seg);
+                return SliceOutcome::Trapped {
+                  Trap { reason: Trap::Reason::CapacityExceeded { s.fuel_total }, proc_id: 0, pc: 0 }
+                };
+              }
               tcb.status = VmStatus::Ready;
               s.ready.push(tid);
             },
-            Blocked(_) => {
-              tcb.status = VmStatus::Blocked;
+            Blocked(_) => { tcb.status = VmStatus::Blocked;
             },
             Done(val) => {
               tcb.status = VmStatus::Done;
@@ -142,7 +133,7 @@ pub {
         return SliceOutcome::Done { r0.result };
       };
 
-      let apply = func(m: Ref(IrModule), entry: Slice(u8), args: Slice(u64), limits: Limits) !{ VmTrap, OomErr } -> SliceOutcome {
+      let apply_with_caps = func(m: Ref(IrModule), entry: Slice(u8), args: Slice(u64), cs: Ref(CSpace), limits: Limits) !{ VmTrap, OomErr } -> SliceOutcome {
         let entry_id: u64 = match find_entry(m, entry) {
           Some(id) => id,
           None => perform VmTrap::fail(Trap { reason: Trap::Reason::Unreachable, proc_id: 0, pc: 0 }),
@@ -150,53 +141,18 @@ pub {
         let img: Image = Image::load(m);
         let vs: VSpace = VSpace::new(limits.heap_cap);
         img.mount(mut_of(vs));
-        let cs: CSpace = CSpace::new();
-        cs.freeze();
         let sched: Self = new(limits.fuel_slice);
         let p: Ref(Proc) = m.procs.get_ref(entry_id);
         sched.spawn(mut_of(vs), entry_id, p.val_count + 1, args, limits.stack_cap, limits.max_call_depth);
-        return sched.run_all(ref_of(img), mut_of(vs), ref_of(cs));
+        return sched.run_all(ref_of(img), mut_of(vs), cs);
       };
 
-      let apply_with_buf = func(
-        m: Ref(IrModule),
-        entry: Slice(u8),
-        args: Slice(u64),
-        buf_bytes: u64,
-        out_words: Mut(Vec(u64)),
-        limits: Limits
-      ) !{ VmTrap, OomErr } -> SliceOutcome {
-        let entry_id: u64 = match find_entry(m, entry) {
-          Some(id) => id,
-          None => perform VmTrap::fail(Trap { reason: Trap::Reason::Unreachable, proc_id: 0, pc: 0 }),
-        };
-        let img: Image = Image::load(m);
-        let vs: VSpace = VSpace::new(limits.heap_cap);
-        img.mount(mut_of(vs));
-        let buf_sid: SegId = vs.alloc_seg(buf_bytes, true);
-        let buf_seg: Ref(Segment) = vs.segs.get_ref(buf_sid.id);
-        let buf_vaddr: u64 = buf_seg.base.raw;
-        vs.store(VmAddr { raw: buf_vaddr }, 1, 8, 8);
+      let apply = func(m: Ref(IrModule), entry: Slice(u8), args: Slice(u64), limits: Limits) !{ VmTrap, OomErr } -> SliceOutcome {
         let cs: CSpace = CSpace::new();
         cs.freeze();
-        let sched: Self = new(limits.fuel_slice);
-        let p: Ref(Proc) = m.procs.get_ref(entry_id);
-        let full_args: Vec(u64) = Vec(u64)::new();
-        full_args.push(buf_vaddr);
-        for ai in 0..args.len {
-          full_args.push(args[ai]);
-        };
-        sched.spawn(mut_of(vs), entry_id, p.val_count + 1, full_args.as_slice(), limits.stack_cap, limits.max_call_depth);
-        let res: SliceOutcome = sched.run_all(ref_of(img), mut_of(vs), ref_of(cs));
-        let used_words: u64 = vs.load(VmAddr { raw: buf_vaddr }, 8, 8);
-        let max_words: u64 = buf_bytes / 8;
-        let lim: u64 = if used_words < max_words { used_words } else { max_words };
-        for wi in 0..lim {
-          let w: u64 = vs.load(VmAddr { raw: buf_vaddr + (wi * 8) }, 8, 8);
-          out_words.push(w);
-        };
-        return res;
+        return apply_with_caps(m, entry, args, ref_of(cs), limits);
       };
+
     };
   };
 };
