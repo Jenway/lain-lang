@@ -1,0 +1,362 @@
+  let IncWaveCtx = struct {
+    graph: Ref(depgraph::DepGraph),
+    dep_specs: Ref(Vec(Slice(u8))),
+    dep_metas: Mut(Vec(Slice(u8))),
+    meta_hashes: Mut(Vec(u64)),
+    obj_paths: Ref(Vec(Slice(u8))),
+    lmeta_paths: Ref(Vec(Slice(u8))),
+    node_ok: Mut(Vec(bool)),
+    entry: Slice(u8),
+    target_os: u64,
+    use_x64: bool,
+    emit_lock: Mut(sync::SpinLock),
+    in_flight: Mut(sync::AtomicU64)
+  };
+
+  let inc_compile_one_inner = func(ni: u64, ctx: Mut(IncWaveCtx)) !{ OomErr } -> bool {
+    let g: Ref(depgraph::DepGraph) = ctx.graph;
+    let n: u64 = deref(g).nodes.len();
+    let node: Ref(depgraph::DepNode) = deref(g).nodes.get_ref(ni);
+    let is_root: bool = (ni + 1) == n;
+    let node_entry: Slice(u8) = if is_root { ctx.entry } else { "" };
+    let unit_src: Slice(u8) = "";
+    if meta::bundle_with_lmeta_cache(node.src, ctx.dep_specs, ptr_cast(Ref(Vec(Slice(u8))), ctx.dep_metas), mut_of(unit_src)) == false {
+      sync::spin_lock(ctx.emit_lock);
+      diag::emit_msg("meta", "Failed to bundle module with .lmeta cache");
+      sync::spin_unlock(ctx.emit_lock);
+      return false;
+    }
+    let ir: IrModule = IrModule::new();
+    let res: RunResult = RunResult { ok: false, stage: 6, value: 0 };
+    let lmeta_out: Vec(u8) = Vec(u8)::new();
+    let allow_in: bool = sync::atomic_u64_load(ctx.in_flight, sync.MemOrder.Acquire as u64) <= 2;
+    let c_ok: bool = compile_unit_to_ir(unit_src, node_entry, node.mangled_prefix, ctx.dep_specs, ctx.target_os, mut_of(ir), mut_of(res), mut_of(lmeta_out), is_root == false, allow_in);
+    let mod_ok: bool = false;
+    if c_ok {
+      let obj_p: Slice(u8) = ctx.obj_paths.get(ni);
+      sync::spin_lock(ctx.emit_lock);
+      io::print("[compiling] ");
+      io::println(node.path);
+      sync::spin_unlock(ctx.emit_lock);
+      let emit_ok: bool = if ctx.use_x64 {
+        emit_ir_x64_file(ref_of(ir), node_entry, obj_p)
+      } else {
+        emit_c99_with_target(ref_of(ir), node_entry, obj_p, ctx.target_os)
+      };
+      if emit_ok {
+        if is_root == false {
+          let lmeta_sl: Slice(u8) = loader::clone_slice(lmeta_out.as_slice());
+          let _wr: bool = fs::write_bytes(ctx.lmeta_paths.get(ni), lmeta_sl);
+          ctx.dep_metas.set(ni, lmeta_sl);
+          ctx.meta_hashes.set(ni, depgraph::fnv1a64(lmeta_sl));
+        }
+        mod_ok = true;
+      }
+    }
+    lmeta_out.deinit();
+    IrModule::deinit(mut_of(ir));
+    if unit_src.len > 0 {
+      os::free_bytes(ptr_cast(u64, unit_src.ptr));
+    }
+    return mod_ok;
+  };
+
+  let inc_compile_one = func(ni: u64, ctx: Mut(IncWaveCtx)) {
+    let ok_u: bool = handle inc_compile_one_inner(ni, ctx) with {
+      return(v) => v,
+      oom(_) => false
+    };
+    ctx.node_ok.set(ni, ok_u);
+  };
+
+  if is_portable_c99() {
+    let inc_can_parallel = func() -> bool { return false; };
+    let make_inc_pool = func(_qcap: u64) -> Mut(pool::ThreadPool) {
+      return ptr_cast(Mut(pool::ThreadPool), 0);
+    };
+  } else {
+    let inc_can_parallel = func() -> bool { return true; };
+    let make_inc_pool = func(qcap: u64) -> Mut(pool::ThreadPool) {
+      return pool::pool_new(os::cpu_count(), qcap);
+    };
+  }
+
+  let DagCtx = struct {
+    wctx: Mut(IncWaveCtx),
+    cache_dir: Slice(u8),
+    rem_deps: Mut(u64),
+    dependents: Ref(Vec(Vec(u64))),
+    pool: Mut(pool::ThreadPool),
+    use_p: bool,
+    pending: Mut(sync::AtomicU64),
+    any_fail: Mut(sync::AtomicU64),
+    tasks: u64
+  };
+
+  let DagTask = struct {
+    ni: u64,
+    dctx: Mut(DagCtx)
+  };
+
+  let dag_run_node_inner = func(raw_task: Mut(u8)) !{ OomErr } -> u64 {
+    let t: Mut(DagTask) = ptr_cast(Mut(DagTask), raw_task);
+    let ni: u64 = t.ni;
+    let dctx: Mut(DagCtx) = t.dctx;
+    let wctx: Mut(IncWaveCtx) = dctx.wctx;
+    let g: Ref(depgraph::DepGraph) = wctx.graph;
+    let n: u64 = deref(g).nodes.len();
+    let node: Ref(depgraph::DepNode) = deref(g).nodes.get_ref(ni);
+    let is_root: bool = (ni + 1) == n;
+    let node_entry: Slice(u8) = if is_root { wctx.entry } else { "" };
+
+    let kh: u64 = node.src_hash;
+    kh = kh ^ (wctx.target_os * 2654435761);
+    kh = kh ^ (if wctx.use_x64 { 918273645 } else { 123456789 });
+    kh = depgraph::fnv1a64_mix(kh, node_entry);
+    for di2 in 0..node.dep_indices.len() {
+      let didx: u64 = node.dep_indices.get(di2);
+      kh = kh ^ (wctx.meta_hashes.get(didx) * 11400714819323198485);
+    };
+
+    let base_buf: Vec(u8) = Vec(u8)::new();
+    loader::push_bytes(mut_of(base_buf), dctx.cache_dir);
+    loader::push_bytes(mut_of(base_buf), "/");
+    loader::push_bytes(mut_of(base_buf), node.mangled_prefix);
+    loader::push_bytes(mut_of(base_buf), "_");
+    depgraph::u64_to_hex(kh, mut_of(base_buf));
+
+    let lmeta_buf_p: Vec(u8) = Vec(u8)::new();
+    loader::push_bytes(mut_of(lmeta_buf_p), base_buf.as_slice());
+    loader::push_bytes(mut_of(lmeta_buf_p), ".lmeta");
+    let lmeta_path: Slice(u8) = loader::clone_slice(lmeta_buf_p.as_slice());
+    lmeta_buf_p.deinit();
+
+    let obj_buf_p: Vec(u8) = Vec(u8)::new();
+    loader::push_bytes(mut_of(obj_buf_p), base_buf.as_slice());
+    loader::push_bytes(mut_of(obj_buf_p), if wctx.use_x64 { ".obj" } else { ".c" });
+    let obj_path: Slice(u8) = loader::clone_slice(obj_buf_p.as_slice());
+    obj_buf_p.deinit();
+    base_buf.deinit();
+
+    wctx.lmeta_paths.set(ni, lmeta_path);
+    wctx.obj_paths.set(ni, obj_path);
+
+    let hit: bool = fs::exists(obj_path) and (is_root or fs::exists(lmeta_path));
+    if hit {
+      sync::spin_lock(wctx.emit_lock);
+      io::print("[cache hit] ");
+      io::println(node.path);
+      sync::spin_unlock(wctx.emit_lock);
+      if is_root == false {
+        let m_opt: cli::OptSlice.Opt = fs::read_bytes(lmeta_path);
+        let m_sl: Slice(u8) = cli::OptSlice.unwrap_or(m_opt, "");
+        wctx.dep_metas.set(ni, m_sl);
+        wctx.meta_hashes.set(ni, depgraph::fnv1a64(m_sl));
+      }
+      wctx.node_ok.set(ni, true);
+    } else {
+      inc_compile_one(ni, wctx);
+    }
+
+    if wctx.node_ok.get(ni) == false {
+      sync::atomic_u64_store(dctx.any_fail, 1, sync.MemOrder.Release as u64);
+    } else if sync::atomic_u64_load(dctx.any_fail, sync.MemOrder.Acquire as u64) == 0 {
+      let deps_of_ni: Ref(Vec(u64)) = deref(dctx.dependents).get_ref(ni);
+      let dj: u64 = 0;
+      let neg1: u64 = 0 - 1;
+      while dj < deps_of_ni.len() {
+        let child: u64 = deps_of_ni.get(dj);
+        let rslot: Mut(sync::AtomicU64) = ptr_cast(Mut(sync::AtomicU64), (dctx.rem_deps as u64) + (child * 8));
+        let prev_rem: u64 = sync::atomic_u64_add(rslot, neg1, sync.MemOrder.AcqRel as u64);
+        if prev_rem == 1 {
+          sync::atomic_u64_add(dctx.pending, 1, sync.MemOrder.AcqRel as u64);
+          let ctask_ptr: Mut(u8) = ptr_cast(Mut(u8), dctx.tasks + (child * size_of(DagTask)));
+          if dctx.use_p {
+            let _sub: bool = pool::pool_submit(dctx.pool, dag_run_node, ctask_ptr);
+          } else {
+            let _r0: u64 = dag_run_node(ctask_ptr);
+          }
+        }
+        dj = dj + 1;
+      };
+    }
+
+    let neg1_p: u64 = 0 - 1;
+    sync::atomic_u64_add(dctx.pending, neg1_p, sync.MemOrder.AcqRel as u64);
+    return 0;
+  };
+
+  let dag_run_node = func(raw_task: Mut(u8)) -> u64 {
+    return handle dag_run_node_inner(raw_task) with {
+      return(v) => v,
+      oom(_) => 0
+    };
+  };
+
+  let compile_incremental = func(
+    root_path: Slice(u8),
+    root_src: Slice(u8),
+    entry: Slice(u8),
+    out_exe: Slice(u8),
+    cache_dir: Slice(u8),
+    target_os: u64,
+    use_x64: bool
+  ) !{ OomErr } -> bool {
+    let graph: depgraph::DepGraph = depgraph::DepGraph { nodes: Vec(depgraph::DepNode)::new() };
+    if depgraph::build_dep_graph(root_path, root_src, mut_of(graph)) == false {
+      diag::emit_msg("depgraph", "Failed to build module dependency graph (missing import or cycle)");
+      return false;
+    }
+    depgraph::ensure_cache_dir(cache_dir);
+    let n: u64 = graph.nodes.len();
+    let dep_specs: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let dep_metas: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let meta_hashes: Vec(u64) = Vec(u64)::new();
+    let obj_paths: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let lmeta_paths: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let node_ok: Vec(bool) = Vec(bool)::new();
+    let dependents: Vec(Vec(u64)) = Vec(Vec(u64))::new();
+    let rem_deps_raw: u64 = os::alloc_bytes(if n == 0 { 8 } else { n * 8 });
+    let rem_deps: Mut(u64) = ptr_cast(Mut(u64), rem_deps_raw);
+
+    let ni: u64 = 0;
+    while ni < n {
+      let node: Ref(depgraph::DepNode) = graph.nodes.get_ref(ni);
+      deref(ptr_cast(Mut(u64), rem_deps_raw + (ni * 8))) = node.dep_indices.len();
+      dep_specs.push(node.spec);
+      dep_metas.push("");
+      meta_hashes.push(0);
+      obj_paths.push("");
+      lmeta_paths.push("");
+      node_ok.push(false);
+      dependents.push(Vec(u64)::new());
+      ni = ni + 1;
+    };
+
+    for ni2 in 0..n {
+      let node2: Ref(depgraph::DepNode) = graph.nodes.get_ref(ni2);
+      for di in 0..node2.dep_indices.len() {
+        let dep_i: u64 = node2.dep_indices.get(di);
+        dependents.get_mut(dep_i).push(ni2);
+      };
+    };
+
+    let emit_lock: sync::SpinLock = sync::spin_new();
+    let use_p: bool = inc_can_parallel() and (n >= 4);
+    let p: Mut(pool::ThreadPool) = if use_p { make_inc_pool(n + 16) } else { ptr_cast(Mut(pool::ThreadPool), 0) };
+    let pending_cell: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let fail_cell: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let wctx: IncWaveCtx = IncWaveCtx {
+      graph: ref_of(graph),
+      dep_specs: ref_of(dep_specs),
+      dep_metas: mut_of(dep_metas),
+      meta_hashes: mut_of(meta_hashes),
+      obj_paths: ref_of(obj_paths),
+      lmeta_paths: ref_of(lmeta_paths),
+      node_ok: mut_of(node_ok),
+      entry: entry,
+      target_os: target_os,
+      use_x64: use_x64,
+      emit_lock: mut_of(emit_lock),
+      in_flight: mut_of(pending_cell)
+    };
+    let tasks_raw: u64 = os::alloc_bytes(if n == 0 { 8 } else { n * size_of(DagTask) });
+    let dctx: DagCtx = DagCtx {
+      wctx: mut_of(wctx),
+      cache_dir: cache_dir,
+      rem_deps: rem_deps,
+      dependents: ref_of(dependents),
+      pool: p,
+      use_p: use_p,
+      pending: mut_of(pending_cell),
+      any_fail: mut_of(fail_cell),
+      tasks: tasks_raw
+    };
+
+    for ti in 0..n {
+      let tptr: Mut(DagTask) = ptr_cast(Mut(DagTask), tasks_raw + (ti * size_of(DagTask)));
+      deref(tptr) = DagTask { ni: ti, dctx: mut_of(dctx) };
+    };
+
+    for li in 0..n {
+      if deref(ptr_cast(Ref(u64), rem_deps_raw + (li * 8))) == 0 {
+        sync::atomic_u64_add(mut_of(pending_cell), 1, sync.MemOrder.AcqRel as u64);
+        let ltask_ptr: Mut(u8) = ptr_cast(Mut(u8), tasks_raw + (li * size_of(DagTask)));
+        if use_p {
+          let _s0: bool = pool::pool_submit(p, dag_run_node, ltask_ptr);
+        } else {
+          let _r1: u64 = dag_run_node(ltask_ptr);
+        }
+      }
+    };
+
+    let w_spins: u64 = 0;
+    while sync::atomic_u64_load(mut_of(pending_cell), sync.MemOrder.Acquire as u64) > 0 {
+      if w_spins < 256 {
+        w_spins = w_spins + 1;
+        thread::sleep_ms(0);
+      } else {
+        thread::sleep_ms(1);
+      }
+    };
+
+    let ok: bool = sync::atomic_u64_load(mut_of(fail_cell), sync.MemOrder.Acquire as u64) == 0;
+    if use_p {
+      pool::pool_shutdown(p);
+    }
+    os::free_bytes(tasks_raw);
+    os::free_bytes(rem_deps_raw);
+    for di_free in 0..dependents.len() {
+      dependents.get_mut(di_free).deinit();
+    };
+    dependents.deinit();
+
+    if ok and (out_exe.len > 0) {
+      let rsp_path_buf: Vec(u8) = Vec(u8)::new();
+      loader::push_bytes(mut_of(rsp_path_buf), cache_dir);
+      loader::push_bytes(mut_of(rsp_path_buf), "/link.rsp");
+      let rsp_path: Slice(u8) = loader::clone_slice(rsp_path_buf.as_slice());
+      rsp_path_buf.deinit();
+
+      let rsp_body: Vec(u8) = Vec(u8)::new();
+      for oi in 0..obj_paths.len() {
+        loader::push_bytes(mut_of(rsp_body), "\"");
+        let op_sl: Slice(u8) = obj_paths.get(oi);
+        for op_i in 0..op_sl.len {
+          let ch: u8 = op_sl[op_i];
+          rsp_body.push(if ch == 92 { 47 } else { ch });
+        };
+        loader::push_bytes(mut_of(rsp_body), "\"\n");
+      };
+      let has_rt: bool = use_x64 and fs::exists("kernel/backend/lain_rt.c");
+      if has_rt {
+        loader::push_bytes(mut_of(rsp_body), "\"kernel/backend/lain_rt.c\"\n");
+      }
+      let _wr_rsp: bool = fs::write_bytes(rsp_path, rsp_body.as_slice());
+      rsp_body.deinit();
+
+      let cmd: Vec(u8) = Vec(u8)::new();
+      loader::push_bytes(mut_of(cmd), "clang \"@");
+      loader::push_bytes(mut_of(cmd), rsp_path);
+      loader::push_bytes(mut_of(cmd), "\" -o \"");
+      loader::push_bytes(mut_of(cmd), out_exe);
+      loader::push_bytes(mut_of(cmd), "\"");
+      if use_x64 and (has_rt == false) {
+        loader::push_bytes(mut_of(cmd), " -Wl,/subsystem:console,/entry:lain_entry");
+      }
+      let lrc: u64 = os::exec(cmd.as_slice());
+      cmd.deinit();
+      if lrc != 0 {
+        ok = false;
+      }
+    }
+
+    dep_specs.deinit();
+    dep_metas.deinit();
+    meta_hashes.deinit();
+    obj_paths.deinit();
+    lmeta_paths.deinit();
+    node_ok.deinit();
+    graph.nodes.deinit();
+    return ok;
+  };

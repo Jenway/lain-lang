@@ -1,3 +1,4 @@
+let os = import("std::os");
 let diag = import("std::diag");
 use import("std::collections")::{ Vec };
 use import("std::io")::{ SliceCursor };
@@ -5,10 +6,9 @@ use import("std::mem")::{ Allocator, UnifiedAlloc, AllocHandle, OomErr };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend::syntax::span")::{ SourceId, Span };
-use import("frontend::syntax::raw_ast")::{ SyntaxFail, NodeId, Delim, GroupRange, RawNode, RawAst };
-use import("frontend::syntax::ast_out")::{ AstOut };
+use import("frontend::syntax::raw_ast")::{ SyntaxFail, Delim, TokKind, Tok, TokRange, RawAst };
+use import("std::err")::{ Fail };
 use import("frontend::syntax::reader")::{ read };
-use import("frontend::expand::sugar")::{ desugar, ExpandErr, ExpandFail };
 use import("frontend::ast::model")::{ AstModule };
 use import("frontend::ast::parser")::{ parse, ParseFail };
 use import("frontend::sema::hir")::{ HirModule, SemaFail };
@@ -19,373 +19,377 @@ use import("kernel::ir::verify")::{ verify_module, VerifyErr };
 use import("kernel::ir::opt")::{ optimize_module };
 use import("kernel::vm::trap")::{ VmTrap };
 use import("kernel::vm::engine")::{ SliceOutcome };
+use import("kernel::vm::addr")::{ VmAddr, SegId };
+use import("kernel::vm::vspace")::{ VSpace, Segment };
+use import("kernel::vm::cspace")::{ CSpace, CapEntry };
 use import("kernel::vm::sched")::{ Limits, Sched };
 use import("driver::loader")::{ push_bytes, push_u64_dec };
 
-let MacroDef = struct {
-  name: Slice(u8),
-  param_count: u64,
-  ir_idx: u64,
-  quote_start: u64,
-  quote_len: u64
+pub {
+  let ExpandErr = enum { DepthLimit(Span) MacroFailed(Span) BadSugar(Span) };
+
+  let ExpandFail = Fail(ExpandErr);
 };
 
-let CopyFrame = struct {
-  grp: GroupRange,
-  idx: u64,
-  end_pos: u32,
-  close_group: bool
+let MacroDef = struct { name: Slice(u8), param_count: u64, ir_idx: u64, quote_start: u64, quote_len: u64 };
+
+let is_ident_node = func(n: TokKind) -> bool { return match n { Ident => true, _ => false }; };
+let is_punct_ch = func(n: TokKind, ch: u8) -> bool { return match n { Punct(c) => c == ch, _ => false }; };
+let is_open_delim = func(n: TokKind, d: Delim) -> bool { return match n { Open(od) => od == d, _ => false }; };
+let group_of = func(raw: Ref(RawAst()), id: u32) -> TokRange {
+  return match raw.kind(id) { Open(_) => TokRange { start: id + 1, end: raw.pair(id) }, _ => TokRange { start: 0, end: 0 } };
+};
+let child_count_in = func(raw: Ref(RawAst()), start: u32, end: u32) -> u64 {
+  let cnt: u64 = 0; let i: u32 = start;
+  while i < end { cnt = cnt + 1; i = raw.next_after(i); };
+  return cnt;
+};
+let child_at_in = func(raw: Ref(RawAst()), start: u32, end: u32, idx: u64) -> Option(u32) {
+  let cnt: u64 = 0; let i: u32 = start;
+  while i < end { if cnt == idx { return Option(u32)::some(i); } cnt = cnt + 1; i = raw.next_after(i); };
+  return Option(u32)::none();
 };
 
-let is_ident_node = func(n: RawNode) -> bool {
-  return match n { Ident => true, _ => false };
+let MacroCtx = struct {
+  call_raw: Ref(RawAst()),
+  text: Slice(u8),
+  tape: Mut(Vec(u64)),
+  text_vaddr: u64,
+  text_mapped: bool,
+  synth_buf: Mut(Vec(u8)),
+  synth_starts: Mut(Vec(u32)),
+  synth_lens: Mut(Vec(u32)),
+  synth_kinds: Mut(Vec(u8))
 };
 
-let is_punct_ch = func(n: RawNode, ch: u8) -> bool {
-  return match n { Punct(c) => c == ch, _ => false };
+let cap_q_begin = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  let pos: u64 = mctx.tape.len();
+  let _ok: u64 = handle { mctx.tape.push(args[0]);
+    mctx.tape.push(args[1]);
+    0 } with { return(v) => v, oom(_) => 1 };
+  return pos;
 };
 
-let is_group_delim = func(n: RawNode, d: Delim) -> bool {
-  return match n { Group(g) => g.delim == d, _ => false };
+let cap_q_push = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  let _ok: u64 = handle { mctx.tape.push(args[0]);
+    0 } with { return(v) => v, oom(_) => 1 };
+  return 0;
 };
 
-let group_of = func(n: RawNode) -> GroupRange {
-  return match n {
-    Group(g) => g,
-    _ => GroupRange { delim: Delim::Root, start: 0, len: 0 }
+let syn_span_of = func(mctx: Ref(MacroCtx), h: u64) -> Span {
+  let sw: u32 = (h >> 32) as u32;
+  let lw: u32 = (h & 4294967295) as u32;
+  if (sw >> 30) != 0 {
+    let tid: u32 = sw & 1073741823;
+    let sp0: Span = mctx.call_raw.span(tid);
+    return match mctx.call_raw.kind(tid) {
+      Open(_) => Span::merge(sp0, mctx.call_raw.span(mctx.call_raw.pair(tid))),
+      _ => sp0,
+    };
+  }
+  if lw == 0 { return Span::empty(SourceId { idx: 0 }, 0); }
+  let sp0: Span = mctx.call_raw.span(sw);
+  let last_i: u32 = sw + lw - 1;
+  return Span::merge(sp0, mctx.call_raw.span(last_i));
+};
+
+let cap_syn_len = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  let sw: u32 = (args[0] >> 32) as u32;
+  let lw: u32 = (args[0] & 4294967295) as u32;
+  if (sw >> 30) != 0 {
+    let tid: u32 = sw & 1073741823;
+    return match mctx.call_raw.kind(tid) { Open(_) => child_count_in(mctx.call_raw, tid + 1, mctx.call_raw.pair(tid)), _ => 1 };
+  }
+  return child_count_in(mctx.call_raw, sw, sw + lw);
+};
+
+let cap_syn_kind = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  let sw: u32 = (args[0] >> 32) as u32;
+  let lw: u32 = (args[0] & 4294967295) as u32;
+  if (sw >> 30) == 0 and lw != 1 { return 7; }
+  let tid: u32 = sw & 1073741823;
+  return match mctx.call_raw.kind(tid) {
+    Ident => 0, IntLit => 1, FloatLit => 2, StrLit => 3, CharLit => 4, Punct(_) => 5, Open(_) => 6, Close(_) => 5,
   };
+};
+
+let cap_syn_child = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  let sw: u32 = (args[0] >> 32) as u32;
+  let lw: u32 = (args[0] & 4294967295) as u32;
+  let s: u32 = sw;
+  let e: u32 = sw + lw;
+  if (sw >> 30) != 0 {
+    let tid: u32 = sw & 1073741823;
+    let Open(_) = mctx.call_raw.kind(tid) else { return args[0]; };
+    s = tid + 1; e = mctx.call_raw.pair(tid);
+  }
+  if let Some(cid) = child_at_in(mctx.call_raw, s, e, args[1]) {
+    return (((((1 as u32) << 30) | cid) as u64) << 32) | 1;
+  }
+  return args[0];
+};
+
+let cap_syn_text_ptr = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  if mctx.text_mapped == false {
+    let msl: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mctx.text.ptr), mctx.text.len);
+    let sid: SegId = handle vs.map_external(msl, false) with { return(s) => s, oom(_) => SegId { id: 0 } };
+    let seg: Ref(Segment) = vs.segs.get_ref(sid.id);
+    mctx.text_vaddr = seg.base.raw;
+    mctx.text_mapped = true;
+  }
+  let sp: Span = syn_span_of(ref_of(deref(mctx)), args[0]);
+  return mctx.text_vaddr + (sp.start as u64);
+};
+
+let cap_syn_text_len = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  let sp: Span = syn_span_of(mctx, args[0]);
+  return if sp.end >= sp.start { (sp.end - sp.start) as u64 } else { 0 };
+};
+
+let push_synth_token_inner = func(mctx: Mut(MacroCtx), vs: Mut(VSpace), ptr: u64, len: u64, kind: u8) !{ OomErr, VmTrap } -> u64 {
+  let start: u32 = mctx.synth_buf.len() as u32;
+  if kind == 1 { mctx.synth_buf.push(34);
+  }
+  for i in 0..len {
+    let addr: VmAddr = VmAddr { raw: ptr + i };
+    let b: u8 = vs.load(addr, 1, 1) as u8;
+    if kind == 1 {
+      if b == 92 { mctx.synth_buf.push(92);
+        mctx.synth_buf.push(92);
+      }
+      else if b == 34 { mctx.synth_buf.push(92);
+        mctx.synth_buf.push(34);
+      }
+      else if b == 10 { mctx.synth_buf.push(92);
+        mctx.synth_buf.push(110);
+      }
+      else if b == 13 { mctx.synth_buf.push(92);
+        mctx.synth_buf.push(114);
+      }
+      else if b == 9 { mctx.synth_buf.push(92);
+        mctx.synth_buf.push(116);
+      }
+      else { mctx.synth_buf.push(b);
+      }
+    } else {
+      mctx.synth_buf.push(b);
+    }
+  };
+  if kind == 1 { mctx.synth_buf.push(34);
+  }
+  mctx.synth_starts.push(start);
+  mctx.synth_lens.push((mctx.synth_buf.len() as u32) - start);
+  mctx.synth_kinds.push(kind);
+  return 0;
+};
+
+let push_synth_token = func(mctx: Mut(MacroCtx), vs: Mut(VSpace), ptr: u64, len: u64, kind: u8) -> u64 {
+  let idx: u64 = mctx.synth_starts.len();
+  let _ok: u64 = handle push_synth_token_inner(mctx, vs, ptr, len, kind) with { return(v) => v, oom(_) => 1, fail(_) => 2 };
+  return ((((1 as u32) << 29) | (idx as u32)) as u64) << 32 | 1;
+};
+
+let cap_syn_ident = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  return push_synth_token(mctx, vs, args[0], args[1], 0);
+};
+
+let cap_syn_str_lit = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  return push_synth_token(mctx, vs, args[0], args[1], 1);
 };
 
 let emit_prelude = func(dst: Mut(Vec(u8))) !{ OomErr } {
   push_bytes(dst, "let Syntax = struct { start: u32, len: u32 };\n");
+  push_bytes(dst, "extern __cap_q_begin(qid: u64, n: u64) -> u64 = __cap_q_begin;\n");
+  push_bytes(dst, "extern __cap_q_push(packed: u64) -> u64 = __cap_q_push;\n");
+  push_bytes(dst, "extern __cap_syn_len(h: u64) -> u64 = __cap_syn_len;\n");
+  push_bytes(dst, "extern __cap_syn_kind(h: u64) -> u64 = __cap_syn_kind;\n");
+  push_bytes(dst, "extern __cap_syn_child(h: u64, i: u64) -> u64 = __cap_syn_child;\n");
+  push_bytes(dst, "extern __cap_syn_text_ptr(h: u64) -> u64 = __cap_syn_text_ptr;\n");
+  push_bytes(dst, "extern __cap_syn_text_len(h: u64) -> u64 = __cap_syn_text_len;\n");
+  push_bytes(dst, "extern __cap_syn_ident(ptr: u64, len: u64) -> u64 = __cap_syn_ident;\n");
+  push_bytes(dst, "extern __cap_syn_str_lit(ptr: u64, len: u64) -> u64 = __cap_syn_str_lit;\n");
   push_bytes(dst, "let __q_pack = func(q: Syntax) -> u64 { return ((q.start as u64) << 32) | (q.len as u64); };\n");
   push_bytes(dst, "let __q_unpack = func(v: u64) -> Syntax { return Syntax { start: (v >> 32) as u32, len: (v & 4294967295) as u32 }; };\n");
-  for n in (0 as u64)..5 {
-    push_bytes(dst, "let __q_emit");
-    push_u64_dec(dst, n);
-    push_bytes(dst, " = func(tape: Mut(u64), qid: u64");
-    for i in (0 as u64)..n {
-      push_bytes(dst, ", s");
-      push_u64_dec(dst, i);
-      push_bytes(dst, ": Syntax");
-    };
-    push_bytes(dst, ") -> Syntax {\n  let pos: u64 = deref(tape);\n  deref(ptr_offset(tape, pos)) = qid;\n  deref(ptr_offset(tape, pos + 1)) = ");
-    push_u64_dec(dst, n);
-    push_bytes(dst, ";\n");
-    for j in (0 as u64)..n {
-      push_bytes(dst, "  deref(ptr_offset(tape, pos + ");
-      push_u64_dec(dst, j + 2);
-      push_bytes(dst, ")) = __q_pack(s");
-      push_u64_dec(dst, j);
-      push_bytes(dst, ");\n");
-    };
-    push_bytes(dst, "  deref(tape) = pos + ");
-    push_u64_dec(dst, n + 2);
-    push_bytes(dst, ";\n  return Syntax { start: (((1 as u32) << 31) | (pos as u32)), len: 1 };\n};\n");
+  push_bytes(dst, "let __q_end = func(pos: u64) -> Syntax { return Syntax { start: (((1 as u32) << 31) | (pos as u32)), len: 1 }; };\n");
+  push_bytes(dst, "let syn_len = func(s: Syntax) -> u64 { return __cap_syn_len(__q_pack(s)); };\n");
+  push_bytes(dst, "let syn_kind = func(s: Syntax) -> u64 { return __cap_syn_kind(__q_pack(s)); };\n");
+  push_bytes(dst, "let syn_child = func(s: Syntax, i: u64) -> Syntax { return __q_unpack(__cap_syn_child(__q_pack(s), i)); };\n");
+  push_bytes(dst, "let syn_text = func(s: Syntax) -> Slice(u8) { let h: u64 = __q_pack(s); return make_slice(Slice(u8), ptr_cast(Ref(u8), __cap_syn_text_ptr(h)), __cap_syn_text_len(h)); };\n");
+  push_bytes(dst, "let syn_ident = func(s: Slice(u8)) -> Syntax { return __q_unpack(__cap_syn_ident(s.ptr as u64, s.len)); };\n");
+  push_bytes(dst, "let syn_str_lit = func(s: Slice(u8)) -> Syntax { return __q_unpack(__cap_syn_str_lit(s.ptr as u64, s.len)); };\n");
+};
+
+let collect_quote_slots = func(raw: Ref(RawAst()), grp: TokRange, slots: Mut(Vec(u32))) !{ OomErr } {
+  let i: u32 = grp.start;
+  while i < grp.end {
+    if is_punct_ch(raw.kind(i), 36) and ((i + 1) < grp.end) and is_ident_node(raw.kind(i + 1)) {
+      slots.push(i + 1);
+      i = i + 2;
+    } else { i = i + 1; }
   };
 };
 
-let collect_quote_slots = func(raw: Ref(RawAst()), grp: GroupRange, slots: Mut(Vec(NodeId))) !{ OomErr } {
-  let n: u64 = grp.len as u64;
-  let i: u64 = 0;
-  while i < n {
-    let id: NodeId = raw.child_at(grp, i as u32);
-    let node: RawNode = raw.node(id);
-    if is_punct_ch(node, 36) and ((i + 1) < n) {
-      let nid: NodeId = raw.child_at(grp, (i + 1) as u32);
-      if is_ident_node(raw.node(nid)) {
-        slots.push(nid);
-        i = i + 2;
-      } else {
-        i = i + 1;
-      }
-    } else {
-      if let Group(cg) = node {
-        collect_quote_slots(raw, cg, slots);
-      }
-      i = i + 1;
-    }
-  };
-};
-
-let emit_group_text = func(raw: Ref(RawAst()), text: Slice(u8), grp: GroupRange, dst: Mut(Vec(u8)), quotes: Mut(Vec(GroupRange)), q_base: u64) !{ OomErr, ExpandFail } {
-  let n: u64 = grp.len as u64;
-  let i: u64 = 0;
+let emit_group_text = func(raw: Ref(RawAst()), text: Slice(u8), grp: TokRange, dst: Mut(Vec(u8)), quotes: Mut(Vec(TokRange)), q_base: u64) !{ OomErr, ExpandFail } {
+  let i: u32 = grp.start;
   let prev_end: u32 = 0;
   let has_prev: bool = false;
-  while i < n {
-    let id: NodeId = raw.child_at(grp, i as u32);
-    let node: RawNode = raw.node(id);
-    let sp: Span = raw.span(id);
-    if is_ident_node(node) and raw.text_eq(text, id, "quote") and ((i + 1) < n) {
-      let nid: NodeId = raw.child_at(grp, (i + 1) as u32);
-      let nnode: RawNode = raw.node(nid);
-      if is_group_delim(nnode, Delim::Brace) {
-        let qgrp: GroupRange = group_of(nnode);
-        let qid: u64 = quotes.len() - q_base;
-        quotes.push(qgrp);
-        let slots: Vec(NodeId) = Vec(NodeId)::new();
-        collect_quote_slots(raw, qgrp, mut_of(slots));
-        if slots.len() > 4 {
-          diag::emit_pos("macro", "QuoteSlotLimitExceeded", sp.start as u64);
-          perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
-        }
-        if has_prev {
-          dst.push(32);
-        }
-        push_bytes(dst, "__q_emit");
-        push_u64_dec(dst, slots.len());
-        push_bytes(dst, "(__tape, ");
-        push_u64_dec(dst, qid);
-        for si in 0..slots.len() {
-          push_bytes(dst, ", ");
-          push_bytes(dst, raw.text_of(text, slots.get(si)));
-        };
-        dst.push(41);
-        has_prev = true;
-        prev_end = raw.span(nid).end;
-        i = i + 2;
-      } else {
-        if has_prev and (prev_end != sp.start) {
-          dst.push(32);
-        }
-        push_bytes(dst, raw.text_of(text, id));
-        has_prev = true;
-        prev_end = sp.end;
-        i = i + 1;
-      }
-    } else {
-      match node {
-        Group(cg) => {
-          if has_prev and (prev_end != sp.start) {
-            dst.push(32);
-          }
-          let open_c: u8 = match cg.delim {
-            Paren => 40,
-            Bracket => 91,
-            Brace => 123,
-            Root => 32
-          };
-          let close_c: u8 = match cg.delim {
-            Paren => 41,
-            Bracket => 93,
-            Brace => 125,
-            Root => 32
-          };
-          dst.push(open_c);
-          emit_group_text(raw, text, cg, dst, quotes, q_base);
-          dst.push(close_c);
-          has_prev = true;
-          prev_end = sp.end;
-        },
-        _ => {
-          if has_prev and (prev_end != sp.start) {
-            dst.push(32);
-          }
-          push_bytes(dst, raw.text_of(text, id));
-          has_prev = true;
-          prev_end = sp.end;
-        },
+  while i < grp.end {
+    let sp: Span = raw.span(i);
+    if is_ident_node(raw.kind(i)) and raw.text_eq(text, i, "quote") and ((i + 1) < grp.end) and is_open_delim(raw.kind(i + 1), Delim::Brace) {
+      let qgrp: TokRange = group_of(raw, i + 1);
+      let qid: u64 = quotes.len() - q_base;
+      quotes.push(qgrp);
+      let slots: Vec(u32) = Vec(u32)::new();
+      collect_quote_slots(raw, qgrp, mut_of(slots));
+      if has_prev { dst.push(32); }
+      push_bytes(dst, "{ let __qp: u64 = __cap_q_begin(");
+      push_u64_dec(dst, qid);
+      push_bytes(dst, ", ");
+      push_u64_dec(dst, slots.len());
+      push_bytes(dst, "); ");
+      for si in 0..slots.len() {
+        push_bytes(dst, "__cap_q_push(__q_pack(");
+        push_bytes(dst, raw.text_of(text, slots.get(si)));
+        push_bytes(dst, ")); ");
       };
+      push_bytes(dst, "__q_end(__qp) }");
+      slots.deinit();
+      has_prev = true;
+      prev_end = raw.span(qgrp.end).end;
+      i = qgrp.end + 1;
+    } else {
+      if has_prev and (prev_end != sp.start) { dst.push(32); }
+      push_bytes(dst, raw.text_of(text, i));
+      has_prev = true;
+      prev_end = sp.end;
       i = i + 1;
-    }
-  };
-};
-
-let compile_verify = func(ir: Mut(IrModule)) !{ OomErr, VerifyErr } -> bool {
-  verify_module(ir);
-  optimize_module(ir);
-  return true;
-};
-
-let compile_lower = func(hir: Ref(HirModule), ir_out: Mut(IrModule)) !{ OomErr, LowerFail } -> bool {
-  let ir: IrModule = lower_module(hir);
-  let ok: bool = handle compile_verify(mut_of(ir)) with {
-    return(v) => v,
-    oom(_) => {
-      diag::emit_msg("macro", "verify OOM");
-      false
-    },
-    fail(_) => {
-      diag::emit_msg("macro", "verify failed");
-      false
-    }
-  };
-  if ok {
-    deref(ir_out) = reloc(ir);
-  }
-  return ok;
-};
-
-let compile_sema = func(ast: Ref(AstModule()), text: Slice(u8), ir_out: Mut(IrModule)) !{ OomErr, SemaFail } -> bool {
-  let hir: HirModule = check_module(ast, text)!;
-  return handle compile_lower(ref_of(hir), ir_out) with {
-    return(v) => v,
-    oom(_) => {
-      diag::emit_msg("macro", "lower OOM");
-      false
-    },
-    fail(_) => {
-      diag::emit_msg("macro", "lower failed");
-      false
-    }
-  };
-};
-
-let compile_parse = func(raw: Ref(RawAst()), text: Slice(u8), al: AllocHandle.Self, ir_out: Mut(IrModule)) !{ OomErr, ParseFail } -> bool {
-  let ast: AstModule() = parse(raw, text, al)!;
-  return handle compile_sema(ref_of(ast), text, ir_out) with {
-    return(v) => v,
-    oom(_) => {
-      diag::emit_msg("macro", "sema OOM");
-      false
-    },
-    fail(_) => {
-      diag::emit_msg("macro", "sema failed");
-      false
-    }
-  };
-};
-
-let compile_read = func(text: Slice(u8), al: AllocHandle.Self, ir_out: Mut(IrModule)) !{ OomErr, SyntaxFail } -> bool {
-  let src: SourceId = SourceId { idx: 0 };
-  let cur: SliceCursor = SliceCursor::new(text);
-  let raw: RawAst() = read(src, mut_of(cur), al);
-  return handle compile_parse(ref_of(raw), text, al, ir_out) with {
-    return(v) => v,
-    oom(_) => {
-      diag::emit_msg("macro", "parse OOM");
-      false
-    },
-    fail(_) => {
-      diag::emit_msg("macro", "parse failed");
-      false
     }
   };
 };
 
 let compile_ir_clean = func(text: Slice(u8), al: AllocHandle.Self, sp: Span) !{ OomErr, ExpandFail } -> IrModule {
-  let ir: IrModule = IrModule::new();
-  let ok: bool = handle compile_read(text, al, mut_of(ir)) with {
-    return(v) => v,
-    oom(_) => {
-      diag::emit_msg("macro", "read OOM");
-      false
+  let src: SourceId = SourceId { idx: 0 };
+  let cur: SliceCursor = SliceCursor::new(text);
+  let raw: RawAst() = handle read(src, mut_of(cur), al) with {
+    return(r) => reloc(r),
+    oom(_) => { diag::emit_msg("macro", "read OOM");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
     },
-    fail(_) => {
-      diag::emit_msg("macro", "read failed");
-      false
+    fail(_) => { diag::emit_msg("macro", "read failed");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
     }
   };
-  if ok == false {
-    diag::emit_span("macro", "MacroCompileFailed", text, sp.start as u64);
-    perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
-  }
+  let ast: AstModule() = handle parse(ref_of(raw), text, al) with {
+    return(a) => reloc(a),
+    oom(_) => { diag::emit_msg("macro", "parse OOM");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    },
+    fail(_) => { diag::emit_msg("macro", "parse failed");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    }
+  };
+  let hir: HirModule = handle check_module(ref_of(ast), text) with {
+    return(h) => reloc(h),
+    oom(_) => { diag::emit_msg("macro", "sema OOM");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    },
+    fail(_) => { diag::emit_msg("macro", "sema failed");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    }
+  };
+  let ir: IrModule = handle lower_module(ref_of(hir)) with {
+    return(m) => reloc(m),
+    oom(_) => { diag::emit_msg("macro", "lower OOM");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    },
+    fail(_) => { diag::emit_msg("macro", "lower failed");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    }
+  };
+  handle verify_module(mut_of(ir)) with {
+    return(_) => {},
+    oom(_) => { diag::emit_msg("macro", "verify OOM");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    },
+    fail(_) => { diag::emit_msg("macro", "verify failed");
+      perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+    }
+  };
+  optimize_module(mut_of(ir));
   return reloc(ir);
 };
 
-let parse_macro_params = func(raw: Ref(RawAst()), pgrp: GroupRange, pnames: Mut(Vec(NodeId))) !{ OomErr } {
-  let n: u64 = pgrp.len as u64;
-  let i: u64 = 0;
+let parse_macro_params = func(raw: Ref(RawAst()), pgrp: TokRange, pnames: Mut(Vec(u32))) !{ OomErr } {
+  let i: u32 = pgrp.start;
   let expect_name: bool = true;
-  while i < n {
-    let id: NodeId = raw.child_at(pgrp, i as u32);
-    let node: RawNode = raw.node(id);
-    if expect_name and is_ident_node(node) {
-      pnames.push(id);
-      expect_name = false;
-    } else if is_punct_ch(node, 44) {
-      expect_name = true;
-    }
-    i = i + 1;
+  while i < pgrp.end {
+    let k: TokKind = raw.kind(i);
+    if expect_name and is_ident_node(k) { pnames.push(i); expect_name = false; }
+    else if is_punct_ch(k, 44) { expect_name = true; }
+    i = raw.next_after(i);
   };
 };
 
 let try_match_macro_decl = func(
-  raw: Ref(RawAst()),
-  text: Slice(u8),
-  grp: GroupRange,
-  i: u64,
-  end_i_out: Mut(u64),
-  name_id_out: Mut(NodeId),
-  pgrp_out: Mut(GroupRange),
-  bgrp_out: Mut(GroupRange)
+raw: Ref(RawAst()), text: Slice(u8), grp: TokRange, i: u32, end_i_out: Mut(u32), name_id_out: Mut(u32), pgrp_out: Mut(TokRange),
+bgrp_out: Mut(TokRange)
 ) -> bool {
-  let n: u64 = grp.len as u64;
-  let k: u64 = i;
-  if k >= n { return false; }
-  let id0: NodeId = raw.child_at(grp, k as u32);
-  if is_ident_node(raw.node(id0)) and raw.text_eq(text, id0, "pub") {
-    k = k + 1;
-  }
-  if (k + 4) >= n { return false; }
-  let id_let: NodeId = raw.child_at(grp, k as u32);
-  let id_name: NodeId = raw.child_at(grp, (k + 1) as u32);
-  let id_eq: NodeId = raw.child_at(grp, (k + 2) as u32);
-  let id_mac: NodeId = raw.child_at(grp, (k + 3) as u32);
-  let id_par: NodeId = raw.child_at(grp, (k + 4) as u32);
-  if (is_ident_node(raw.node(id_let)) == false) or (raw.text_eq(text, id_let, "let") == false) {
-    return false;
-  }
-  if is_ident_node(raw.node(id_name)) == false {
-    return false;
-  }
-  if is_punct_ch(raw.node(id_eq), 61) == false {
-    return false;
-  }
-  if (is_ident_node(raw.node(id_mac)) == false) or (raw.text_eq(text, id_mac, "macro") == false) {
-    return false;
-  }
-  if is_group_delim(raw.node(id_par), Delim::Paren) == false {
-    return false;
-  }
-  let j: u64 = k + 5;
+  let k: u32 = i;
+  if k >= grp.end { return false; }
+  if is_ident_node(raw.kind(k)) and raw.text_eq(text, k, "pub") { k = k + 1; }
+  if (k + 4) >= grp.end { return false; }
+  let id_let: u32 = k;
+  let id_name: u32 = k + 1;
+  let id_eq: u32 = k + 2;
+  let id_mac: u32 = k + 3;
+  let id_par: u32 = k + 4;
+  if (is_ident_node(raw.kind(id_let)) == false) or (raw.text_eq(text, id_let, "let") == false) { return false; }
+  if is_ident_node(raw.kind(id_name)) == false { return false; }
+  if is_punct_ch(raw.kind(id_eq), 61) == false { return false; }
+  if (is_ident_node(raw.kind(id_mac)) == false) or (raw.text_eq(text, id_mac, "macro") == false) { return false; }
+  if is_open_delim(raw.kind(id_par), Delim::Paren) == false { return false; }
+  let j: u32 = raw.next_after(id_par);
   let found_brace: bool = false;
-  let bgrp: GroupRange = GroupRange { delim: Delim::Root, start: 0, len: 0 };
-  while (j < n) and (found_brace == false) {
-    let cur_id: NodeId = raw.child_at(grp, j as u32);
-    let cur_n: RawNode = raw.node(cur_id);
-    if is_group_delim(cur_n, Delim::Brace) {
-      bgrp = group_of(cur_n);
-      found_brace = true;
-    } else if is_punct_ch(cur_n, 59) {
-      return false;
-    }
-    j = j + 1;
+  let bgrp: TokRange = TokRange { start: 0, end: 0 };
+  while (j < grp.end) and (found_brace == false) {
+    let cur_k: TokKind = raw.kind(j);
+    if is_open_delim(cur_k, Delim::Brace) { bgrp = group_of(raw, j); found_brace = true; j = bgrp.end + 1; }
+    else if is_punct_ch(cur_k, 59) { return false; }
+    else { j = raw.next_after(j); }
   };
-  if found_brace == false {
-    return false;
-  }
-  if (j < n) and is_punct_ch(raw.node(raw.child_at(grp, j as u32)), 59) {
-    j = j + 1;
-  }
+  if found_brace == false { return false; }
+  if (j < grp.end) and is_punct_ch(raw.kind(j), 59) { j = j + 1; }
   deref(end_i_out) = j;
   deref(name_id_out) = id_name;
-  deref(pgrp_out) = group_of(raw.node(id_par));
+  deref(pgrp_out) = group_of(raw, id_par);
   deref(bgrp_out) = bgrp;
   return true;
 };
 
 let compile_macro_def = func(
-  raw: Ref(RawAst()),
-  text: Slice(u8),
-  al: AllocHandle.Self,
-  name: Slice(u8),
-  sp: Span,
-  pgrp: GroupRange,
-  bgrp: GroupRange,
-  quotes: Mut(Vec(GroupRange)),
-  irs: Mut(Vec(IrModule))
+raw: Ref(RawAst()), text: Slice(u8), al: AllocHandle.Self, name: Slice(u8), sp: Span, pgrp: TokRange, bgrp: TokRange,
+quotes: Mut(Vec(TokRange)),
+irs: Mut(Vec(IrModule))
 ) !{ OomErr, ExpandFail } -> MacroDef {
-  let pnames: Vec(NodeId) = Vec(NodeId)::new();
+  let pnames: Vec(u32) = Vec(u32)::new();
   parse_macro_params(raw, pgrp, mut_of(pnames));
   let q_base: u64 = quotes.len();
   let src_buf: Vec(u8) = Vec(u8)::new();
   emit_prelude(mut_of(src_buf));
-  push_bytes(mut_of(src_buf), "let __macro_impl = func(__tape: Mut(u64)");
+  push_bytes(mut_of(src_buf), "let __macro_impl = func(");
   let pi: u64 = 0;
   while pi < pnames.len() {
-    push_bytes(mut_of(src_buf), ", ");
+    if pi > 0 { push_bytes(mut_of(src_buf), ", ");
+    }
     push_bytes(mut_of(src_buf), raw.text_of(text, pnames.get(pi)));
     push_bytes(mut_of(src_buf), ": Syntax");
     pi = pi + 1;
@@ -393,10 +397,12 @@ let compile_macro_def = func(
   push_bytes(mut_of(src_buf), ") -> Syntax {\n");
   emit_group_text(raw, text, bgrp, mut_of(src_buf), quotes, q_base);
   push_bytes(mut_of(src_buf), "\n};\n");
-  push_bytes(mut_of(src_buf), "pub let __macro_entry = func(__tape: Mut(u64)");
+  push_bytes(mut_of(src_buf), "pub let __macro_entry = func(");
   pi = 0;
   while pi < pnames.len() {
-    push_bytes(mut_of(src_buf), ", __a");
+    if pi > 0 { push_bytes(mut_of(src_buf), ", ");
+    }
+    push_bytes(mut_of(src_buf), "__a");
     push_u64_dec(mut_of(src_buf), pi);
     push_bytes(mut_of(src_buf), ": u64");
     pi = pi + 1;
@@ -411,10 +417,10 @@ let compile_macro_def = func(
     push_bytes(mut_of(src_buf), ");\n");
     pi = pi + 1;
   };
-  push_bytes(mut_of(src_buf), "  return __q_pack(__macro_impl(__tape");
+  push_bytes(mut_of(src_buf), "  return __q_pack(__macro_impl(");
   pi = 0;
-  while pi < pnames.len() {
-    push_bytes(mut_of(src_buf), ", __p");
+  while pi < pnames.len() { if pi > 0 { push_bytes(mut_of(src_buf), ", ");
+    } push_bytes(mut_of(src_buf), "__p");
     push_u64_dec(mut_of(src_buf), pi);
     pi = pi + 1;
   };
@@ -424,324 +430,181 @@ let compile_macro_def = func(
   let ir_idx: u64 = irs.len();
   irs.push(reloc(ir));
   let q_len: u64 = quotes.len() - q_base;
-  return MacroDef {
-    name: name,
-    param_count: pnames.len(),
-    ir_idx: ir_idx,
-    quote_start: q_base,
-    quote_len: q_len
-  };
+  return MacroDef { name: name, param_count: pnames.len(), ir_idx: ir_idx, quote_start: q_base, quote_len: q_len };
 };
 
 let find_macro = func(macros: Ref(Vec(MacroDef)), name: Slice(u8)) -> i64 {
   for i in 0..macros.len() {
     let m: Ref(MacroDef) = macros.get_ref(i);
-    if eq(m.name, name) {
-      return i as i64;
+    if eq(m.name, name) { return i as i64;
     }
   };
   return -1;
 };
 
-let split_call_args = func(raw: Ref(RawAst()), pgrp: GroupRange, args_out: Mut(Vec(u64))) !{ OomErr } {
-  let n: u64 = pgrp.len as u64;
-  if n == 0 {
-    return;
-  }
+let split_call_args = func(raw: Ref(RawAst()), pgrp: TokRange, args_out: Mut(Vec(u64))) !{ OomErr } {
+  if pgrp.start >= pgrp.end { return; }
   let cur_start: u32 = pgrp.start;
-  let cur_len: u32 = 0;
-  for i in 0..n {
-    let id: NodeId = raw.child_at(pgrp, i as u32);
-    if is_punct_ch(raw.node(id), 44) {
-      args_out.push(((cur_start as u64) << 32) | (cur_len as u64));
-      cur_start = pgrp.start + (i as u32) + 1;
-      cur_len = 0;
-    } else {
-      cur_len = cur_len + 1;
-    }
+  let i: u32 = pgrp.start;
+  while i < pgrp.end {
+    if is_punct_ch(raw.kind(i), 44) {
+      args_out.push(((cur_start as u64) << 32) | ((i - cur_start) as u64));
+      cur_start = i + 1;
+      i = i + 1;
+    } else { i = raw.next_after(i); }
   };
-  args_out.push(((cur_start as u64) << 32) | (cur_len as u64));
+  args_out.push(((cur_start as u64) << 32) | ((pgrp.end - cur_start) as u64));
 };
 
-let pack_single_node = func(id: NodeId) -> u64 {
-  let tagged: u32 = ((1 as u32) << 30) | id.idx;
-  return ((tagged as u64) << 32) | 1;
-};
+let pack_single_node = func(id: u32) -> u64 { return ((((1 as u32) << 30) | id) as u64) << 32 | 1; };
 
 let SpliceFrame = struct {
-  is_quote: bool,
-  grp: GroupRange,
-  idx: u64,
-  end_pos: u32,
-  close_group: bool,
-  slot_base: u64,
-  slot_cnt: u64,
-  cursor_idx: u64
+  is_quote: bool, start: u32, end: u32, idx: u32, slot_base: u64, slot_cnt: u64, cursor_idx: u64
 };
 
 let MacroPass = func() -> Module {
   let Raw = RawAst();
-  let Out = AstOut();
 
   return module {
+    let emit_tok = func(toks: Mut(Vec(Tok)), open_stack: Mut(Vec(u32)), kind: TokKind, sp: Span) !{ OomErr } {
+      match kind {
+        Open(_) => {
+          open_stack.push(toks.len() as u32);
+          toks.push(Tok { kind: kind, span: sp, pair: 0 });
+        },
+        Close(_) => {
+          let oi: u32 = open_stack.pop().unwrap_or(0);
+          let ci: u32 = toks.len() as u32;
+          let ot: Mut(Tok) = toks.get_mut(oi as u64);
+          ot.pair = ci;
+          toks.push(Tok { kind: kind, span: sp, pair: oi });
+        },
+        _ => { toks.push(Tok { kind: kind, span: sp, pair: 0 }); },
+      };
+    };
+
     let push_handle_frames = func(
-      call_raw: Ref(Raw),
-      quotes: Ref(Vec(GroupRange)),
-      q_base: u64,
-      tape: Ref(Vec(u64)),
-      handle_u64: u64,
-      stack: Mut(Vec(SpliceFrame)),
-      q_cursors: Mut(Vec(u64))
+    call_raw: Ref(Raw), quotes: Ref(Vec(TokRange)), q_base: u64, tape: Ref(Vec(u64)), handle_u64: u64, stack: Mut(Vec(SpliceFrame)),
+    q_cursors: Mut(Vec(u64))
     ) !{ OomErr } {
       let start_w: u32 = (handle_u64 >> 32) as u32;
       let len_w: u32 = (handle_u64 & 4294967295) as u32;
-      let is_quote: bool = (start_w >> 31) != 0;
-      if is_quote {
+      if (start_w >> 31) != 0 {
         let pos: u64 = (start_w & 2147483647) as u64;
-        let qid: u64 = tape.get(pos);
-        let slot_cnt: u64 = tape.get(pos + 1);
-        let qgrp: GroupRange = quotes.get(q_base + qid);
+        let qgrp: TokRange = quotes.get(q_base + tape.get(pos));
         let cidx: u64 = q_cursors.len();
         q_cursors.push(0);
-        stack.push(SpliceFrame {
-          is_quote: true,
-          grp: qgrp,
-          idx: 0,
-          end_pos: 0,
-          close_group: false,
-          slot_base: pos + 2,
-          slot_cnt: slot_cnt,
-          cursor_idx: cidx
-        });
+        stack.push(SpliceFrame { is_quote: true, start: qgrp.start, end: qgrp.end, idx: qgrp.start, slot_base: pos + 2, slot_cnt: tape.get(pos + 1), cursor_idx: cidx });
+      } else if (start_w >> 30) != 0 {
+        let tid: u32 = start_w & 1073741823;
+        stack.push(SpliceFrame { is_quote: false, start: tid, end: call_raw.next_after(tid), idx: tid, slot_base: 0, slot_cnt: 0, cursor_idx: 0 });
       } else {
-        let is_single: bool = (start_w >> 30) != 0;
-        if is_single {
-          let nid: NodeId = NodeId { idx: start_w & 1073741823 };
-          let node: RawNode = call_raw.node(nid);
-          let sp: Span = call_raw.span(nid);
-          if let Group(cg) = node {
-            stack.push(SpliceFrame {
-              is_quote: false,
-              grp: cg,
-              idx: 0,
-              end_pos: sp.end,
-              close_group: true,
-              slot_base: 0,
-              slot_cnt: 0,
-              cursor_idx: 0
-            });
-          }
-        } else {
-          let grp_slice: GroupRange = GroupRange { delim: Delim::Root, start: start_w, len: len_w };
-          stack.push(SpliceFrame {
-            is_quote: false,
-            grp: grp_slice,
-            idx: 0,
-            end_pos: 0,
-            close_group: false,
-            slot_base: 0,
-            slot_cnt: 0,
-            cursor_idx: 0
-          });
-        }
+        stack.push(SpliceFrame { is_quote: false, start: start_w, end: start_w + len_w, idx: start_w, slot_base: 0, slot_cnt: 0, cursor_idx: 0 });
       }
     };
 
     let splice_handle = func(
-      call_raw: Ref(Raw),
-      macro_raw: Ref(Raw),
-      quotes: Ref(Vec(GroupRange)),
-      q_base: u64,
-      tape: Ref(Vec(u64)),
-      handle_u64: u64,
-      out: Mut(Out)
+    call_raw: Ref(Raw), macro_raw: Ref(Raw), quotes: Ref(Vec(TokRange)), q_base: u64, mctx: Ref(MacroCtx), text_base: u32, handle_u64: u64,
+    out_toks: Mut(Vec(Tok)), open_stack: Mut(Vec(u32))
     ) !{ OomErr } {
-      let start_w0: u32 = (handle_u64 >> 32) as u32;
-      let is_q0: bool = (start_w0 >> 31) != 0;
-      let is_s0: bool = (start_w0 >> 30) != 0;
-      if (is_q0 == false) and is_s0 {
-        let nid0: NodeId = NodeId { idx: start_w0 & 1073741823 };
-        let n0: RawNode = call_raw.node(nid0);
-        let n0_grp: bool = match n0 { Group(_) => true, _ => false };
-        if n0_grp == false {
-          let _e0: NodeId = out.emit(n0, call_raw.span(nid0));
-          return;
-        }
-      }
+      let tape: Ref(Vec(u64)) = ref_of(deref(mctx.tape));
       let stack: Vec(SpliceFrame) = Vec(SpliceFrame)::new();
       let q_cursors: Vec(u64) = Vec(u64)::new();
-      if (is_q0 == false) and is_s0 {
-        let nid1: NodeId = NodeId { idx: start_w0 & 1073741823 };
-        out.begin_group(group_of(call_raw.node(nid1)).delim, call_raw.span(nid1).start);
+      let start_w0: u32 = (handle_u64 >> 32) as u32;
+      if ((start_w0 >> 31) == 0) and ((start_w0 >> 30) == 0) and (((start_w0 >> 29) & 1) != 0) {
+        let sidx: u64 = (start_w0 & 536870911) as u64;
+        let st: u32 = text_base + mctx.synth_starts.get(sidx);
+        let sp_syn: Span = Span { src: SourceId { idx: 0 }, start: st, end: st + mctx.synth_lens.get(sidx) };
+        emit_tok(out_toks, open_stack, if mctx.synth_kinds.get(sidx) == 1 { TokKind::StrLit } else { TokKind::Ident }, sp_syn);
+        return;
       }
       push_handle_frames(call_raw, quotes, q_base, tape, handle_u64, mut_of(stack), mut_of(q_cursors));
       while stack.len() > 0 {
         let top_i: u64 = stack.len() - 1;
         let fr: Mut(SpliceFrame) = stack.get_mut(top_i);
-        let n: u64 = fr.grp.len as u64;
-        if fr.idx >= n {
-          let close_g: bool = fr.close_group;
-          let delim: Delim = fr.grp.delim;
-          let end_pos: u32 = fr.end_pos;
+        if fr.idx >= fr.end {
           stack.truncate(top_i);
-          if close_g {
-            let _cl: NodeId = out.end_group(delim, end_pos);
-          }
-        } else {
-          let ci: u64 = fr.idx;
-          let cur_grp: GroupRange = fr.grp;
-          let is_q: bool = fr.is_quote;
-          let s_base: u64 = fr.slot_base;
-          let s_cnt: u64 = fr.slot_cnt;
-          if is_q {
-            let id: NodeId = macro_raw.child_at(cur_grp, ci as u32);
-            let node: RawNode = macro_raw.node(id);
-            let sp: Span = macro_raw.span(id);
-            if is_punct_ch(node, 36) and ((ci + 1) < n) {
-              let nid: NodeId = macro_raw.child_at(cur_grp, (ci + 1) as u32);
-              if is_ident_node(macro_raw.node(nid)) {
-                let cidx: u64 = fr.cursor_idx;
-                let cp: Mut(u64) = q_cursors.get_mut(cidx);
-                let sc: u64 = deref(cp);
-                deref(cp) = sc + 1;
-                fr.idx = ci + 2;
-                if sc < s_cnt {
-                  let h: u64 = tape.get(s_base + sc);
-                  let sw: u32 = (h >> 32) as u32;
-                  let h_q: bool = (sw >> 31) != 0;
-                  let h_s: bool = (sw >> 30) != 0;
-                  if (h_q == false) and h_s {
-                    let snid: NodeId = NodeId { idx: sw & 1073741823 };
-                    let sn: RawNode = call_raw.node(snid);
-                    let sn_grp: bool = match sn { Group(_) => true, _ => false };
-                    if sn_grp == false {
-                      let _es: NodeId = out.emit(sn, call_raw.span(snid));
-                    } else {
-                      out.begin_group(group_of(sn).delim, call_raw.span(snid).start);
-                      push_handle_frames(call_raw, quotes, q_base, tape, h, mut_of(stack), mut_of(q_cursors));
-                    }
-                  } else {
-                    push_handle_frames(call_raw, quotes, q_base, tape, h, mut_of(stack), mut_of(q_cursors));
-                  }
-                }
-              } else {
-                fr.idx = ci + 1;
-                let _e: NodeId = out.emit(node, sp);
-              }
-            } else {
-              fr.idx = ci + 1;
-              match node {
-                Group(cg) => {
-                  out.begin_group(cg.delim, sp.start);
-                  stack.push(SpliceFrame {
-                    is_quote: true,
-                    grp: cg,
-                    idx: 0,
-                    end_pos: sp.end,
-                    close_group: true,
-                    slot_base: s_base,
-                    slot_cnt: s_cnt,
-                    cursor_idx: fr.cursor_idx
-                  });
-                },
-                _ => {
-                  let _e: NodeId = out.emit(node, sp);
-                }
-              };
+        } else if fr.is_quote {
+          let ci: u32 = fr.idx;
+          if is_punct_ch(macro_raw.kind(ci), 36) and ((ci + 1) < fr.end) and is_ident_node(macro_raw.kind(ci + 1)) {
+            let cidx: u64 = fr.cursor_idx;
+            let s_base: u64 = fr.slot_base;
+            let s_cnt: u64 = fr.slot_cnt;
+            let cp: Mut(u64) = q_cursors.get_mut(cidx);
+            let sc: u64 = deref(cp);
+            deref(cp) = sc + 1;
+            fr.idx = ci + 2;
+            if sc < s_cnt {
+              let h: u64 = tape.get(s_base + sc);
+              let sw: u32 = (h >> 32) as u32;
+              if ((sw >> 31) == 0) and ((sw >> 30) == 0) and (((sw >> 29) & 1) != 0) {
+                let sidx: u64 = (sw & 536870911) as u64;
+                let st: u32 = text_base + mctx.synth_starts.get(sidx);
+                let sp_syn: Span = Span { src: SourceId { idx: 0 }, start: st, end: st + mctx.synth_lens.get(sidx) };
+                emit_tok(out_toks, open_stack, if mctx.synth_kinds.get(sidx) == 1 { TokKind::StrLit } else { TokKind::Ident }, sp_syn);
+              } else { push_handle_frames(call_raw, quotes, q_base, tape, h, mut_of(stack), mut_of(q_cursors)); }
             }
           } else {
             fr.idx = ci + 1;
-            let id2: NodeId = call_raw.child_at(cur_grp, ci as u32);
-            let node2: RawNode = call_raw.node(id2);
-            let sp2: Span = call_raw.span(id2);
-            match node2 {
-              Group(cg2) => {
-                out.begin_group(cg2.delim, sp2.start);
-                stack.push(SpliceFrame {
-                  is_quote: false,
-                  grp: cg2,
-                  idx: 0,
-                  end_pos: sp2.end,
-                  close_group: true,
-                  slot_base: 0,
-                  slot_cnt: 0,
-                  cursor_idx: 0
-                });
-              },
-              _ => {
-                let _e2: NodeId = out.emit(node2, sp2);
-              }
-            };
+            emit_tok(out_toks, open_stack, macro_raw.kind(ci), macro_raw.span(ci));
           }
+        } else {
+          let ci2: u32 = fr.idx;
+          fr.idx = ci2 + 1;
+          emit_tok(out_toks, open_stack, call_raw.kind(ci2), call_raw.span(ci2));
         }
       };
+      stack.deinit(); q_cursors.deinit();
     };
 
     let expand_group = func(
-      cur_raw: Ref(Raw),
-      macro_raw: Ref(Raw),
-      text: Slice(u8),
-      macros: Ref(Vec(MacroDef)),
-      irs: Ref(Vec(IrModule)),
-      quotes: Ref(Vec(GroupRange)),
-      grp: GroupRange,
-      is_root: bool,
-      strip_macros: bool,
-      out: Mut(Out),
-      did_expand: Mut(bool)
+    cur_raw: Ref(Raw), macro_raw: Ref(Raw), text: Slice(u8), macros: Ref(Vec(MacroDef)), irs: Ref(Vec(IrModule)),
+    quotes: Ref(Vec(TokRange)), grp: TokRange, is_root: bool, strip_macros: bool,
+    synth_buf: Mut(Vec(u8)), synth_starts: Mut(Vec(u32)), synth_lens: Mut(Vec(u32)), synth_kinds: Mut(Vec(u8)),
+    out_toks: Mut(Vec(Tok)), open_stack: Mut(Vec(u32)), did_expand: Mut(bool)
     ) !{ OomErr, ExpandFail } {
-      let n: u64 = grp.len as u64;
-      let i: u64 = 0;
-      while i < n {
+      let i: u32 = grp.start;
+      while i < grp.end {
         let handled: bool = false;
         if is_root and strip_macros {
-          let end_i: u64 = 0;
-          let dummy_id: NodeId = NodeId { idx: 0 };
-          let dummy_p: GroupRange = GroupRange { delim: Delim::Root, start: 0, len: 0 };
-          let dummy_b: GroupRange = GroupRange { delim: Delim::Root, start: 0, len: 0 };
+          let end_i: u32 = 0;
+          let dummy_id: u32 = 0;
+          let dummy_p: TokRange = TokRange { start: 0, end: 0 };
+          let dummy_b: TokRange = TokRange { start: 0, end: 0 };
           if try_match_macro_decl(cur_raw, text, grp, i, mut_of(end_i), mut_of(dummy_id), mut_of(dummy_p), mut_of(dummy_b)) {
             i = end_i;
             handled = true;
           }
         }
         if handled == false {
-          let id: NodeId = cur_raw.child_at(grp, i as u32);
-          let node: RawNode = cur_raw.node(id);
-          let sp: Span = cur_raw.span(id);
-          if is_ident_node(node) {
-            let name: Slice(u8) = cur_raw.text_of(text, id);
-            let midx: i64 = find_macro(macros, name);
+          let k: TokKind = cur_raw.kind(i);
+          let sp: Span = cur_raw.span(i);
+          if is_ident_node(k) {
+            let midx: i64 = find_macro(macros, cur_raw.text_of(text, i));
             if midx >= 0 {
               let m: Ref(MacroDef) = macros.get_ref(midx as u64);
               let args: Vec(u64) = Vec(u64)::new();
-              let next_i: u64 = i + 1;
+              let next_i: u32 = i + 1;
               let matched_call: bool = false;
-              if next_i < n {
-                let nid: NodeId = cur_raw.child_at(grp, next_i as u32);
-                let nnode: RawNode = cur_raw.node(nid);
-                let nsp: Span = cur_raw.span(nid);
-                if is_group_delim(nnode, Delim::Paren) {
-                  split_call_args(cur_raw, group_of(nnode), mut_of(args));
+              if next_i < grp.end {
+                let nk: TokKind = cur_raw.kind(next_i);
+                let nsp: Span = cur_raw.span(next_i);
+                if is_open_delim(nk, Delim::Paren) {
+                  split_call_args(cur_raw, group_of(cur_raw, next_i), mut_of(args));
+                  next_i = cur_raw.next_after(next_i);
+                  matched_call = true;
+                  if (next_i < grp.end) and is_open_delim(cur_raw.kind(next_i), Delim::Brace) {
+                    args.push(pack_single_node(next_i));
+                    next_i = cur_raw.next_after(next_i);
+                  }
+                } else if is_open_delim(nk, Delim::Brace) {
+                  args.push(pack_single_node(next_i));
+                  next_i = cur_raw.next_after(next_i);
+                  matched_call = true;
+                } else if (match nk { StrLit => true, _ => false }) and Span::touches(sp, nsp) {
+                  args.push(pack_single_node(next_i));
                   next_i = next_i + 1;
                   matched_call = true;
-                  if next_i < n {
-                    let bid: NodeId = cur_raw.child_at(grp, next_i as u32);
-                    if is_group_delim(cur_raw.node(bid), Delim::Brace) {
-                      args.push(pack_single_node(bid));
-                      next_i = next_i + 1;
-                    }
-                  }
-                } else if is_group_delim(nnode, Delim::Brace) {
-                  args.push(pack_single_node(nid));
-                  next_i = next_i + 1;
-                  matched_call = true;
-                } else {
-                  let is_str: bool = match nnode { StrLit => true, _ => false };
-                  if is_str and Span::touches(sp, nsp) {
-                    args.push(pack_single_node(nid));
-                    next_i = next_i + 1;
-                    matched_call = true;
-                  }
                 }
               }
               if matched_call {
@@ -751,26 +614,31 @@ let MacroPass = func() -> Module {
                 }
                 let tape: Vec(u64) = Vec(u64)::new();
                 let res_h: u64 = 0;
-                exec_macro_vm(irs.get_ref(m.ir_idx), args.as_slice(), mut_of(tape), sp, mut_of(res_h));
-                splice_handle(cur_raw, macro_raw, quotes, m.quote_start, ref_of(tape), res_h, out);
+                let mctx: MacroCtx = MacroCtx {
+                  call_raw: cur_raw, text: text, tape: mut_of(tape), text_vaddr: 0, text_mapped: false,
+                  synth_buf: synth_buf, synth_starts: synth_starts, synth_lens: synth_lens, synth_kinds: synth_kinds
+                };
+                exec_macro_vm(irs.get_ref(m.ir_idx), args.as_slice(), mut_of(mctx), sp, mut_of(res_h));
+                splice_handle(cur_raw, macro_raw, quotes, m.quote_start, ref_of(mctx), text.len as u32, res_h, out_toks, open_stack);
+                tape.deinit();
                 deref(did_expand) = true;
                 i = next_i;
                 handled = true;
               }
+              args.deinit();
             }
           }
           if handled == false {
-            match node {
-              Group(cg) => {
-                out.begin_group(cg.delim, sp.start);
-                expand_group(cur_raw, macro_raw, text, macros, irs, quotes, cg, false, false, out, did_expand);
-                let _cl: NodeId = out.end_group(cg.delim, sp.end);
+            match k {
+              Open(d) => {
+                let cg: TokRange = group_of(cur_raw, i);
+                emit_tok(out_toks, open_stack, k, sp);
+                expand_group(cur_raw, macro_raw, text, macros, irs, quotes, cg, false, false, synth_buf, synth_starts, synth_lens, synth_kinds, out_toks, open_stack, did_expand);
+                emit_tok(out_toks, open_stack, TokKind::Close(d), cur_raw.span(cg.end));
+                i = cg.end + 1;
               },
-              _ => {
-                let _e: NodeId = out.emit(node, sp);
-              }
+              _ => { emit_tok(out_toks, open_stack, k, sp); i = i + 1; },
             };
-            i = i + 1;
           }
         }
       };
@@ -778,61 +646,54 @@ let MacroPass = func() -> Module {
 
     pub {
       let run_pass = func(
-        cur_raw: Ref(Raw),
-        macro_raw: Ref(Raw),
-        text: Slice(u8),
-        macros: Ref(Vec(MacroDef)),
-        irs: Ref(Vec(IrModule)),
-        quotes: Ref(Vec(GroupRange)),
-        strip_macros: bool,
-        alloc: AllocHandle.Self,
-        did_exp: Mut(bool)
+      cur_raw: Ref(Raw), macro_raw: Ref(Raw), text: Slice(u8), macros: Ref(Vec(MacroDef)), irs: Ref(Vec(IrModule)),
+      quotes: Ref(Vec(TokRange)), strip_macros: bool, alloc: AllocHandle.Self,
+      synth_buf: Mut(Vec(u8)), synth_starts: Mut(Vec(u32)), synth_lens: Mut(Vec(u32)), synth_kinds: Mut(Vec(u8)),
+      did_exp: Mut(bool)
       ) !{ OomErr, ExpandFail } -> Raw {
-        let r_sp: Span = cur_raw.span(cur_raw.root);
-        let r_grp: GroupRange = group_of(cur_raw.node(cur_raw.root));
-        let out: Out = Out::with_alloc(r_sp.src, alloc);
-        expand_group(cur_raw, macro_raw, text, macros, irs, quotes, r_grp, true, strip_macros, mut_of(out), did_exp);
-        let next_raw: Raw = out.finish(r_sp.end);
-        return reloc(next_raw);
+        let out_toks: Vec(Tok) = Vec(Tok)::with_alloc(alloc);
+        let open_stack: Vec(u32) = Vec(u32)::with_alloc(alloc);
+        let r_grp: TokRange = TokRange { start: 0, end: cur_raw.tok_count() as u32 };
+        expand_group(cur_raw, macro_raw, text, macros, irs, quotes, r_grp, true, strip_macros, synth_buf, synth_starts, synth_lens, synth_kinds, mut_of(out_toks), mut_of(open_stack), did_exp);
+        open_stack.deinit();
+        return Raw { src: cur_raw.src, toks: reloc(out_toks), end_pos: cur_raw.end_pos };
       };
     };
   };
 };
 
 let exec_macro_inner = func(
-  ir: Ref(IrModule),
-  args: Slice(u64),
-  tape: Mut(Vec(u64)),
-  out_val: Mut(u64)
+ir: Ref(IrModule), args: Slice(u64), mctx: Mut(MacroCtx),
+out_val: Mut(u64)
 ) !{ OomErr, VmTrap } -> u64 {
-  let limits: Limits = Limits {
-    fuel_slice: 100000,
-    max_call_depth: 32,
-    stack_cap: 16384,
-    heap_cap: 65536
-  };
-  let outcome: SliceOutcome = Sched::apply_with_buf(ir, "__macro_entry", args, 4096, tape, limits);
+  let limits: Limits = Limits { fuel_slice: 100000, max_call_depth: 32, stack_cap: 16384, heap_cap: 65536 };
+  mctx.tape.push(1);
+  let cs: CSpace = CSpace::new();
+  let mc_raw: u64 = ptr_of(deref(mctx)) as u64;
+  cs.register(CapEntry { name: "__cap_q_begin", param_count: 2, has_ret: true, handler: cap_q_begin, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_q_push", param_count: 1, has_ret: true, handler: cap_q_push, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_len", param_count: 1, has_ret: true, handler: cap_syn_len, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_kind", param_count: 1, has_ret: true, handler: cap_syn_kind, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_child", param_count: 2, has_ret: true, handler: cap_syn_child, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_text_ptr", param_count: 1, has_ret: true, handler: cap_syn_text_ptr, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_text_len", param_count: 1, has_ret: true, handler: cap_syn_text_len, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_ident", param_count: 2, has_ret: true, handler: cap_syn_ident, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_str_lit", param_count: 2, has_ret: true, handler: cap_syn_str_lit, ctx: mc_raw });
+  cs.freeze();
+  let outcome: SliceOutcome = Sched::apply_with_caps(ir, "__macro_entry", args, ref_of(cs), limits);
+  cs.entries.deinit();
   return match outcome {
-    Done(v) => {
-      deref(out_val) = v;
-      0
-    },
+    Done(v) => { deref(out_val) = v;
+      0 },
     _ => 1
   };
 };
 
 let exec_macro_vm = func(
-  ir: Ref(IrModule),
-  args: Slice(u64),
-  tape: Mut(Vec(u64)),
-  sp: Span,
-  out_val: Mut(u64)
+ir: Ref(IrModule), args: Slice(u64), mctx: Mut(MacroCtx), sp: Span,
+out_val: Mut(u64)
 ) !{ OomErr, ExpandFail } {
-  let rc: u64 = handle exec_macro_inner(ir, args, tape, out_val) with {
-    return(v) => v,
-    oom(_) => 1,
-    fail(_) => 2
-  };
+  let rc: u64 = handle exec_macro_inner(ir, args, mctx, out_val) with { return(v) => v, oom(_) => 1, fail(_) => 2 };
   if rc != 0 {
     diag::emit_msg_u64("macro", "MacroVmFailed", rc);
     diag::emit_pos("macro", "MacroVmFailed", sp.start as u64);
@@ -840,63 +701,73 @@ let exec_macro_vm = func(
   }
 };
 
-pub let expand_with_macros = func(raw: Ref(RawAst()), text: Slice(u8), alloc: AllocHandle.Self)
-  !{ OomErr, SyntaxFail, ExpandFail } -> RawAst()
+pub let has_macro_decls = func(raw: Ref(RawAst()), text: Slice(u8)) -> bool {
+  let n: u64 = raw.tok_count();
+  for i in 0..n {
+    if is_ident_node(raw.kind(i as u32)) and raw.text_eq(text, i as u32, "macro") { return true; }
+  };
+  return false;
+};
+
+pub let expand_with_macros = func(raw: Ref(RawAst()), text: Slice(u8), alloc: AllocHandle.Self, text_out: Mut(Slice(u8)))
+!{ OomErr, SyntaxFail, ExpandFail } -> RawAst()
 {
-  let cur: RawAst() = desugar(raw, text, alloc);
-  let root_n: RawNode = cur.node(cur.root);
-  let root_grp: GroupRange = group_of(root_n);
+  deref(text_out) = text;
+  let root_grp: TokRange = TokRange { start: 0, end: raw.tok_count() as u32 };
   let macros: Vec(MacroDef) = Vec(MacroDef)::new();
   let irs: Vec(IrModule) = Vec(IrModule)::new();
-  let quotes: Vec(GroupRange) = Vec(GroupRange)::new();
-  let n: u64 = root_grp.len as u64;
-  let i: u64 = 0;
-  while i < n {
-    let end_i: u64 = 0;
-    let name_id: NodeId = NodeId { idx: 0 };
-    let pgrp: GroupRange = GroupRange { delim: Delim::Root, start: 0, len: 0 };
-    let bgrp: GroupRange = GroupRange { delim: Delim::Root, start: 0, len: 0 };
-    if try_match_macro_decl(ref_of(cur), text, root_grp, i, mut_of(end_i), mut_of(name_id), mut_of(pgrp), mut_of(bgrp)) {
-      let mname: Slice(u8) = cur.text_of(text, name_id);
-      let msp: Span = cur.span(name_id);
-      let mdef: MacroDef = compile_macro_def(ref_of(cur), text, alloc, mname, msp, pgrp, bgrp, mut_of(quotes), mut_of(irs));
-      macros.push(reloc(mdef));
+  let quotes: Vec(TokRange) = Vec(TokRange)::new();
+  let i: u32 = 0;
+  let synth_buf: Vec(u8) = Vec(u8)::new();
+  let synth_starts: Vec(u32) = Vec(u32)::new();
+  let synth_lens: Vec(u32) = Vec(u32)::new();
+  let synth_kinds: Vec(u8) = Vec(u8)::new();
+  while i < root_grp.end {
+    let end_i: u32 = 0;
+    let name_id: u32 = 0;
+    let pgrp: TokRange = TokRange { start: 0, end: 0 };
+    let bgrp: TokRange = TokRange { start: 0, end: 0 };
+    if try_match_macro_decl(raw, text, root_grp, i, mut_of(end_i), mut_of(name_id), mut_of(pgrp), mut_of(bgrp)) {
+      macros.push(reloc(compile_macro_def(raw, text, alloc, raw.text_of(text, name_id), raw.span(name_id), pgrp, bgrp, mut_of(quotes), mut_of(irs))));
       i = end_i;
-    } else {
-      i = i + 1;
-    }
+    } else { i = raw.next_after(i); }
   };
   let asts: Vec(RawAst()) = Vec(RawAst())::new();
-  asts.push(reloc(cur));
   let P = MacroPass();
   let depth: u64 = 0;
   let strip: bool = true;
   let keep_going: bool = macros.len() > 0;
   while keep_going {
     if depth > 64 {
-      let cur_r0: Ref(RawAst()) = asts.get_ref(asts.len() - 1);
-      let r_sp: Span = cur_r0.span(cur_r0.root);
+      let cur_r0: Ref(RawAst()) = if asts.len() > 0 { asts.get_ref(asts.len() - 1) } else { raw };
+      let r_sp: Span = if cur_r0.tok_count() > 0 { cur_r0.span(0) } else { Span::empty(cur_r0.src, 0) };
       diag::emit_span("macro", "DepthLimit", text, r_sp.start as u64);
       perform ExpandFail::fail(ExpandErr::DepthLimit(r_sp));
     }
     let did_exp: bool = false;
-    let cur_r: Ref(RawAst()) = asts.get_ref(asts.len() - 1);
-    let m_r: Ref(RawAst()) = asts.get_ref(0);
-    let next_raw: RawAst() = P::run_pass(cur_r, m_r, text, ref_of(macros), ref_of(irs), ref_of(quotes), strip, alloc, mut_of(did_exp));
+    let cur_r: Ref(RawAst()) = if asts.len() > 0 { asts.get_ref(asts.len() - 1) } else { raw };
+    let next_raw: RawAst() = P::run_pass(cur_r, raw, text, ref_of(macros), ref_of(irs), ref_of(quotes), strip, alloc, mut_of(synth_buf), mut_of(synth_starts), mut_of(synth_lens), mut_of(synth_kinds), mut_of(did_exp));
     asts.push(reloc(next_raw));
     strip = false;
-    if did_exp == false {
-      keep_going = false;
-    } else {
-      depth = depth + 1;
-    }
+    if did_exp == false { keep_going = false; } else { depth = depth + 1; }
   };
   let dummy_exp: bool = false;
-  let last_r: Ref(RawAst()) = asts.get_ref(asts.len() - 1);
-  let m_r2: Ref(RawAst()) = asts.get_ref(0);
-  let final_raw: RawAst() = P::run_pass(last_r, m_r2, text, ref_of(macros), ref_of(irs), ref_of(quotes), false, alloc, mut_of(dummy_exp));
-  for ai in 0..asts.len() {
-    RawAst()::deinit(asts.get_mut(ai));
+  let last_r: Ref(RawAst()) = if asts.len() > 0 { asts.get_ref(asts.len() - 1) } else { raw };
+  let final_raw: RawAst() = P::run_pass(last_r, raw, text, ref_of(macros), ref_of(irs), ref_of(quotes), false, alloc, mut_of(synth_buf), mut_of(synth_starts), mut_of(synth_lens), mut_of(synth_kinds), mut_of(dummy_exp));
+  if synth_buf.len() > 0 {
+    let total_t: u64 = text.len + synth_buf.len();
+    let tbuf: MutSlice(u8) = os::alloc_slice(total_t);
+    for ti in 0..text.len { tbuf[ti] = text[ti];
+    };
+    for si in 0..synth_buf.len() { tbuf[text.len + si] = synth_buf.get(si);
+    };
+    deref(text_out) = make_slice(Slice(u8), ptr_cast(Ref(u8), tbuf.ptr), total_t);
+  }
+  synth_buf.deinit();
+  synth_starts.deinit();
+  synth_lens.deinit();
+  synth_kinds.deinit();
+  for ai in 0..asts.len() { RawAst()::deinit(asts.get_mut(ai));
   };
   asts.deinit();
   macros.deinit();
