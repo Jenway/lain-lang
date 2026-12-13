@@ -1,0 +1,231 @@
+let cli = import("std::cli");
+let mem = import("std::mem");
+let str = import("std::str");
+let sync = import("std::sync");
+let test = import("std::test");
+use mem::{ OomErr, HeaderBuffer, allocator };
+use import("std::collections")::{ ThinVec, Sds, ArcSlice, PacketBuf };
+use cli::{ cli_env };
+use test::{ t, TestAbort, active_suite };
+
+let PktHdr = struct { magic: u32, len: u32 };
+let make_pkt_hdr = func(magic: u32, len: u32) -> PktHdr {
+  return PktHdr { magic: magic, len: len };
+};
+
+let DropProbe = module {
+  pub let Self = struct { cnt: Mut(u64), id: u64 };
+  pub let make = func(cnt: Mut(u64), id: u64) -> Self {
+    return Self { cnt: cnt, id: id };
+  };
+  pub let drop = func(p: Mut(Self)) {
+    if is_null(p.cnt) == false {
+      deref(p.cnt) = deref(p.cnt) + 1;
+    }
+  };
+};
+
+let case_header_buffer_asym_align = func() @{ active_suite } !{ TestAbort } {
+  let HB = HeaderBuffer(u8, u64);
+  let ok: bool = handle {
+    let hb: HB::Self = HB::alloc(0x5a as u8, 4)!;
+    t.eq_u64("hb_hdr", (deref(HB::header(ref_of(hb)))) as u64, 0x5a)!;
+    let dp: Mut(u64) = HB::data(ref_of(hb));
+    t.eq_u64("hb_data_aligned", (dp as u64) % 8, 0)!;
+    deref(dp) = 12345;
+    t.eq_u64("hb_data_val", deref(dp), 12345)!;
+    HB::free_with(reloc(hb));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false,
+    fail() => false
+  };
+  t.check("hb_asym_ok", ok)!;
+};
+
+let case_header_buffer_zst = func() @{ active_suite } !{ TestAbort } {
+  let HB1 = HeaderBuffer((), u64);
+  let HB2 = HeaderBuffer(u64, ());
+  let ok: bool = handle {
+    let hb1: HB1::Self = HB1::alloc((), 2)!;
+    deref(HB1::data(ref_of(hb1))) = 77;
+    t.eq_u64("hb1_val", deref(HB1::data(ref_of(hb1))), 77)!;
+    HB1::free_with(reloc(hb1));
+
+    let hb2: HB2::Self = HB2::alloc(88, 2)!;
+    t.eq_u64("hb2_hdr", deref(HB2::header(ref_of(hb2))), 88)!;
+    HB2::free_with(reloc(hb2));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false,
+    fail() => false
+  };
+  t.check("hb_zst_ok", ok)!;
+};
+
+let case_header_buffer_partial_drop = func() @{ active_suite } !{ TestAbort } {
+  let HB = HeaderBuffer(u64, DropProbe::Self);
+  let drops: u64 = 0;
+  let ok: bool = handle {
+    let hb: HB::Self = HB::alloc(2, 4)!;
+    let base: Mut(DropProbe::Self) = HB::data(ref_of(hb));
+    let u0: Uninit(DropProbe::Self) = ptr_cast(Uninit(DropProbe::Self), base);
+    let u1: Uninit(DropProbe::Self) = ptr_cast(Uninit(DropProbe::Self), ptr_offset(base, 1));
+    let dp0: DropProbe::Self = DropProbe::make(mut_of(drops), 1);
+    let dp1: DropProbe::Self = DropProbe::make(mut_of(drops), 2);
+    let _p0 = init_at(u0, reloc(dp0));
+    let _p1 = init_at(u1, reloc(dp1));
+    let n_init: u64 = deref(HB::header(ref_of(hb)));
+    for i in 0..n_init {
+      let _gone = drop_at(ptr_offset(base, i));
+    };
+    HB::free_with(reloc(hb));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false
+  };
+  t.check("hb_partial_ok", ok)!;
+  t.eq_u64("hb_partial_drops_2", drops, 2)!;
+};
+
+let case_thin_vec = func() @{ active_suite } !{ TestAbort } {
+  let TV = ThinVec(u64);
+  t.eq_u64("thin_vec_size_8", size_of(TV::Self), 8)!;
+  let ok: bool = handle {
+    let tv: TV::Self = TV::with_cap(2)!;
+    TV::push(mut_of(tv), 10)!;
+    TV::push(mut_of(tv), 20)!;
+    TV::push(mut_of(tv), 30)!;
+    t.eq_u64("tv_len", TV::len(ref_of(tv)), 3)!;
+    t.eq_u64("tv_cap_grown", TV::cap(ref_of(tv)), 4)!;
+    t.eq_u64("tv_get_2", TV::get(ref_of(tv), 2), 30)!;
+    TV::deinit(mut_of(tv));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false,
+    fail() => false
+  };
+  t.check("thin_vec_ok", ok)!;
+};
+
+let case_sds_and_sso_string = func() @{ active_suite } !{ TestAbort } {
+  let ok: bool = handle {
+    let s: Sds::Self = Sds::from_slice("hello")!;
+    t.eq_u64("sds_len", Sds::len(ref_of(s)), 5)!;
+    t.eq_bytes("sds_slice", Sds::as_slice(ref_of(s)), "hello")!;
+    let nul: u8 = deref(ptr_offset(s.ptr, 5));
+    t.eq_u64("sds_nul", nul as u64, 0)!;
+    Sds::deinit(mut_of(s));
+
+    let short_s: str::SsoString::Self = str::SsoString::from_slice("short")!;
+    t.eq_u64("sso_short_inline", short_s.is_heap as u64, 0)!;
+    t.eq_u64("sso_short_len", str::SsoString::len(ref_of(short_s)), 5)!;
+    t.eq_bytes("sso_short_bytes", str::SsoString::as_bytes(ref_of(short_s)), "short")!;
+    str::SsoString::deinit(mut_of(short_s));
+
+    let long_lit: Slice(u8) = "this_string_is_definitely_over_22_bytes";
+    let long_s: str::SsoString::Self = str::SsoString::from_slice(long_lit)!;
+    t.eq_u64("sso_long_heap", long_s.is_heap as u64, 1)!;
+    t.eq_u64("sso_long_len", str::SsoString::len(ref_of(long_s)), long_lit.len)!;
+    t.eq_bytes("sso_long_bytes", str::SsoString::as_bytes(ref_of(long_s)), long_lit)!;
+    str::SsoString::deinit(mut_of(long_s));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false,
+    fail() => false
+  };
+  t.check("sds_sso_ok", ok)!;
+};
+
+let case_arc_slice_and_packet_buf = func() @{ active_suite } !{ TestAbort } {
+  let AS = ArcSlice(u64);
+  let PB = PacketBuf(PktHdr);
+  let ok: bool = handle {
+    let arr: Array(u64, 3) = [7, 8, 9];
+    let a1: AS::Self = AS::from_slice(make_slice(Slice(u64), ptr_cast(Ref(u64), ref_of(arr)), 3))!;
+    let a2: AS::Self = AS::clone(ref_of(a1));
+    t.eq_u64("arc_slice_elem1", AS::as_slice(ref_of(a2))[1], 8)!;
+    AS::release(reloc(a1));
+    t.eq_u64("arc_slice_after_one_release", AS::as_slice(ref_of(a2))[2], 9)!;
+    AS::release(reloc(a2));
+
+    let pb: PB::Self = PB::alloc(make_pkt_hdr(0 as u32, 0 as u32), 4)!;
+    let d: Mut(u8) = PB::data(ref_of(pb));
+    deref(d) = 65;
+    deref(ptr_offset(d, 1)) = 66;
+    let hm: Mut(PktHdr) = PB::header_mut(ref_of(pb));
+    hm.magic = 0x1234 as u32;
+    hm.len = 2 as u32;
+    t.eq_u64("pkt_magic", (deref(PB::header(ref_of(pb))).magic) as u64, 0x1234)!;
+    t.eq_u64("pkt_b0", deref(PB::data(ref_of(pb))) as u64, 65)!;
+    PB::free_with(reloc(pb));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false,
+    fail() => false
+  };
+  t.check("arc_pkt_ok", ok)!;
+};
+
+let case_rc_arc_refcount = func() @{ active_suite } !{ TestAbort } {
+  let RcP = sync::Rc(u64);
+  let ArcP = sync::Arc(u64);
+  let ok: bool = handle {
+    let r1: RcP::Self = RcP::new(42)!;
+    t.eq_u64("rc_cnt_1", RcP::strong_count(ref_of(r1)), 1)!;
+    let r2: RcP::Self = RcP::clone(ref_of(r1));
+    t.eq_u64("rc_cnt_2", RcP::strong_count(ref_of(r1)), 2)!;
+    t.eq_u64("rc_val", deref(RcP::get(ref_of(r2))), 42)!;
+    RcP::release(reloc(r1));
+    t.eq_u64("rc_cnt_after_rel", RcP::strong_count(ref_of(r2)), 1)!;
+    RcP::release(reloc(r2));
+
+    let a1: ArcP::Self = ArcP::new(99)!;
+    let a2: ArcP::Self = ArcP::clone(ref_of(a1));
+    t.eq_u64("arc_cnt_2", ArcP::strong_count(ref_of(a1)), 2)!;
+    ArcP::release(reloc(a1));
+    t.eq_u64("arc_cnt_1", ArcP::strong_count(ref_of(a2)), 1)!;
+    t.eq_u64("arc_val", deref(ArcP::get(ref_of(a2))), 99)!;
+    ArcP::release(reloc(a2));
+    true
+  } with {
+    return(v) => v,
+    oom(_) => false,
+    fail() => false
+  };
+  t.check("rc_arc_ok", ok)!;
+};
+
+let case_fstring_interp = func() @{ active_suite } !{ TestAbort } {
+  let x: u64 = 12;
+  let y: i64 = -5;
+  let s1: Slice(u8) = f"x={x},sum={x + 8}";
+  let s2: Slice(u8) = f"y={y},ok={x > 5}";
+  t.eq_bytes("fstr_1", s1, "x=12,sum=20")!;
+  t.eq_bytes("fstr_2", s2, "y=-5,ok=true")!;
+};
+
+@root
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    let s: test::Suite = test::suite("stdlib_core");
+    test::apply_cli(mut_of(s));
+    @{ active_suite: mut_of(s) } {
+      t.case("header_buffer_asym_align", case_header_buffer_asym_align);
+      t.case("header_buffer_zst", case_header_buffer_zst);
+      t.case("header_buffer_partial_drop", case_header_buffer_partial_drop);
+      t.case("thin_vec", case_thin_vec);
+      t.case("sds_and_sso_string", case_sds_and_sso_string);
+      t.case("arc_slice_and_packet_buf", case_arc_slice_and_packet_buf);
+      t.case("rc_arc_refcount", case_rc_arc_refcount);
+      t.case("fstring_interp", case_fstring_interp);
+      t.finish()
+    }
+  };
+};

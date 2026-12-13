@@ -1,0 +1,138 @@
+let cli = import("std::cli");
+let test = import("std::test");
+use import("std::async")::{ CoroHdr, StacklessCoro };
+use import("std::async::coro")::{ PinnedCoro };
+use cli::{ cli_env };
+use test::{ t, TestAbort, active_suite };
+
+let InnerFail = effect {
+  op inner_abort(code: u64) -> Never;
+};
+
+let OuterFail = effect {
+  op outer_abort(code: u64) -> Never;
+};
+
+let PingEff = effect {
+  op next_val(x: u64) -> u64;
+};
+
+let CoroStep = effect {
+  op pause(v: u64) -> u64;
+};
+
+let nested_abort_worker = func(trigger_outer: bool) !{ InnerFail, OuterFail } -> u64 {
+  if trigger_outer {
+    perform OuterFail.outer_abort(42);
+  }
+  perform InnerFail.inner_abort(17);
+  return 999;
+};
+
+let case_abort_effect_nested = func() @{ active_suite } !{ TestAbort } {
+  let r1: u64 = handle {
+    handle {
+      nested_abort_worker(false)
+    } with {
+      return(v) => v,
+      inner_abort(c) => c + 100
+    }
+  } with {
+    return(v) => v,
+    outer_abort(c) => c + 200
+  };
+  t.eq_u64("inner_abort_caught", r1, 117)!;
+
+  let r2: u64 = handle {
+    handle {
+      nested_abort_worker(true)
+    } with {
+      return(v) => v,
+      inner_abort(c) => c + 100
+    }
+  } with {
+    return(v) => v,
+    outer_abort(c) => c + 200
+  };
+  t.eq_u64("outer_abort_passthrough", r2, 242)!;
+};
+
+let case_oneshot_resume_loop = func() @{ active_suite } !{ TestAbort } {
+  let sum: u64 = handle {
+    let acc: u64 = 0;
+    for i in 1..6 {
+      let v: u64 = perform PingEff.next_val(i);
+      acc = acc + v;
+    };
+    acc
+  } with {
+    return(v) => v,
+    next_val(x) => resume(x * 10)
+  };
+  t.eq_u64("oneshot_resume_sum", sum, 150)!;
+};
+
+let case_oneshot_no_resume_cleanup = func() @{ active_suite } !{ TestAbort } {
+  let out: u64 = handle {
+    let a: u64 = perform PingEff.next_val(9);
+    a + 1
+  } with {
+    return(v) => v,
+    next_val(x) => x * 3
+  };
+  t.eq_u64("oneshot_no_resume", out, 27)!;
+};
+
+let case_loop_continue_parallel = func() @{ active_suite } !{ TestAbort } {
+  let res: u64 = loop lp(i: u64 = 1, acc: u64 = 0) while i <= 4 {
+    continue (i + 1, acc + (i * i));
+  };
+  t.eq_u64("loop_continue_parallel_30", res, 30)!;
+};
+
+let two_step_coro = func(out_ptr: Mut(u64)) !{ CoroStep } {
+  let base: u64 = 100;
+  let a: u64 = perform CoroStep.pause(11);
+  let b: u64 = perform CoroStep.pause(22);
+  deref(out_ptr) = base + a + b;
+};
+
+let case_stackless_coro_step = func() @{ active_suite } !{ TestAbort } {
+  let result: u64 = 0;
+  let pc: PinnedCoro::Self = PinnedCoro::make(
+    coro_step_fn(two_step_coro),
+    coro_frame_size(two_step_coro),
+    mut_of(result) as u64
+  );
+  let st0: u64 = PinnedCoro::step(mut_of(pc));
+  t.ne_u64("coro_suspend_1", st0, 0)!;
+  let hdr1: Ref(CoroHdr) = ptr_cast(Ref(CoroHdr), pc.frame);
+  t.eq_u64("coro_arg_1", hdr1.arg0, 11)!;
+  StacklessCoro::set_resume_val(pc.frame, 5);
+
+  let st1: u64 = PinnedCoro::step(mut_of(pc));
+  t.ne_u64("coro_suspend_2", st1, 0)!;
+  let hdr2: Ref(CoroHdr) = ptr_cast(Ref(CoroHdr), pc.frame);
+  t.eq_u64("coro_arg_2", hdr2.arg0, 22)!;
+  StacklessCoro::set_resume_val(pc.frame, 7);
+
+  let st2: u64 = PinnedCoro::step(mut_of(pc));
+  t.eq_u64("coro_done", st2, 0)!;
+  t.eq_u64("coro_final_result", result, 112)!;
+};
+
+@root
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    let s: test::Suite = test::suite("effects_coro");
+    test::apply_cli(mut_of(s));
+    @{ active_suite: mut_of(s) } {
+      t.case("abort_effect_nested", case_abort_effect_nested);
+      t.case("oneshot_resume_loop", case_oneshot_resume_loop);
+      t.case("oneshot_no_resume_cleanup", case_oneshot_no_resume_cleanup);
+      t.case("loop_continue_parallel", case_loop_continue_parallel);
+      t.case("stackless_coro_step", case_stackless_coro_step);
+      t.finish()
+    }
+  };
+};

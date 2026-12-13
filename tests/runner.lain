@@ -1,0 +1,288 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let os = import("std::os");
+let cli = import("std::cli");
+let str = import("std::str");
+let bytes = import("std::bytes");
+let cc = import("std::build::cc");
+use import("std::path")::{ Path, PathBuf, exe_path };
+use import("std::mem")::{ OomErr };
+use cli::{ cli_env };
+
+let RunnerStats = struct {
+  passed: u64,
+  failed: u64,
+  skipped: u64,
+  only: Slice(u8),
+  fail_only: bool,
+  no_examples: bool,
+};
+
+let slice_contains = func(hay: Slice(u8), needle: Slice(u8)) -> bool {
+  if needle.len == 0 { return true; }
+  if hay.len < needle.len { return false; }
+  let limit: u64 = (hay.len - needle.len) + 1;
+  for i in 0..limit {
+    let ok: bool = true;
+    for j in 0..needle.len {
+      if hay[i + j] != needle[j] { ok = false; }
+    };
+    if ok { return true; }
+  };
+  return false;
+};
+
+let matches_filter = func(st: Ref(RunnerStats), name: Slice(u8)) -> bool {
+  if st.only.len == 0 { return true; }
+  return slice_contains(name, st.only);
+};
+
+let trim_cr = func(s: Slice(u8)) -> Slice(u8) {
+  let n: u64 = s.len;
+  while (n > 0) and ((s[n - 1] == 13) or (s[n - 1] == 10) or (s[n - 1] == 32)) {
+    n = n - 1;
+  };
+  return bytes::sub(s, 0, n);
+};
+
+let extract_expect_err = func(src: Slice(u8)) -> Slice(u8) {
+  let line_end: u64 = 0;
+  while (line_end < src.len) and (src[line_end] != 10) {
+    line_end = line_end + 1;
+  };
+  let line: Slice(u8) = trim_cr(bytes::sub(src, 0, line_end));
+  let prefix: Slice(u8) = "// expect-err: ";
+  if bytes::starts_with(line, prefix) == false { return ""; }
+  return bytes::sub(line, prefix.len, line.len);
+};
+
+let ensure_tmp_dir = func() {
+  let _mk: u64 = os.exec("mkdir build\\test_tmp 2>nul");
+};
+
+let run_fail_case = func(st: Mut(RunnerStats), compiler: Slice(u8), path: Slice(u8)) {
+  if matches_filter(ref_of(deref(st)), path) == false {
+    st.skipped = st.skipped + 1;
+    return;
+  }
+  let ok_read = fs::read_bytes(path);
+  let expect_kw: Slice(u8) = match ok_read {
+    None => "",
+    Some(buf) => {
+      let kw: Slice(u8) = extract_expect_err(make_slice(Slice(u8), ptr_cast(Ref(u8), buf.ptr), buf.len));
+      kw
+    },
+  };
+  if expect_kw.len == 0 {
+    io.println(f"[FAIL] {path} (missing // expect-err:)");
+    st.failed = st.failed + 1;
+    return;
+  }
+  let out_log: Slice(u8) = "build/test_tmp/_fail.log";
+  let _rm0: bool = fs::remove(out_log);
+  let _rm1: bool = fs::remove("build/test_tmp/_fail.c");
+  let rc: u64 = os.exec(f"{compiler} {path} --out build/test_tmp/_fail.c > build\\test_tmp\\_fail.log 2>&1");
+  let log_opt = fs::read_bytes(out_log);
+  let has_kw: bool = match log_opt {
+    None => false,
+    Some(lbuf) => slice_contains(make_slice(Slice(u8), ptr_cast(Ref(u8), lbuf.ptr), lbuf.len), expect_kw),
+  };
+  let _rm2: bool = fs::remove(out_log);
+  let _rm3: bool = fs::remove("build/test_tmp/_fail.c");
+  if (rc != 0) and has_kw {
+    io.println(f"[PASS] fail :: {path} ({expect_kw})");
+    st.passed = st.passed + 1;
+  } else {
+    io.println(f"[FAIL] fail :: {path} (rc={rc}, expected '{expect_kw}')");
+    st.failed = st.failed + 1;
+  }
+};
+
+let run_exec_case = func(st: Mut(RunnerStats), compiler: Slice(u8), path: Slice(u8), opt: bool, expect_rc: u64) !{ OomErr } {
+  let label: Slice(u8) = if opt { f"{path} (--opt)" } else { path };
+  if matches_filter(ref_of(deref(st)), label) == false {
+    st.skipped = st.skipped + 1;
+    return;
+  }
+  let c_path: Slice(u8) = "build/test_tmp/_case.c";
+  let exe_buf: PathBuf::Self = exe_path(Path::new("build\\test_tmp"), "_case")!;
+  let exe_s: Slice(u8) = exe_buf.as_bytes();
+  let _rm0: bool = fs::remove(c_path);
+  let _rm1: bool = fs::remove(exe_s);
+  let opt_flag: Slice(u8) = if opt { "--opt " } else { "" };
+  let c_rc: u64 = os.exec(f"{compiler} {path} {opt_flag}--out {c_path}");
+  if c_rc != 0 {
+    io.println(f"[FAIL] {label} (compile exit={c_rc})");
+    st.failed = st.failed + 1;
+    return;
+  }
+  if cc.compile_c99(Path::new(c_path), exe_buf.as_path()) != 0 {
+    io.println(f"[FAIL] {label} (cc failed)");
+    let _rm_c: bool = fs::remove(c_path);
+    st.failed = st.failed + 1;
+    return;
+  }
+  let rc: u64 = os.exec(exe_s);
+  let _rm2: bool = fs::remove(c_path);
+  let _rm3: bool = fs::remove(exe_s);
+  if rc == expect_rc {
+    io.println(f"[PASS] {label} (exit={rc})");
+    st.passed = st.passed + 1;
+  } else {
+    io.println(f"[FAIL] {label} (exit={rc}, expected={expect_rc})");
+    st.failed = st.failed + 1;
+  }
+};
+
+let run_parity = func(st: Mut(RunnerStats), compiler: Slice(u8)) !{ OomErr } {
+  let name: Slice(u8) = "tests/parity_pure.lain";
+  if matches_filter(ref_of(deref(st)), name) == false {
+    st.skipped = st.skipped + 1;
+    return;
+  }
+  let exe0: PathBuf::Self = exe_path(Path::new("build\\test_tmp"), "_p0")!;
+  let exe1: PathBuf::Self = exe_path(Path::new("build\\test_tmp"), "_p1")!;
+  let rc_c0: u64 = os.exec(f"{compiler} {name} --out build/test_tmp/_p0.c");
+  let rc_c1: u64 = os.exec(f"{compiler} {name} --opt --out build/test_tmp/_p1.c");
+  if (rc_c0 != 0) or (rc_c1 != 0) {
+    io.println("[FAIL] parity_pure (compile failed)");
+    st.failed = st.failed + 1;
+    return;
+  }
+  if (cc.compile_c99(Path::new("build/test_tmp/_p0.c"), exe0.as_path()) != 0) or
+     (cc.compile_c99(Path::new("build/test_tmp/_p1.c"), exe1.as_path()) != 0) {
+    io.println("[FAIL] parity_pure (cc failed)");
+    st.failed = st.failed + 1;
+    return;
+  }
+  let e0s: Slice(u8) = exe0.as_bytes();
+  let e1s: Slice(u8) = exe1.as_bytes();
+  let r0: u64 = os.exec(f"{e0s} > build\\test_tmp\\_p0.txt");
+  let r1: u64 = os.exec(f"{e1s} > build\\test_tmp\\_p1.txt");
+  let r2: u64 = os.exec(f"{compiler} {name} --run > build\\test_tmp\\_p2.txt");
+
+  let o0 = fs::read_bytes("build/test_tmp/_p0.txt");
+  let o1 = fs::read_bytes("build/test_tmp/_p1.txt");
+  let o2 = fs::read_bytes("build/test_tmp/_p2.txt");
+  let same_c: bool = fs::same_content(Path::new("build/test_tmp/_p0.txt"), Path::new("build/test_tmp/_p1.txt"));
+  let vm_match: bool = match o0 {
+    None => false,
+    Some(b0) => match o2 {
+      None => false,
+      Some(b2) => {
+        let s0: Slice(u8) = trim_cr(make_slice(Slice(u8), ptr_cast(Ref(u8), b0.ptr), b0.len));
+        let s2: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), b2.ptr), b2.len);
+        bytes::starts_with(s2, s0)
+      },
+    },
+  };
+  let _c0: bool = fs::remove("build/test_tmp/_p0.c");
+  let _c1: bool = fs::remove("build/test_tmp/_p1.c");
+  let _x0: bool = fs::remove(e0s);
+  let _x1: bool = fs::remove(e1s);
+  let _t0: bool = fs::remove("build/test_tmp/_p0.txt");
+  let _t1: bool = fs::remove("build/test_tmp/_p1.txt");
+  let _t2: bool = fs::remove("build/test_tmp/_p2.txt");
+  if (r0 == 0) and (r1 == 0) and (r2 == 0) and same_c and vm_match {
+    io.println("[PASS] parity_pure (no-opt == --opt == --run)");
+    st.passed = st.passed + 1;
+  } else {
+    io.println(f"[FAIL] parity_pure (r0={r0}, r1={r1}, r2={r2}, same_c={same_c}, vm_match={vm_match})");
+    st.failed = st.failed + 1;
+  }
+};
+
+@root
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    let st: RunnerStats = RunnerStats {
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      only: "",
+      fail_only: false,
+      no_examples: false,
+    };
+    let av: Slice(Slice(u8)) = cli::args();
+    let i: u64 = 0;
+    while i < av.len {
+      let a: Slice(u8) = av[i];
+      if str::eq(a, "--fail-only") {
+        st.fail_only = true;
+        i = i + 1;
+      } else if str::eq(a, "--no-examples") {
+        st.no_examples = true;
+        i = i + 1;
+      } else if str::eq(a, "--only") and ((i + 1) < av.len) {
+        st.only = av[i + 1];
+        i = i + 2;
+      } else {
+        i = i + 1;
+      }
+    };
+
+    ensure_tmp_dir();
+    let comp_buf: PathBuf::Self = handle exe_path(Path::new("build"), "lainc_stage2") with {
+      return(p) => p,
+      oom(_) => { return 1; }
+    };
+    let compiler: Slice(u8) = comp_buf.as_bytes();
+    if fs::exists_path(comp_buf.as_path()) == false {
+      io.println("[FAIL] build/lainc_stage2 not found");
+      return 1;
+    }
+
+    // 1. Compile-Fail tests (15)
+    run_fail_case(mut_of(st), compiler, "tests/fail/01_implicit_move_assign.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/02_implicit_move_return.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/03_use_after_reloc.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/04_no_reloc_move.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/05_reloc_outer_in_loop.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/06_linear_branch_mismatch.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/07_linear_not_consumed.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/08_linear_across_abort.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/09_linear_overwrite_live.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/10_deref_uninit.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/11_init_zero_ref.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/12_unpack_private_drop.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/13_unknown_attr.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/14_unhandled_effect.lain");
+    run_fail_case(mut_of(st), compiler, "tests/fail/15_header_buf_leak.lain");
+
+    if st.fail_only == false {
+      let ok_pos: bool = handle {
+        // 2. Runtime positive suites
+        run_exec_case(mut_of(st), compiler, "tests/smoke.lain", false, 0)!;
+        run_exec_case(mut_of(st), compiler, "tests/ownership.lain", false, 0)!;
+        run_exec_case(mut_of(st), compiler, "tests/layout_ptr.lain", false, 0)!;
+        run_exec_case(mut_of(st), compiler, "tests/layout_ptr.lain", true, 0)!;
+        run_exec_case(mut_of(st), compiler, "tests/effects_coro.lain", false, 0)!;
+        run_exec_case(mut_of(st), compiler, "tests/stdlib_core.lain", false, 0)!;
+
+        // 3. Three-way parity
+        run_parity(mut_of(st), compiler)!;
+
+        // 4. Examples smoke
+        if st.no_examples == false {
+          run_exec_case(mut_of(st), compiler, "examples/overhaul_showcase.lain", false, 126)!;
+          run_exec_case(mut_of(st), compiler, "examples/coro_demo.lain", false, 0)!;
+          run_exec_case(mut_of(st), compiler, "examples/eval_sandbox.lain", false, 110)!;
+          run_exec_case(mut_of(st), compiler, "examples/refs_slices.lain", false, 56)!;
+          run_exec_case(mut_of(st), compiler, "examples/concepts_monoid.lain", false, 167)!;
+          run_exec_case(mut_of(st), compiler, "examples/comptime_soa.lain", false, 297)!;
+          run_exec_case(mut_of(st), compiler, "examples/modular_telemetry_engine.lain", false, 76)!;
+          run_exec_case(mut_of(st), compiler, "examples/json_bench.lain", false, 0)!;
+        }
+        true
+      } with {
+        return(v) => v,
+        oom(_) => false
+      };
+      if ok_pos == false { st.failed = st.failed + 1; }
+    }
+
+    let _rmd: u64 = os.exec("rmdir /s /q build\\test_tmp 2>nul");
+    io.println(f"=== runner summary: passed={st.passed}, failed={st.failed}, skipped={st.skipped} ===");
+    if st.failed > 0 { 1 } else { 0 }
+  };
+};

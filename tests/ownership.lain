@@ -1,0 +1,205 @@
+let io = import("std::io");
+let cli = import("std::cli");
+let test = import("std::test");
+use cli::{ cli_env };
+use test::{ t, TestAbort, active_suite };
+
+let Probe = module {
+  pub let Self = struct { log: Mut(u64), id: u64 };
+  pub let make = func(log: Mut(u64), id: u64) -> Self {
+    return Self { log: log, id: id };
+  };
+  pub let drop = func(p: Mut(Self)) {
+    if is_null(p.log) == false {
+      deref(p.log) = (deref(p.log) * 10) + p.id;
+    }
+  };
+  pub let unwrap_id = func(p: Self) -> u64 {
+    let (_log, id) = unpack(reloc(p));
+    return id;
+  };
+};
+
+let Pinned = module {
+  #[no_reloc]
+  pub let Self = struct { log: Mut(u64), val: u64 };
+  pub let drop = func(p: Mut(Self)) {
+    if is_null(p.log) == false {
+      deref(p.log) = deref(p.log) + p.val;
+    }
+  };
+};
+
+let AbortEff = effect {
+  op fail_out(code: u64) -> Never;
+};
+
+let LinearProbe = module {
+  pub let Self = struct { log: Mut(u64), val: u64 };
+  pub let drop = func(p: Mut(Self)) !{ AbortEff } {
+    if is_null(p.log) == false {
+      deref(p.log) = deref(p.log) + p.val;
+    }
+    if p.val == 99999 {
+      perform AbortEff.fail_out(99);
+    }
+  };
+  pub let cleanup = func(p: Self) !{ AbortEff } {
+    let (log, val) = unpack(reloc(p));
+    if is_null(log) == false {
+      deref(log) = deref(log) + val;
+    }
+  };
+};
+
+let case_drop_reverse_order = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  {
+    let _a: Probe::Self = Probe::make(mut_of(log), 1);
+    let _b: Probe::Self = Probe::make(mut_of(log), 2);
+    let _c: Probe::Self = Probe::make(mut_of(log), 3);
+  };
+  t.eq_u64("reverse_order_321", log, 321)!;
+};
+
+let case_reloc_and_revive = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  {
+    let a: Probe::Self = Probe::make(mut_of(log), 1);
+    let b: Probe::Self = reloc(a);
+    a = Probe::make(mut_of(log), 2);
+    let _bid: u64 = Probe::unwrap_id(reloc(b));
+  };
+  t.eq_u64("revived_drops_once_as_2", log, 2)!;
+};
+
+let case_overwrite_live_affine = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  {
+    let a: Probe::Self = Probe::make(mut_of(log), 1);
+    a = Probe::make(mut_of(log), 2);
+    t.eq_u64("old_dropped_on_overwrite", log, 1)!;
+  };
+  t.eq_u64("new_dropped_on_exit", log, 12)!;
+};
+
+let run_maybe_branch = func(take_left: bool, log: Mut(u64)) {
+  let a: Probe::Self = Probe::make(log, 7);
+  if take_left {
+    let _id: u64 = Probe::unwrap_id(reloc(a));
+  }
+};
+
+let case_maybe_moved_branch = func() @{ active_suite } !{ TestAbort } {
+  let log_t: u64 = 0;
+  run_maybe_branch(true, mut_of(log_t));
+  t.eq_u64("moved_branch_no_drop", log_t, 0)!;
+
+  let log_f: u64 = 0;
+  run_maybe_branch(false, mut_of(log_f));
+  t.eq_u64("unmoved_branch_drops", log_f, 7)!;
+};
+
+let helper_early_return = func(early: bool, outer_log: Mut(u64), inner_log: Mut(u64)) -> u64 {
+  let _outer: Probe::Self = Probe::make(outer_log, 1);
+  if early {
+    let _inner: Probe::Self = Probe::make(inner_log, 2);
+    return 10;
+  }
+  return 20;
+};
+
+let case_return_drop_isolation = func() @{ active_suite } !{ TestAbort } {
+  let o1: u64 = 0;
+  let i1: u64 = 0;
+  let r1: u64 = helper_early_return(true, mut_of(o1), mut_of(i1));
+  t.eq_u64("early_ret_val", r1, 10)!;
+  t.eq_u64("early_outer_dropped", o1, 1)!;
+  t.eq_u64("early_inner_dropped", i1, 2)!;
+
+  let o2: u64 = 0;
+  let i2: u64 = 0;
+  let r2: u64 = helper_early_return(false, mut_of(o2), mut_of(i2));
+  t.eq_u64("normal_ret_val", r2, 20)!;
+  t.eq_u64("normal_outer_dropped", o2, 1)!;
+  t.eq_u64("normal_inner_untouched", i2, 0)!;
+};
+
+let case_uninit_init_drop_cycle = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  let raw: Probe::Self = Probe::make(null_ref(Mut(u64)), 0);
+  let u: Uninit(Probe::Self) = drop_at(mut_of(raw));
+  let p1: Mut(Probe::Self) = init_at(u, Probe::make(mut_of(log), 4));
+  t.eq_u64("cycle1_id", p1.id, 4)!;
+  let u2: Uninit(Probe::Self) = drop_at(p1);
+  t.eq_u64("cycle1_dropped", log, 4)!;
+  let p2: Mut(Probe::Self) = init_at(u2, Probe::make(mut_of(log), 9));
+  let _u3: Uninit(Probe::Self) = drop_at(p2);
+  t.eq_u64("cycle2_dropped", log, 49)!;
+};
+
+let case_no_reloc_in_place = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  {
+    let p: Pinned::Self = Pinned::Self { log: mut_of(log), val: 10 };
+    let u: Uninit(Pinned::Self) = drop_at(mut_of(p));
+    log = 0;
+    let mp: Mut(Pinned::Self) = init_at(u, Pinned::Self { log: mut_of(log), val: 33 });
+    let rp: Ref(Pinned::Self) = ref_of(deref(mp));
+    t.eq_u64("pinned_read", rp.val, 33)!;
+    deref(mp).val = 44;
+  };
+  t.eq_u64("pinned_dropped_44", log, 44)!;
+};
+
+let case_unpack_same_module = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  let p: Probe::Self = Probe::make(mut_of(log), 88);
+  let id: u64 = Probe::unwrap_id(reloc(p));
+  t.eq_u64("unpacked_id", id, 88)!;
+  t.eq_u64("outer_drop_skipped", log, 0)!;
+};
+
+let trigger_abort_with_linear = func(log: Mut(u64), do_abort: bool) !{ AbortEff } -> u64 {
+  let res: LinearProbe::Self = LinearProbe::Self { log: log, val: 55 };
+  on_abort {
+    LinearProbe::cleanup(reloc(res));
+  };
+  if do_abort {
+    perform AbortEff.fail_out(7);
+  };
+  LinearProbe::cleanup(reloc(res));
+  return 0;
+};
+
+let case_linear_on_abort = func() @{ active_suite } !{ TestAbort } {
+  let log: u64 = 0;
+  let code: u64 = handle {
+    trigger_abort_with_linear(mut_of(log), true)
+  } with {
+    return(v) => v,
+    fail_out(c) => c
+  };
+  t.eq_u64("abort_code", code, 7)!;
+  t.eq_u64("on_abort_cleaned_linear", log, 55)!;
+};
+
+@root
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    let s: test::Suite = test::suite("ownership");
+    test::apply_cli(mut_of(s));
+    @{ active_suite: mut_of(s) } {
+      t.case("drop_reverse_order", case_drop_reverse_order);
+      t.case("reloc_and_revive", case_reloc_and_revive);
+      t.case("overwrite_live_affine", case_overwrite_live_affine);
+      t.case("maybe_moved_branch", case_maybe_moved_branch);
+      t.case("return_drop_isolation", case_return_drop_isolation);
+      t.case("uninit_init_drop_cycle", case_uninit_init_drop_cycle);
+      t.case("no_reloc_in_place", case_no_reloc_in_place);
+      t.case("unpack_same_module", case_unpack_same_module);
+      t.case("linear_on_abort", case_linear_on_abort);
+      t.finish()
+    }
+  };
+};

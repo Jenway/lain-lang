@@ -1,25 +1,76 @@
 let io = import("std::io");
+let cli = import("std::cli");
+use cli::{ cli_env };
+
+pub let TestAbort = effect {
+  op fail() -> Never;
+};
 
 pub let Suite = struct {
   name: Slice(u8),
   passed: u64,
   failed: u64,
+  cases_passed: u64,
+  cases_failed: u64,
+  skipped: u64,
+  only: Slice(u8),
+  list_only: bool,
 };
 
+pub context active_suite: Mut(Suite) = null_ref(Mut(Suite));
+
 pub let suite = func(name: Slice(u8)) -> Suite {
-  return Suite { name: name, passed: 0, failed: 0 };
+  return Suite {
+    name: name,
+    passed: 0,
+    failed: 0,
+    cases_passed: 0,
+    cases_failed: 0,
+    skipped: 0,
+    only: "",
+    list_only: false,
+  };
 };
 
 let bytes_same = func(a: Slice(u8), b: Slice(u8)) -> bool {
   if a.len != b.len { return false; }
   let i: u64 = 0;
-  let ok: u64 = 1;
   while i < a.len {
-    if a[i] != b[i] { ok = 0; }
+    if a[i] != b[i] { return false; }
     i = i + 1;
   };
-  let same: u64 = ok;
-  return same == 1;
+  return true;
+};
+
+let bytes_contains = func(hay: Slice(u8), needle: Slice(u8)) -> bool {
+  if needle.len == 0 { return true; }
+  if hay.len < needle.len { return false; }
+  let limit: u64 = (hay.len - needle.len) + 1;
+  for i in 0..limit {
+    let ok: bool = true;
+    for j in 0..needle.len {
+      if hay[i + j] != needle[j] { ok = false; }
+    };
+    if ok { return true; }
+  };
+  return false;
+};
+
+pub let apply_cli = func(s: Mut(Suite)) @{ cli_env } {
+  let av: Slice(Slice(u8)) = cli::args();
+  let i: u64 = 0;
+  while i < av.len {
+    let arg: Slice(u8) = av[i];
+    if bytes_same(arg, "--list") {
+      s.list_only = true;
+      i = i + 1;
+    } else if bytes_same(arg, "--only") and ((i + 1) < av.len) {
+      s.only = av[i + 1];
+      i = i + 2;
+    } else {
+      i = i + 1;
+    }
+  };
 };
 
 let fail_head = func(s: Mut(Suite), label: Slice(u8)) -> u64 {
@@ -40,6 +91,7 @@ pub let check = func(s: Mut(Suite), label: Slice(u8), cond: bool) -> bool {
   if cond { return pass_one(s); }
   fail_head(s, label);
   io.newline();
+  io.flush();
   return false;
 };
 
@@ -51,6 +103,7 @@ pub let eq_i64 = func(s: Mut(Suite), label: Slice(u8), got: i64, want: i64) -> b
   io.print(", got ");
   io.print_i64(got);
   io.newline();
+  io.flush();
   return false;
 };
 
@@ -62,6 +115,19 @@ pub let eq_u64 = func(s: Mut(Suite), label: Slice(u8), got: u64, want: u64) -> b
   io.print(", got ");
   io.print_u64(got);
   io.newline();
+  io.flush();
+  return false;
+};
+
+pub let ne_u64 = func(s: Mut(Suite), label: Slice(u8), got: u64, avoid: u64) -> bool {
+  if got != avoid { return pass_one(s); }
+  fail_head(s, label);
+  io.print(": expected != ");
+  io.print_u64(avoid);
+  io.print(", got ");
+  io.print_u64(got);
+  io.newline();
+  io.flush();
   return false;
 };
 
@@ -78,6 +144,7 @@ pub let eq_bool = func(s: Mut(Suite), label: Slice(u8), got: bool, want: bool) -
   io.print(", got ");
   bool_text(got);
   io.newline();
+  io.flush();
   return false;
 };
 
@@ -89,24 +156,169 @@ pub let eq_bytes = func(s: Mut(Suite), label: Slice(u8), got: Slice(u8), want: S
   io.print(", got ");
   io.print(got);
   io.newline();
+  io.flush();
   return false;
 };
 
-pub let finish = func(s: Mut(Suite)) -> i64 {
-  if s.failed == 0 {
+let suite_finish = func(s: Mut(Suite)) -> i64 {
+  if (s.failed == 0) and (s.cases_failed == 0) {
     io.print("[PASS] ");
     io.print(s.name);
     io.print(" (");
     io.print_u64(s.passed);
     io.print("/");
     io.print_u64(s.passed + s.failed);
+    if s.skipped > 0 {
+      io.print(", skipped=");
+      io.print_u64(s.skipped);
+    }
     io.println(")");
-  } else {
-    io.print("[FAIL] ");
-    io.print(s.name);
-    io.print(" (");
-    io.print_u64(s.failed);
-    io.println(" failed)");
+    io.flush();
+    return 0;
   }
-  return s.failed as i64;
+  io.print("[FAIL] ");
+  io.print(s.name);
+  io.print(" (passed=");
+  io.print_u64(s.passed);
+  io.print(", failed=");
+  io.print_u64(s.failed);
+  io.print(", skipped=");
+  io.print_u64(s.skipped);
+  io.println(")");
+  io.flush();
+  return 1;
+};
+
+pub let finish = func(s: Mut(Suite)) -> i64 {
+  return suite_finish(s);
+};
+
+pub let t = module {
+  pub let check = func(label: Slice(u8), cond: bool) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) { if cond == false { perform TestAbort.fail(); }; return; }
+    if cond { let _ = pass_one(active_suite); return; }
+    fail_head(active_suite, label);
+    io.newline();
+    io.flush();
+    perform TestAbort.fail();
+  };
+
+  pub let eq_u64 = func(label: Slice(u8), got: u64, want: u64) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) { if got != want { perform TestAbort.fail(); }; return; }
+    if got == want { let _ = pass_one(active_suite); return; }
+    fail_head(active_suite, label);
+    io.print(": expected ");
+    io.print_u64(want);
+    io.print(", got ");
+    io.print_u64(got);
+    io.newline();
+    io.flush();
+    perform TestAbort.fail();
+  };
+
+  pub let ne_u64 = func(label: Slice(u8), got: u64, avoid: u64) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) { if got == avoid { perform TestAbort.fail(); }; return; }
+    if got != avoid { let _ = pass_one(active_suite); return; }
+    fail_head(active_suite, label);
+    io.print(": expected != ");
+    io.print_u64(avoid);
+    io.print(", got ");
+    io.print_u64(got);
+    io.newline();
+    io.flush();
+    perform TestAbort.fail();
+  };
+
+  pub let eq_i64 = func(label: Slice(u8), got: i64, want: i64) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) { if got != want { perform TestAbort.fail(); }; return; }
+    if got == want { let _ = pass_one(active_suite); return; }
+    fail_head(active_suite, label);
+    io.print(": expected ");
+    io.print_i64(want);
+    io.print(", got ");
+    io.print_i64(got);
+    io.newline();
+    io.flush();
+    perform TestAbort.fail();
+  };
+
+  pub let eq_bool = func(label: Slice(u8), got: bool, want: bool) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) { if got != want { perform TestAbort.fail(); }; return; }
+    if got == want { let _ = pass_one(active_suite); return; }
+    fail_head(active_suite, label);
+    io.print(": expected ");
+    bool_text(want);
+    io.print(", got ");
+    bool_text(got);
+    io.newline();
+    io.flush();
+    perform TestAbort.fail();
+  };
+
+  pub let eq_ptr = func(label: Slice(u8), got: Mut(u8), want: Mut(u8)) @{ active_suite } !{ TestAbort } {
+    eq_u64(label, got as u64, want as u64)!;
+  };
+
+  pub let eq_bytes = func(label: Slice(u8), got: Slice(u8), want: Slice(u8)) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) { if bytes_same(got, want) == false { perform TestAbort.fail(); }; return; }
+    if bytes_same(got, want) { let _ = pass_one(active_suite); return; }
+    fail_head(active_suite, label);
+    io.print(": expected ");
+    io.print(want);
+    io.print(", got ");
+    io.print(got);
+    io.newline();
+    io.flush();
+    perform TestAbort.fail();
+  };
+
+  pub let fail = func(reason: Slice(u8)) @{ active_suite } !{ TestAbort } {
+    if is_null(active_suite) == false {
+      fail_head(active_suite, reason);
+      io.newline();
+      io.flush();
+    }
+    perform TestAbort.fail();
+  };
+
+  pub let case = func(case_name: Slice(u8), body: Fn(() -> () !{ TestAbort })) @{ active_suite } {
+    if is_null(active_suite) == false {
+      if active_suite.list_only {
+        io.println(case_name);
+        active_suite.skipped = active_suite.skipped + 1;
+        return;
+      }
+      if active_suite.only.len > 0 {
+        if bytes_contains(case_name, active_suite.only) == false {
+          active_suite.skipped = active_suite.skipped + 1;
+          return;
+        }
+      }
+    }
+    io.print("[RUN ] ");
+    io.println(case_name);
+    io.flush();
+    let ok: bool = handle {
+      body()!;
+      true
+    } with {
+      return(v) => v,
+      fail() => false
+    };
+    if ok {
+      if is_null(active_suite) == false { active_suite.cases_passed = active_suite.cases_passed + 1; }
+      io.print("[PASS] ");
+      io.println(case_name);
+    } else {
+      if is_null(active_suite) == false { active_suite.cases_failed = active_suite.cases_failed + 1; }
+      io.print("[FAIL] ");
+      io.println(case_name);
+    }
+    io.flush();
+  };
+
+  pub let finish = func() @{ active_suite } -> i64 {
+    if is_null(active_suite) { return 0; }
+    return suite_finish(active_suite);
+  };
 };
