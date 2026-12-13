@@ -600,6 +600,16 @@ let emit_scope_drops = func(ctx: Mut(Ctx), min_depth: u32) !{ OomErr } { for ri 
     }
   } };
 
+let is_rvalue_temp = func(h: Ref(HirModule), eid: HirExprId) -> bool {
+  return match h.expr_at(eid).kind {
+    Local(_) => false,
+    Field(_) => false,
+    Deref(_) => false,
+    AddrOf(_) => false,
+    _ => true,
+  };
+};
+
 let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> EmitOut { match ctx.hir.stmt_at(sid) {
     Let(l) => { let lout: EmitOut = lower_expr(ctx, l.init);
       if lout.diverged { return lout }
@@ -621,7 +631,22 @@ let lower_stmt = func(ctx: Mut(Ctx), sid: HirStmtId) !{ OomErr, LowerFail } -> E
       }
       emit_store_typed(ctx, taddr, aout.val, t_ty);
       parse_val(none_val()) },
-    Expr(xid) => lower_expr(ctx, xid),
+    Expr(xid) => {
+      let eout: EmitOut = lower_expr(ctx, xid);
+      if eout.diverged == false {
+        let xty: TypeId = ctx.hir.expr_at(xid).ty;
+        if ty_has_drop(ctx.hir, xty) and is_rvalue_temp(ctx.hir, xid) {
+          if agg_bytes(ctx.hir, xty) > 0 {
+            emit_drop_value(ctx, eout.val, xty);
+          } else {
+            let tmp_addr: ValId = alloc_buf(ctx, slot_bytes(ty_of(ctx.hir, xty)));
+            emit_store_typed(ctx, tmp_addr, eout.val, xty);
+            emit_drop_value(ctx, tmp_addr, xty);
+          }
+        }
+      }
+      eout
+    },
     Return(o) => lower_return(ctx, o),
     While(w) => lower_while(ctx, w),
     Break(bk) => lower_break(ctx, bk),
@@ -809,6 +834,9 @@ let coro_mark_expr = func(h: Ref(HirModule), eid: HirExprId, lbase: u32, def_s: 
   };
 };
 
+let CoroSlot = struct { off: u64, size: u64 };
+let CoroIv = struct { slot_idx: u64, start_s: u32, end_s: u32 };
+
 let lower_coro_fn_proc = func(h: Ref(HirModule), f: HirFn, eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), out_bytes: Mut(u64)) !{ OomErr, LowerFail } -> Proc { let c0: Ctx = new_emit_ctx(h, f.span, "__coro_step", TyVec::filled(1, Ty::Addr), Ty::Bits { 64 }, 0, eff_data, resume_pids, f.locals.start);
   let ctx: Mut(Ctx) = mut_of(c0);
   ctx.is_coro = true;
@@ -822,14 +850,47 @@ let lower_coro_fn_proc = func(h: Ref(HirModule), f: HirFn, eff_data: DataId, res
   for k0 in (0 as u32)..f.locals.len { def_s.push(0); last_s.push(0); spans.push(false); };
   let susp_cnt: u32 = 0;
   coro_mark_expr(h, f.body, f.locals.start, mut_of(def_s), mut_of(last_s), mut_of(spans), mut_of(susp_cnt), false);
+  let c_slots: Vec(CoroSlot) = Vec(CoroSlot)::new();
+  let c_ivs: Vec(CoroIv) = Vec(CoroIv)::new();
+  let has_self_ref: bool = false;
   for k in (0 as u32)..f.locals.len {
+    let lty_k: TypeId = ctx.hir.local_at(HirLocalId { idx: f.locals.start + k }).ty;
     let bytes: u64 = ((slot_bytes(local_ty(ctx.hir, HirLocalId { idx: f.locals.start + k })) + 7) / 8) * 8;
     let is_param0: bool = (k == 0) and (f.params.len >= 1);
-    let need_frame: bool = is_param0 or spans.get(k as u64) or (last_s.get(k as u64) > def_s.get(k as u64));
+    let is_sp: bool = spans.get(k as u64);
+    if is_sp { has_self_ref = true; }
+    let need_frame: bool = is_param0 or is_sp or (last_s.get(k as u64) > def_s.get(k as u64));
     if need_frame {
-      let off_k: u64 = if is_param0 { 56 } else { let o: u64 = ctx.coro_frame_bytes;
-        ctx.coro_frame_bytes = o + bytes;
-        o };
+      let off_k: u64 = 56;
+      if is_param0 == false {
+        let iv_s: u32 = if is_sp or ty_has_drop(ctx.hir, lty_k) { 0 as u32 } else { def_s.get(k as u64) };
+        let iv_e: u32 = if is_sp or ty_has_drop(ctx.hir, lty_k) { 0xffffffff as u32 } else { last_s.get(k as u64) };
+        let chosen: i64 = -1;
+        for si in 0..c_slots.len() {
+          if (chosen < 0) and (c_slots.get(si).size >= bytes) {
+            let conflict: bool = false;
+            for ii in 0..c_ivs.len() {
+              let iv: CoroIv = c_ivs.get(ii);
+              if iv.slot_idx == si {
+                if ((iv.end_s <= iv_s) or (iv_e <= iv.start_s)) == false {
+                  conflict = true;
+                }
+              }
+            };
+            if conflict == false { chosen = si as i64; }
+          }
+        };
+        if chosen >= 0 {
+          off_k = c_slots.get(chosen as u64).off;
+          c_ivs.push(CoroIv { slot_idx: chosen as u64, start_s: iv_s, end_s: iv_e });
+        } else {
+          off_k = ctx.coro_frame_bytes;
+          ctx.coro_frame_bytes = off_k + bytes;
+          let sidx: u64 = c_slots.len();
+          c_slots.push(CoroSlot { off: off_k, size: bytes });
+          c_ivs.push(CoroIv { slot_idx: sidx, start_s: iv_s, end_s: iv_e });
+        }
+      }
       ctx.slots.push(lea_off(ctx, ctx.coro_frame, off_k));
     } else {
       ctx.slots.push(ctx.pb.alloca(Ty::Bits { 8 }, bytes));
@@ -837,6 +898,11 @@ let lower_coro_fn_proc = func(h: Ref(HirModule), f: HirFn, eff_data: DataId, res
     let _fl: ValId = alloc_buf(ctx, 1);
     ctx.flags.push(_fl)
   };
+  c_slots.deinit();
+  c_ivs.deinit();
+  if has_self_ref {
+    ctx.pb.add_meta(IrMeta::Export { "coro_no_reloc" });
+  }
   def_s.deinit();
   last_s.deinit();
   spans.deinit();
