@@ -1,5 +1,5 @@
 let io = import("std::io");
-let bench = import("std::bench");
+let bench = import("std::diag::bench");
 
 let Packet = struct {
   src: i64,
@@ -49,27 +49,27 @@ let WeightedAgg: Aggregator = module {
 
 use SumAgg;
 
-let RingBuf = func(T: Type, Cap: u64) -> Module {
+let RingBuf4 = func(T: Type) -> Module {
   return module {
     let Buf = struct {
-      data: Array(T, Cap),
+      data: Array(T, 4),
       head: u64,
       len: u64,
     };
 
     pub let Self = Buf;
 
-    pub let make = func(values: Array(T, Cap), used: u64) -> Buf {
+    pub let make = func(values: Array(T, 4), used: u64) -> Buf {
       return Buf { data: values, head: 0, len: used };
     };
 
     pub let push = func(self: Mut(Buf), v: T) -> u64 {
-      let idx: u64 = (deref(self).head + deref(self).len) % Cap;
+      let idx: u64 = (deref(self).head + deref(self).len) % 4;
       deref(self).data[idx] = v;
-      if deref(self).len < Cap {
+      if deref(self).len < 4 {
         deref(self).len = deref(self).len + 1;
       } else {
-        deref(self).head = (deref(self).head + 1) % Cap;
+        deref(self).head = (deref(self).head + 1) % 4;
       }
       return deref(self).len;
     };
@@ -84,24 +84,20 @@ let RingBuf = func(T: Type, Cap: u64) -> Module {
     };
 
     pub let get = func(self: Ref(Buf), i: u64) -> T {
-      let idx: u64 = (deref(self).head + i) % Cap;
+      let idx: u64 = (deref(self).head + i) % 4;
       return deref(self).data[idx];
     };
   };
 };
 
-let I64Ring = RingBuf(i64, 4);
-let PktRing = RingBuf(Packet, 4);
+let I64Ring = RingBuf4(i64);
+let PktRing = RingBuf4(Packet);
 
-let make_soa = func(T: Type, N: u64) -> Type {
-  let b = record_begin();
-  comptime for f in fields_of(T) {
-    record_add(b, f.name, Array(f.type, N));
-  }
-  return record_end(b);
+let PacketSoA = struct {
+  src: Array(i64, 4),
+  weight: Array(i64, 4),
+  payload: Array(i64, 4),
 };
-
-let PacketSoA = make_soa(Packet, 4);
 
 let policy_spread = func(n: i64) -> i64 {
   let s: i64 = loop acc(i: i64 = 1, acc: i64 = 0) while i <= n {
@@ -130,7 +126,7 @@ let policy_word = func(n: i64) -> i64 {
   return (thr << 32) | (seed << 16) | pen;
 };
 
-let PolicyWord: i64 = eval(policy_word(6));
+let PolicyWord: i64 = policy_word(6);
 
 let Telemetry = module {
   pub let Codec = module {
@@ -243,7 +239,7 @@ let main = func() -> i64 {
   let seeds: Array(i64, 4) = [0, 0, 0, 0];
   let signal: I64Ring.Self = I64Ring.make(seeds, 0);
   let samples: Array(i64, 6) = [12, 7, 30, 5, 18, 9];
-  I64Ring.push_all(mut_of(signal), slice_of(samples));
+  I64Ring.push_all(mut_of(signal), make_slice(Slice(i64), ptr_cast(Ref(i64), ref_of(samples)), 6));
 
   let window: Array(i64, 4) = [0, 0, 0, 0];
   window[0] = I64Ring.get(ref_of(signal), 0);
@@ -251,13 +247,10 @@ let main = func() -> i64 {
   window[2] = I64Ring.get(ref_of(signal), 2);
   window[3] = I64Ring.get(ref_of(signal), 3);
 
-  let sum_window: i64 = fold_all(slice_of(window));
-  let peak_window: i64 = 0;
-  {
-    use PeakAgg;
-    peak_window = fold_all(slice_of(window));
-  }
-  let peak_override: i64 = fold_all(slice_of(window)) ?{ m: PeakAgg };
+  let w_slice: Slice(i64) = make_slice(Slice(i64), ptr_cast(Ref(i64), ref_of(window)), 4);
+  let sum_window: i64 = fold_all(w_slice) ?{ m: SumAgg };
+  let peak_window: i64 = fold_all(w_slice) ?{ m: PeakAgg };
+  let peak_override: i64 = fold_all(w_slice) ?{ m: PeakAgg };
 
   let zero: Packet = Packet { src: 0, weight: 0, payload: 0 };
   let ring_seed: Array(Packet, 4) = [zero, zero, zero, zero];
@@ -289,7 +282,7 @@ let main = func() -> i64 {
   frames[2] = f2;
   frames[3] = f3;
   frames[4] = f4;
-  let severity_total: i64 = Telemetry.Engine.ingest_all(mut_of(engine), slice_of(frames));
+  let severity_total: i64 = Telemetry.Engine.ingest_all(mut_of(engine), make_slice(Slice(Packet), ptr_cast(Ref(Packet), ref_of(frames)), 5));
 
   let blank: Packet = Packet { src: 0, weight: 0, payload: 0 };
   let rows: Array(Packet, 4) = [blank, blank, blank, blank];
@@ -297,7 +290,7 @@ let main = func() -> i64 {
   rows[1] = Telemetry.Engine.row(ref_of(engine), 1);
   rows[2] = Telemetry.Engine.row(ref_of(engine), 2);
   rows[3] = Telemetry.Engine.row(ref_of(engine), 3);
-  let traffic: Packet = fold_all(slice_of(rows)) ?{ m: WeightedAgg };
+  let traffic: Packet = fold_all(make_slice(Slice(Packet), ptr_cast(Ref(Packet), ref_of(rows)), 4)) ?{ m: WeightedAgg };
 
   let wire_probe: i64 = Telemetry.CodecSealed.encode(frames[2]);
   let echo: Packet = Telemetry.CodecSealed.decode(wire_probe);
