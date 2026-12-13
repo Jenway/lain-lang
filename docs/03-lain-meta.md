@@ -209,4 +209,4 @@ pub {
 
 ### 4.3 宿主上下文 Witness 化
 
-`target_os`、`is_windows`、`is_linux`、`is_macos`、`is_portable_c99` 等平台查询不再作为全局内置函数，统一通过 `std::target` 的默认 `?{ target: Target = HostTarget }` witness 提供。
+`target_os`、`is_windows`、`is_linux`、`is_macos`、`is_vm` 等平台查询统一作为编译期常量/谓词提供，配合 `comptime if ... else if ...` 在编译期做目标裁剪。

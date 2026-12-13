@@ -1,18 +1,21 @@
 let mem = import("std::mem");
+use import("std::target")::{ is_windows, is_linux, is_vm };
 
 pub let IoErr = effect {
   op fail(code: u64) -> Never;
 };
 
-extern os_argc() -> u64 = lain_os_argc;
-extern os_argv_len(idx: u64) -> u64 = lain_os_argv_len;
-extern os_argv_copy(idx: u64, buf: Mut(u8), cap: u64) -> u64 = lain_os_argv_copy;
-
-@extern(abi = "C", link = "system")
-let c_system = func(cmd: Ref(u8)) -> c_int;
-
 comptime if is_vm() {
-  @extern(abi = "lainvm", link = "exit")
+  @extern(abi = "lainvm", link = "lain_vm_argc")
+  let os_argc = func() -> u64;
+
+  @extern(abi = "lainvm", link = "lain_vm_argv_len")
+  let os_argv_len = func(idx: u64) -> u64;
+
+  @extern(abi = "lainvm", link = "lain_vm_argv_copy")
+  let os_argv_copy = func(idx: u64, buf: Mut(u8), cap: u64) -> u64;
+
+  @extern(abi = "lainvm", link = "lain_vm_exit")
   let c_exit = func(code: c_int);
 
   @extern(abi = "lainvm", link = "lain_vm_cpu_count")
@@ -20,30 +23,169 @@ comptime if is_vm() {
 
   @extern(abi = "lainvm", link = "lain_vm_is_windows")
   let vm_is_windows = func() -> u64;
+
+  @extern(abi = "lainvm", link = "lain_vm_exec")
+  let c_system = func(cmd: Ref(u8)) -> c_int;
 } else if is_windows() {
   @extern(abi = "C", link = "ExitProcess")
   let w_exit_process = func(code: c_uint);
 
   @extern(abi = "C", link = "GetEnvironmentVariableA")
   let w_get_env = func(name: Ref(u8), buf: Mut(u8), size: c_uint) -> c_uint;
+
+  @extern(abi = "C", link = "GetCommandLineA")
+  let w_get_cmd_line = func() -> Ref(u8);
+
+  @extern(abi = "C", link = "system")
+  let c_system = func(cmd: Ref(u8)) -> c_int;
 } else {
   @extern(abi = "C", link = "_exit")
   let p_exit = func(code: c_int);
 
   @extern(abi = "C", link = "sysconf")
   let p_sysconf = func(name: c_int) -> c_long;
+
+  @extern(abi = "C", link = "system")
+  let c_system = func(cmd: Ref(u8)) -> c_int;
+
+  comptime if is_linux() {
+    @extern(abi = "C", link = "open")
+    let p_open_os = func(path: Ref(u8), flags: c_int, mode: c_int) -> c_int;
+
+    @extern(abi = "C", link = "read")
+    let p_read_os = func(fd: c_int, buf: Mut(u8), count: c_size) -> c_long;
+
+    @extern(abi = "C", link = "close")
+    let p_close_os = func(fd: c_int) -> c_int;
+  } else {
+    extern os_argc() -> u64 = lain_os_argc;
+    extern os_argv_len(idx: u64) -> u64 = lain_os_argv_len;
+    extern os_argv_copy(idx: u64, buf: Mut(u8), cap: u64) -> u64 = lain_os_argv_copy;
+  }
+}
+
+comptime if is_windows() {
+  let win_scan_argv = func(target_idx: u64, dst: Mut(u8), cap: u64, out_argc: Mut(u64), out_len: Mut(u64)) {
+    let p: Ref(u8) = w_get_cmd_line();
+    let count: u64 = 0;
+    let tlen: u64 = 0;
+    if is_null(p) == false {
+      let i: u64 = 0;
+      loop scan() {
+        while (deref(p + i) == 32) or (deref(p + i) == 9) { i = i + 1; };
+        if deref(p + i) == 0 { break scan; }
+        let is_target: bool = count == target_idx;
+        let in_q: bool = false;
+        let wpos: u64 = 0;
+        loop tok() {
+          let ch: u8 = deref(p + i);
+          if ch == 0 { break tok; }
+          if (in_q == false) and ((ch == 32) or (ch == 9)) { break tok; }
+          if ch == 34 {
+            in_q = in_q == false;
+            i = i + 1;
+          } else {
+            if is_target {
+              tlen = tlen + 1;
+              if (is_null(dst) == false) and (wpos < cap) {
+                deref(dst + wpos) = ch;
+                wpos = wpos + 1;
+              }
+            }
+            i = i + 1;
+          }
+        };
+        count = count + 1;
+      };
+    }
+    deref(out_argc) = count;
+    deref(out_len) = tlen;
+  };
+} else if is_linux() {
+  let linux_scan_argv = func(target_idx: u64, dst: Mut(u8), cap: u64, out_argc: Mut(u64), out_len: Mut(u64)) {
+    let raw: Array(u8, 8192) = [0; 8192];
+    let pbuf: Mut(u8) = ptr_cast(Mut(u8), mut_of(raw));
+    let fd: c_int = p_open_os("/proc/self/cmdline".ptr, 0 as c_int, 0 as c_int);
+    let nread: u64 = 0;
+    if fd >= 0 {
+      let r: c_long = p_read_os(fd, pbuf, 8192 as c_size);
+      if r > 0 { nread = r as u64; }
+      let _c: c_int = p_close_os(fd);
+    }
+    let count: u64 = 0;
+    let tlen: u64 = 0;
+    let pos: u64 = 0;
+    while pos < nread {
+      let start: u64 = pos;
+      while (pos < nread) and (deref(pbuf + pos) != 0) { pos = pos + 1; };
+      let seg_len: u64 = pos - start;
+      if count == target_idx {
+        tlen = seg_len;
+        if is_null(dst) == false {
+          let copy_n: u64 = if seg_len < cap { seg_len } else { cap };
+          for k in 0..copy_n { deref(dst + k) = deref(pbuf + start + k); };
+        }
+      }
+      count = count + 1;
+      pos = pos + 1;
+    };
+    deref(out_argc) = count;
+    deref(out_len) = tlen;
+  };
 }
 
 pub let argc = func() -> u64 {
-  return os_argc();
+  comptime if is_vm() {
+    return os_argc();
+  } else if is_windows() {
+    let cnt: u64 = 0;
+    let dummy: u64 = 0;
+    win_scan_argv(0xffffffffffffffff, null_ref(Mut(u8)), 0, mut_of(cnt), mut_of(dummy));
+    return cnt;
+  } else if is_linux() {
+    let cnt: u64 = 0;
+    let dummy: u64 = 0;
+    linux_scan_argv(0xffffffffffffffff, null_ref(Mut(u8)), 0, mut_of(cnt), mut_of(dummy));
+    return cnt;
+  } else {
+    return os_argc();
+  }
 };
 
 pub let argv_len = func(idx: u64) -> u64 {
-  return os_argv_len(idx);
+  comptime if is_vm() {
+    return os_argv_len(idx);
+  } else if is_windows() {
+    let cnt: u64 = 0;
+    let n: u64 = 0;
+    win_scan_argv(idx, null_ref(Mut(u8)), 0, mut_of(cnt), mut_of(n));
+    return n;
+  } else if is_linux() {
+    let cnt: u64 = 0;
+    let n: u64 = 0;
+    linux_scan_argv(idx, null_ref(Mut(u8)), 0, mut_of(cnt), mut_of(n));
+    return n;
+  } else {
+    return os_argv_len(idx);
+  }
 };
 
 pub let argv_copy = func(idx: u64, dst: MutSlice(u8)) -> u64 {
-  return os_argv_copy(idx, dst.ptr, dst.len);
+  comptime if is_vm() {
+    return os_argv_copy(idx, dst.ptr, dst.len);
+  } else if is_windows() {
+    let cnt: u64 = 0;
+    let n: u64 = 0;
+    win_scan_argv(idx, dst.ptr, dst.len, mut_of(cnt), mut_of(n));
+    return if n < dst.len { n } else { dst.len };
+  } else if is_linux() {
+    let cnt: u64 = 0;
+    let n: u64 = 0;
+    linux_scan_argv(idx, dst.ptr, dst.len, mut_of(cnt), mut_of(n));
+    return if n < dst.len { n } else { dst.len };
+  } else {
+    return os_argv_copy(idx, dst.ptr, dst.len);
+  }
 };
 
 pub let exit = func(code: i64) {

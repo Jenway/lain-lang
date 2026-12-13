@@ -42,6 +42,7 @@ enum {
   EXT_ATOMIC_LOAD, EXT_ATOMIC_STORE, EXT_ATOMIC_ADD, EXT_ATOMIC_CAS, EXT_ATOMIC_FENCE,
   EXT_VM_IS_WINDOWS, EXT_VM_CPU_COUNT, EXT_VM_THREAD_SPAWN, EXT_VM_THREAD_JOIN,
   EXT_VM_SLEEP_MS, EXT_VM_NANOS, EXT_VM_ATOMIC_WAIT, EXT_VM_ATOMIC_WAKE_ALL,
+  EXT_VM_ALLOC, EXT_VM_WRITE,
   EXT_WIN_GET_STD_HANDLE, EXT_WIN_WRITE_FILE, EXT_WIN_QPC, EXT_WIN_QPF,
   EXT_WIN_SLEEP, EXT_WIN_CLOSE_HANDLE, EXT_WIN_WAIT_OBJ, EXT_WIN_CREATE_THREAD
 };
@@ -298,6 +299,30 @@ static uint8_t resolve_ext_id(const char *name) {
   if (strcmp(name, "lain_vm_nanos") == 0) return EXT_VM_NANOS;
   if (strcmp(name, "lain_vm_atomic_wait") == 0) return EXT_VM_ATOMIC_WAIT;
   if (strcmp(name, "lain_vm_atomic_wake_all") == 0) return EXT_VM_ATOMIC_WAKE_ALL;
+  if (strcmp(name, "lain_vm_alloc") == 0) return EXT_VM_ALLOC;
+  if (strcmp(name, "lain_vm_free") == 0) return EXT_FREE;
+  if (strcmp(name, "lain_vm_memcpy") == 0) return EXT_MEMCPY;
+  if (strcmp(name, "lain_vm_abort") == 0) return EXT_ABORT;
+  if (strcmp(name, "lain_vm_write") == 0) return EXT_VM_WRITE;
+  if (strcmp(name, "lain_vm_flush") == 0) return EXT_FFLUSH;
+  if (strcmp(name, "lain_vm_argc") == 0) return EXT_ARGC;
+  if (strcmp(name, "lain_vm_argv_len") == 0) return EXT_ARGV_LEN;
+  if (strcmp(name, "lain_vm_argv_copy") == 0) return EXT_ARGV_COPY;
+  if (strcmp(name, "lain_vm_fopen") == 0) return EXT_FOPEN;
+  if (strcmp(name, "lain_vm_fclose") == 0) return EXT_FCLOSE;
+  if (strcmp(name, "lain_vm_fread") == 0) return EXT_FREAD;
+  if (strcmp(name, "lain_vm_fwrite") == 0) return EXT_FWRITE;
+  if (strcmp(name, "lain_vm_fseek") == 0) return EXT_FSEEK;
+  if (strcmp(name, "lain_vm_ftell") == 0) return EXT_FTELL;
+  if (strcmp(name, "lain_vm_remove") == 0) return EXT_REMOVE;
+  if (strcmp(name, "lain_vm_exec") == 0) return EXT_SYSTEM;
+  if (strcmp(name, "lain_vm_getenv") == 0) return EXT_GETENV;
+  if (strcmp(name, "lain_vm_exit") == 0) return EXT_EXIT;
+  if (strcmp(name, "lain_vm_atomic_load") == 0) return EXT_ATOMIC_LOAD;
+  if (strcmp(name, "lain_vm_atomic_store") == 0) return EXT_ATOMIC_STORE;
+  if (strcmp(name, "lain_vm_atomic_add") == 0) return EXT_ATOMIC_ADD;
+  if (strcmp(name, "lain_vm_atomic_cas") == 0) return EXT_ATOMIC_CAS;
+  if (strcmp(name, "lain_vm_atomic_fence") == 0) return EXT_ATOMIC_FENCE;
   if (strcmp(name, "GetStdHandle") == 0) return EXT_WIN_GET_STD_HANDLE;
   if (strcmp(name, "WriteFile") == 0) return EXT_WIN_WRITE_FILE;
   if (strcmp(name, "QueryPerformanceCounter") == 0) return EXT_WIN_QPC;
@@ -637,6 +662,12 @@ static uint64_t call_extern(Proc *pr, uint64_t *a) {
       return old;
     }
     case EXT_ATOMIC_FENCE: __atomic_thread_fence(__ATOMIC_SEQ_CST); return 0;
+    case EXT_VM_ALLOC: return (uint64_t)(uintptr_t)calloc(1, (size_t)(a[0] ? a[0] : 1));
+    case EXT_VM_WRITE: {
+      FILE *out = (a[0] == 2) ? stderr : stdout;
+      if (a[2] > 0 && a[1]) fwrite((const void*)(uintptr_t)a[1], 1, (size_t)a[2], out);
+      return a[2];
+    }
     case EXT_VM_IS_WINDOWS:
 #ifdef _WIN32
       return 1;

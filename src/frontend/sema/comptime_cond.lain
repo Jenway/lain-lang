@@ -1,0 +1,68 @@
+use import("std::option")::{ Option };
+use import("std::str")::{ eq, parse_i64 };
+use import("frontend::syntax::span")::{ Span };
+use import("frontend::ast::model")::{ AstModule, ExprId, BinOp };
+use import("kernel::target")::{ Os, os_code };
+
+let is_ct_int_fast = func(ast: Ref(AstModule()), text: Slice(u8), eid: ExprId) -> bool {
+  return match ast.exprs.get(eid.idx as u64) {
+    Lit(Int) => true,
+    Call(cl) => match ast.exprs.get(cl.callee.idx as u64) { Ident(nsp) => eq(Span::slice(nsp, text), "target_os"), _ => false },
+    Unary(u) => if match u.op { Neg => true, _ => false } { is_ct_int_fast(ast, text, u.operand) } else { false },
+    _ => false,
+  };
+};
+
+pub let is_ct_cond_fast = func(ast: Ref(AstModule()), text: Slice(u8), cond: ExprId) -> bool {
+  return match ast.exprs.get(cond.idx as u64) {
+    Lit(lk) => match lk { Bool(_) => true, _ => false },
+    Call(cl) => match ast.exprs.get(cl.callee.idx as u64) {
+      Ident(nsp) => {
+        let nm: Slice(u8) = Span::slice(nsp, text);
+        eq(nm, "is_windows") or eq(nm, "is_linux") or eq(nm, "is_macos") or eq(nm, "is_vm")
+      },
+      _ => false,
+    },
+    Unary(u) => if match u.op { Not => true, _ => false } { is_ct_cond_fast(ast, text, u.operand) } else { false },
+    Binary(b) => if match b.op { And => true, Or => true, _ => false } {
+        is_ct_cond_fast(ast, text, b.lhs) and is_ct_cond_fast(ast, text, b.rhs)
+      } else { is_ct_int_fast(ast, text, b.lhs) and is_ct_int_fast(ast, text, b.rhs) },
+    _ => false,
+  };
+};
+
+let eval_os_pred = func(name: Slice(u8), target_os: Os) -> Option(bool) {
+  if eq(name, "is_windows") { return Option(bool)::some(target_os == Os::Windows) }
+  if eq(name, "is_linux") { return Option(bool)::some(target_os == Os::Linux) }
+  if eq(name, "is_macos") { return Option(bool)::some(target_os == Os::Macos) }
+  if eq(name, "is_vm") { return Option(bool)::some(target_os == Os::LainVm) }
+  return Option(bool)::none()
+};
+
+let eval_ct_int = func(ast: Ref(AstModule()), text: Slice(u8), eid: ExprId, target_os: Os) -> Option(i64) {
+  return match ast.exprs.get(eid.idx as u64) {
+    Lit(Int) => parse_i64(Span::slice(ast.expr_spans.get(eid.idx as u64), text)),
+    Call(cl) => match ast.exprs.get(cl.callee.idx as u64) { Ident(nsp) => if eq(Span::slice(nsp, text), "target_os") { Option(i64)::some(os_code(target_os) as i64) } else { Option(i64)::none() }, _ => Option(i64)::none() },
+    Unary(u) => if match u.op { Neg => true, _ => false } { match eval_ct_int(ast, text, u.operand, target_os) { Some(v) => Option(i64)::some(0 - v), None => Option(i64)::none() } } else { Option(i64)::none() },
+    _ => Option(i64)::none(),
+  }
+};
+
+let ct_cmp = func(op: BinOp, a: Option(i64), b: Option(i64)) -> bool {
+  let Some(x) = a else { return false };
+  let Some(y) = b else { return false };
+  return match op { Eq => x == y, Ne => x != y, Lt => x < y, Le => x <= y, Gt => x > y, Ge => x >= y, _ => false, }
+};
+
+pub let eval_comptime_cond = func(ast: Ref(AstModule()), text: Slice(u8), cond: ExprId, target_os: Os) -> bool {
+  return match ast.exprs.get(cond.idx as u64) {
+    Lit(lk) => match lk { Bool(b) => b, _ => false },
+    Call(cl) => match ast.exprs.get(cl.callee.idx as u64) { Ident(nsp) => eval_os_pred(Span::slice(nsp, text), target_os).unwrap_or(false), _ => false },
+    Unary(u) => if match u.op { Not => true, _ => false } { eval_comptime_cond(ast, text, u.operand, target_os) == false } else { false },
+    Binary(b) => if match b.op { And => true, Or => true, _ => false } {
+        if match b.op { And => true, _ => false } { eval_comptime_cond(ast, text, b.lhs, target_os) and eval_comptime_cond(ast, text, b.rhs, target_os) }
+        else { eval_comptime_cond(ast, text, b.lhs, target_os) or eval_comptime_cond(ast, text, b.rhs, target_os) }
+      } else { ct_cmp(b.op, eval_ct_int(ast, text, b.lhs, target_os), eval_ct_int(ast, text, b.rhs, target_os)) },
+    _ => false,
+  }
+};

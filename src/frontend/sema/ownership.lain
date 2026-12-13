@@ -1,0 +1,96 @@
+use import("std::mem")::{ OomErr };
+use import("frontend::syntax::span")::{ Span };
+use import("frontend::sema::hir")::{
+  HirModule, TypeId, HirLocalId, HirExprId, SemaErrKind, SemaFail
+};
+use import("frontend::sema::ctx")::{
+  Ctx, TypeIdVec, fail_sema, sema_note, ty_is_copy, ty_is_linear, void_t
+};
+
+pub {
+  let SLOT_UNINIT: u8 = 0;
+  let SLOT_LIVE: u8 = 1;
+  let SLOT_MAYBE: u8 = 2;
+  let SLOT_MOVED: u8 = 3;
+
+  let is_place_hir = func(c: Mut(Ctx), h: HirExprId) -> bool {
+    return match HirModule::expr_at(ref_of(c.hir), h).kind {
+      Local(_) | Field(_) | Deref(_) | Global(_) => true,
+      _ => false,
+    }
+  };
+
+  let slot_ensure = func(c: Mut(Ctx), lid: HirLocalId) !{ OomErr } {
+    let idx: u64 = lid.idx as u64;
+    while c.slot_states.len() <= idx {
+      c.slot_states.push(SLOT_UNINIT);
+      c.slot_depths.push(0);
+      TypeIdVec::push(mut_of(c.slot_tys), void_t());
+      c.slot_abort_ok.push(false);
+    };
+  };
+
+  let slot_init = func(c: Mut(Ctx), lid: HirLocalId, ty: TypeId) !{ OomErr } {
+    if ty_is_copy(c, ty) { return }
+    slot_ensure(c, lid);
+    let idx: u64 = lid.idx as u64;
+    c.slot_states.set(idx, SLOT_LIVE);
+    c.slot_depths.set(idx, c.loop_depths.len() as u32);
+    c.slot_tys.set(idx, ty);
+    c.slot_abort_ok.set(idx, c.abort_scope > 0);
+  };
+
+  let slot_get = func(c: Mut(Ctx), lid: HirLocalId) -> u8 {
+    let idx: u64 = lid.idx as u64;
+    if idx >= c.slot_states.len() { return SLOT_UNINIT }
+    return c.slot_states.get(idx)
+  };
+
+  let slot_set = func(c: Mut(Ctx), lid: HirLocalId, st: u8) !{ OomErr } {
+    slot_ensure(c, lid);
+    c.slot_states.set(lid.idx as u64, st);
+  };
+
+  let slot_push_snap = func(c: Mut(Ctx)) !{ OomErr } -> u64 {
+    let base: u64 = c.slot_snap.len();
+    for i in 0..c.slot_states.len() { c.slot_snap.push(c.slot_states.get(i)); };
+    return base
+  };
+
+  let slot_restore_snap_range = func(c: Mut(Ctx), base: u64, end: u64) {
+    let n: u64 = end - base;
+    for i in 0..n {
+      if i < c.slot_states.len() { c.slot_states.set(i, c.slot_snap.get(base + i)); }
+    };
+  };
+
+  let slot_join_snap_range = func(c: Mut(Ctx), base: u64, end: u64, write_snap: bool, sp: Span) !{ OomErr, SemaFail } {
+    let n: u64 = end - base;
+    for i in 0..n {
+      let sa: u8 = c.slot_snap.get(base + i);
+      let sb: u8 = if i < c.slot_states.len() { c.slot_states.get(i) } else { SLOT_UNINIT };
+      let merged: u8 = sa;
+      if sa != sb {
+        if (sa == SLOT_UNINIT) or (sb == SLOT_UNINIT) { merged = SLOT_UNINIT; }
+        else {
+          if ty_is_linear(c, c.slot_tys.get(i)) { sema_note(c, "LinearBranchMismatch"); fail_sema(c, SemaErrKind::TypeMismatch, sp); }
+          merged = SLOT_MAYBE;
+        }
+      }
+      if i < c.slot_states.len() { c.slot_states.set(i, merged); }
+      if write_snap { c.slot_snap.set(base + i, merged); }
+    };
+  };
+
+  let check_scope_linear_consumed = func(c: Mut(Ctx), lstart: u32, sp: Span) !{ OomErr, SemaFail } {
+    let lend: u64 = c.hir.locals.len();
+    for i in (lstart as u64)..lend {
+      if i < c.slot_states.len() {
+        if (c.slot_states.get(i) == SLOT_LIVE) and ty_is_linear(c, c.slot_tys.get(i)) {
+          sema_note(c, "LinearNotConsumed");
+          fail_sema(c, SemaErrKind::TypeMismatch, sp);
+        }
+      }
+    };
+  };
+};

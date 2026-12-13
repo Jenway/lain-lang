@@ -2,7 +2,7 @@
 
 Lain-Lang 提供受限的**单次代数效应（One-Shot Algebraic Effects）**机制，为标准库与用户代码提供类型可追踪、零异常展开表开销（无需 DWARF Unwinding）的非局部控制流原语。
 
-> 说明：本规范采用统一 `let` 声明语法与现代零裸指针类型体系（`Ref(T)`、`Mut(T)`、`Slice(T)`、`i64`、`u64`、`bool`）。
+> 分工说明：`effect` 只负责**非局部控制流**（报错中止、可恢复挂起）；编译期多态契约由 [concepts.md](concepts.md)（`?{ ... }`）承担，运行时隐式依赖注入由 [context.md](context.md)（`@{ ... }`）承担。
 
 ---
 

@@ -1,21 +1,40 @@
-@extern(abi = "C", link = "memcpy")
-let c_memcpy = func(dst: Mut(u8), src: Ref(u8), n: c_size) -> Mut(u8);
+use import("std::target")::{ is_windows, is_vm };
 
-comptime if is_windows() {
-  @extern(abi = "C", link = "GetProcessHeap")
-  let w_get_process_heap = func() -> Mut(u8);
+comptime if is_vm() {
+  @extern(abi = "lainvm", link = "lain_vm_memcpy")
+  let c_memcpy = func(dst: Mut(u8), src: Ref(u8), n: c_size) -> Mut(u8);
 
-  @extern(abi = "C", link = "HeapAlloc")
-  let w_heap_alloc = func(heap: Mut(u8), flags: c_uint, bytes: c_size) -> Mut(u8);
+  @extern(abi = "lainvm", link = "lain_vm_abort")
+  let c_abort = func();
 
-  @extern(abi = "C", link = "HeapFree")
-  let w_heap_free = func(heap: Mut(u8), flags: c_uint, ptr: Mut(u8)) -> c_int;
+  @extern(abi = "lainvm", link = "lain_vm_alloc")
+  let vm_alloc = func(bytes: u64) -> Mut(u8);
+
+  @extern(abi = "lainvm", link = "lain_vm_free")
+  let vm_free = func(ptr: Mut(u8));
 } else {
-  @extern(abi = "C", link = "calloc")
-  let c_calloc = func(nmemb: c_size, size: c_size) -> Mut(u8);
+  @extern(abi = "C", link = "memcpy")
+  let c_memcpy = func(dst: Mut(u8), src: Ref(u8), n: c_size) -> Mut(u8);
 
-  @extern(abi = "C", link = "free")
-  let c_free = func(ptr: Mut(u8));
+  @extern(abi = "C", link = "abort")
+  let c_abort = func();
+
+  comptime if is_windows() {
+    @extern(abi = "C", link = "GetProcessHeap")
+    let w_get_process_heap = func() -> Mut(u8);
+
+    @extern(abi = "C", link = "HeapAlloc")
+    let w_heap_alloc = func(heap: Mut(u8), flags: c_uint, bytes: c_size) -> Mut(u8);
+
+    @extern(abi = "C", link = "HeapFree")
+    let w_heap_free = func(heap: Mut(u8), flags: c_uint, ptr: Mut(u8)) -> c_int;
+  } else {
+    @extern(abi = "C", link = "calloc")
+    let c_calloc = func(nmemb: c_size, size: c_size) -> Mut(u8);
+
+    @extern(abi = "C", link = "free")
+    let c_free = func(ptr: Mut(u8));
+  }
 }
 
 pub let copy_bytes = func(dst: Mut(u8), src: Ref(u8), n: u64) {
@@ -24,7 +43,9 @@ pub let copy_bytes = func(dst: Mut(u8), src: Ref(u8), n: u64) {
 
 pub let alloc_bytes = func(bytes: u64) -> u64 {
   let n: c_size = if bytes == 0 { 1 } else { bytes };
-  comptime if is_windows() {
+  comptime if is_vm() {
+    return vm_alloc(n as u64) as u64;
+  } else if is_windows() {
     return w_heap_alloc(w_get_process_heap(), 8 as c_uint, n) as u64;
   } else {
     return c_calloc(1, n) as u64;
@@ -33,7 +54,9 @@ pub let alloc_bytes = func(bytes: u64) -> u64 {
 
 pub let free_bytes = func(ptr: u64) {
   if ptr == 0 { return; }
-  comptime if is_windows() {
+  comptime if is_vm() {
+    vm_free(ptr_cast(Mut(u8), ptr));
+  } else if is_windows() {
     let _ok: c_int = w_heap_free(w_get_process_heap(), 0 as c_uint, ptr_cast(Mut(u8), ptr));
   } else {
     c_free(ptr_cast(Mut(u8), ptr));
@@ -135,6 +158,53 @@ pub let Allocator = module {
 
 pub context allocator: Allocator::Self = Allocator::system();
 pub context temp_allocator: Allocator::Self = Allocator::system();
+
+pub let AllocatorSig = sig {
+  pub let Self: Type;
+  pub let Effects: EffectRow;
+  pub let alloc: Fn((Mut(Self), u64) -> u64 !{ Effects });
+  pub let free: Fn((Mut(Self), u64) -> u64);
+};
+
+pub let SystemAlloc: AllocatorSig = module {
+  pub let Self = struct { _unused: u8 };
+  pub let Effects = !{ OomErr };
+
+  pub let make = func() -> Self {
+    return Self { _unused: 0 };
+  };
+
+  pub let alloc = func(_a: Mut(Self), bytes: u64) !{ OomErr } -> u64 {
+    return require_oom(alloc_bytes(bytes), bytes);
+  };
+
+  pub let free = func(_a: Mut(Self), ptr: u64) -> u64 {
+    free_bytes(ptr);
+    return 0;
+  };
+};
+
+pub let InfallibleAlloc: AllocatorSig = module {
+  pub let Self = struct { _unused: u8 };
+  pub let Effects = !{};
+
+  pub let make = func() -> Self {
+    return Self { _unused: 0 };
+  };
+
+  pub let alloc = func(_a: Mut(Self), bytes: u64) -> u64 {
+    let p: u64 = alloc_bytes(bytes);
+    if p == 0 {
+      c_abort();
+    }
+    return p;
+  };
+
+  pub let free = func(_a: Mut(Self), ptr: u64) -> u64 {
+    free_bytes(ptr);
+    return 0;
+  };
+};
 
 pub let MustConsume = effect {
   op leaked(ptr: u64) -> Never;

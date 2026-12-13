@@ -1,6 +1,7 @@
 use import("std::collections")::{ Vec };
-use import("std::mem")::{ OomErr };
-use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, find_proc };
+let mem = import("std::mem");
+use mem::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, MemAxiom, IrMeta, find_proc };
 
 let push_var = func(buf: Mut(Vec(u8)), v_in: u64) !{ OomErr } {
   let v: u64 = v_in;
@@ -125,43 +126,215 @@ pub let encode_lir = func(ir: Ref(IrModule), entry: Slice(u8), out: Mut(Vec(u8))
     push_var(mut_of(raw), np);
     for k in 0..np { push_ty(mut_of(raw), p.params.get(k)); };
     let ni: u64 = p.insts.len();
-    let keep_ni: u64 = 0;
-    for ii in 0..ni {
-      let ins0: Ref(Inst) = p.insts.get_ref(ii);
-      if ((ins0.op == Op::Const) and (ins0.dst == 0)) == false { keep_ni = keep_ni + 1; }
-    };
-    push_var(mut_of(raw), keep_ni);
+    push_var(mut_of(raw), ni);
     for ii in 0..ni {
       let ins: Ref(Inst) = p.insts.get_ref(ii);
-      if ((ins.op == Op::Const) and (ins.dst == 0)) == false {
-        raw.push((ins.op as u64) as u8);
-        let has_ty: bool = ins.ty != Ty::Void;
-        let flags: u8 = 0;
-        if has_ty { flags = flags | 1; }
-        if ins.dst != 0 { flags = flags | 2; }
-        if ins.a != 0 { flags = flags | 4; }
-        if ins.b != 0 { flags = flags | 8; }
-        if ins.c != 0 { flags = flags | 16; }
-        if ins.imm != 0 { flags = flags | 32; }
-        if ins.aux != 0 { flags = flags | 64; }
-        raw.push(flags);
-        if has_ty { push_ty(mut_of(raw), ins.ty); }
-        if ins.dst != 0 { push_var(mut_of(raw), ins.dst); }
-        if ins.a != 0 { push_var(mut_of(raw), ins.a); }
-        if ins.b != 0 { push_var(mut_of(raw), ins.b); }
-        if ins.c != 0 { push_var(mut_of(raw), ins.c); }
-        if ins.imm != 0 { push_var(mut_of(raw), ins.imm); }
-        if ins.aux != 0 { push_var(mut_of(raw), ins.aux); }
-      }
+      raw.push((ins.op as u64) as u8);
+      let has_ty: bool = ins.ty != Ty::Void;
+      let flags: u8 = 0;
+      if has_ty { flags = flags | 1; }
+      if ins.dst != 0 { flags = flags | 2; }
+      if ins.a != 0 { flags = flags | 4; }
+      if ins.b != 0 { flags = flags | 8; }
+      if ins.c != 0 { flags = flags | 16; }
+      if ins.imm != 0 { flags = flags | 32; }
+      if ins.aux != 0 { flags = flags | 64; }
+      raw.push(flags);
+      if has_ty { push_ty(mut_of(raw), ins.ty); }
+      if ins.dst != 0 { push_var(mut_of(raw), ins.dst); }
+      if ins.a != 0 { push_var(mut_of(raw), ins.a); }
+      if ins.b != 0 { push_var(mut_of(raw), ins.b); }
+      if ins.c != 0 { push_var(mut_of(raw), ins.c); }
+      if ins.imm != 0 { push_var(mut_of(raw), ins.imm); }
+      if ins.aux != 0 { push_var(mut_of(raw), ins.aux); }
     };
     let nca: u64 = p.call_args.len();
     push_var(mut_of(raw), nca);
     for ci in 0..nca { push_var(mut_of(raw), p.call_args.get(ci)); };
   };
+  let nlibs: u64 = ir.link_libs.len();
+  push_var(mut_of(raw), nlibs);
+  for li in 0..nlibs { push_bytes(mut_of(raw), ir.link_libs.get(li)); };
 
   out.push(76); out.push(65); out.push(73); out.push(78);
   out.push(73); out.push(82); out.push(48); out.push(51);
   push_u32(out, raw.len() as u32);
   lz_compress(raw.as_slice(), out);
   raw.deinit();
+};
+
+let rd_u8 = func(buf: Slice(u8), pos: Mut(u64)) -> u8 {
+  let p: u64 = deref(pos);
+  if p >= buf.len { return 0; }
+  deref(pos) = p + 1;
+  return buf[p];
+};
+
+let rd_u16 = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
+  let lo: u64 = rd_u8(buf, pos) as u64;
+  let hi: u64 = rd_u8(buf, pos) as u64;
+  return lo | (hi << 8);
+};
+
+let rd_u32 = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
+  let b0: u64 = rd_u8(buf, pos) as u64;
+  let b1: u64 = rd_u8(buf, pos) as u64;
+  let b2: u64 = rd_u8(buf, pos) as u64;
+  let b3: u64 = rd_u8(buf, pos) as u64;
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+};
+
+let rd_var = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
+  let v: u64 = 0;
+  let sh: u64 = 0;
+  while deref(pos) < buf.len {
+    let b: u8 = rd_u8(buf, pos);
+    v = v | (((b & 127) as u64) << sh);
+    if (b & 128) == 0 { return v; }
+    sh = sh + 7;
+  };
+  return v;
+};
+
+let rd_str = func(buf: Slice(u8), pos: Mut(u64)) !{ OomErr } -> Slice(u8) {
+  let n: u64 = rd_var(buf, pos);
+  if n == 0 { return ""; }
+  let ms: MutSlice(u8) = mem::alloc_slice(n);
+  let p: u64 = deref(pos);
+  let avail: u64 = if (p + n) <= buf.len { n } else { if p < buf.len { buf.len - p } else { 0 } };
+  if avail > 0 {
+    mem::copy_bytes(ms.ptr, ptr_cast(Ref(u8), (buf.ptr as u64) + p), avail);
+  }
+  deref(pos) = p + avail;
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), avail);
+};
+
+let rd_ty = func(buf: Slice(u8), pos: Mut(u64)) -> Ty {
+  let t: u8 = rd_u8(buf, pos);
+  if t == 0 { return Ty::Void; }
+  if t == 4 { return Ty::Addr; }
+  if t == 5 { return Ty::Bits(1); }
+  if t == 6 { return Ty::Bits(8); }
+  if t == 7 { return Ty::Bits(16); }
+  if t == 8 { return Ty::Bits(32); }
+  if t == 9 { return Ty::Bits(64); }
+  if t == 10 { return Ty::Float(32); }
+  if t == 11 { return Ty::Float(64); }
+  if t == 12 { return Ty::Vec(128); }
+  let bits: u64 = rd_var(buf, pos);
+  if t == 1 { return Ty::Bits(bits as u8); }
+  if t == 2 { return Ty::Float(bits as u8); }
+  if t == 3 { return Ty::Vec(bits as u16); }
+  return Ty::Void;
+};
+
+let lz_decompress = func(src: Slice(u8), start_pos: u64, raw_len: u64, out: Mut(Vec(u8))) !{ OomErr } {
+  let pos: u64 = start_pos;
+  while (pos < src.len) and (out.len() < raw_len) {
+    let tag: u8 = src[pos];
+    pos = pos + 1;
+    let bit: u64 = 0;
+    while (bit < 8) and (pos < src.len) and (out.len() < raw_len) {
+      if (tag & ((1 << bit) as u8)) != 0 {
+        let w: u64 = rd_u16(src, mut_of(pos));
+        let len: u64 = (w & 15) + 3;
+        let off: u64 = (w >> 4) + 1;
+        for _k in 0..len {
+          if out.len() < raw_len {
+            let cur_len: u64 = out.len();
+            let b: u8 = if cur_len >= off { out.get(cur_len - off) } else { 0 };
+            out.push(b);
+          }
+        };
+      } else {
+        out.push(src[pos]);
+        pos = pos + 1;
+      }
+      bit = bit + 1;
+    };
+  };
+};
+
+pub let decode_lir_with_entry = func(src: Slice(u8), out_ir: Mut(IrModule), out_entry: Mut(Slice(u8))) !{ OomErr } -> bool {
+  if src.len < 12 { return false; }
+  if (src[0] != 76) or (src[1] != 65) or (src[2] != 73) or (src[3] != 78) or
+     (src[4] != 73) or (src[5] != 82) or (src[6] != 48) or (src[7] != 51) {
+    return false;
+  }
+  let hdr_pos: u64 = 8;
+  let raw_len: u64 = rd_u32(src, mut_of(hdr_pos));
+  let raw: Vec(u8) = Vec(u8)::new();
+  raw.reserve(raw_len)!;
+  lz_decompress(src, 12, raw_len, mut_of(raw));
+  let buf: Slice(u8) = raw.as_slice();
+  let pos: u64 = 0;
+  let entry_idx: u64 = rd_var(buf, mut_of(pos));
+  let ndatas: u64 = rd_var(buf, mut_of(pos));
+  for _di in 0..ndatas {
+    let name: Slice(u8) = rd_str(buf, mut_of(pos));
+    let mut_flag: u8 = rd_u8(buf, mut_of(pos));
+    let align: u64 = rd_var(buf, mut_of(pos));
+    let blen: u64 = rd_var(buf, mut_of(pos));
+    let bytes: Vec(u8) = Vec(u8)::new();
+    if blen > 0 {
+      bytes.reserve(blen)!;
+      for bi in 0..blen {
+        if (pos + bi) < buf.len { bytes.push(buf[pos + bi]); }
+      };
+      pos = pos + blen;
+    }
+    out_ir.datas.push(DataSeg { name: name, mutable: mut_flag != 0, align: align, section: "", bytes: reloc(bytes) });
+  };
+  let nprocs: u64 = rd_var(buf, mut_of(pos));
+  for _pi in 0..nprocs {
+    let name: Slice(u8) = rd_str(buf, mut_of(pos));
+    let link_name: Slice(u8) = rd_str(buf, mut_of(pos));
+    let is_ext: u8 = rd_u8(buf, mut_of(pos));
+    let ret_ty: Ty = rd_ty(buf, mut_of(pos));
+    let val_count: u64 = rd_var(buf, mut_of(pos));
+    let np: u64 = rd_var(buf, mut_of(pos));
+    let params: Vec(Ty) = Vec(Ty)::new();
+    for _k in 0..np { params.push(rd_ty(buf, mut_of(pos))); };
+    let ni: u64 = rd_var(buf, mut_of(pos));
+    let insts: Vec(Inst) = Vec(Inst)::new();
+    insts.reserve(ni)!;
+    for _ii in 0..ni {
+      let op_u: u64 = rd_u8(buf, mut_of(pos)) as u64;
+      let fl: u8 = rd_u8(buf, mut_of(pos));
+      let ty: Ty = if (fl & 1) != 0 { rd_ty(buf, mut_of(pos)) } else { Ty::Void };
+      let dst: u64 = if (fl & 2) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let a: u64 = if (fl & 4) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let b: u64 = if (fl & 8) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let c: u64 = if (fl & 16) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let imm: u64 = if (fl & 32) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let aux: u64 = if (fl & 64) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      insts.push(Inst { op: op_u as Op, ty: ty, dst: dst, a: a, b: b, c: c, imm: imm, aux: aux });
+    };
+    let nca: u64 = rd_var(buf, mut_of(pos));
+    let call_args: Vec(u64) = Vec(u64)::new();
+    call_args.reserve(nca)!;
+    for _ci in 0..nca { call_args.push(rd_var(buf, mut_of(pos))); };
+    out_ir.procs.push(Proc {
+      name: name, link_name: link_name, is_extern: is_ext != 0, is_pure: false,
+      ret_ty: ret_ty, params: reloc(params), insts: reloc(insts), call_args: reloc(call_args),
+      axioms: Vec(MemAxiom)::new(), meta: Vec(IrMeta)::new(), val_count: val_count
+    });
+  };
+  if pos < buf.len {
+    let nlibs: u64 = rd_var(buf, mut_of(pos));
+    for _li in 0..nlibs {
+      let lib: Slice(u8) = rd_str(buf, mut_of(pos));
+      if lib.len > 0 { out_ir.link_libs.push(lib); }
+    };
+  }
+  if entry_idx < out_ir.procs.len() {
+    deref(out_entry) = out_ir.procs.get_ref(entry_idx).name;
+  }
+  raw.deinit();
+  return true;
+};
+
+pub let decode_lir = func(src: Slice(u8), out_ir: Mut(IrModule)) !{ OomErr } -> bool {
+  let dummy_entry: Slice(u8) = "";
+  return decode_lir_with_entry(src, out_ir, mut_of(dummy_entry));
 };

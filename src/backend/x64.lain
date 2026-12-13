@@ -58,26 +58,38 @@ let patch_u32 = func(buf: Mut(Vec(u8)), off: u64, v: u64) {
   buf.set(off + 3, ((v >> 24) & 255) as u8);
 };
 
-let map_extern_name = func(name: Slice(u8)) -> Slice(u8) {
-  if str::eq(name, "fopen") { return "lain_ext_fopen";
+let is_atomic_ext = func(name: Slice(u8)) -> bool {
+  return str::eq(name, "lain_atomic_fence") or str::eq(name, "lain_atomic_load") or
+    str::eq(name, "lain_atomic_store") or str::eq(name, "lain_atomic_add") or
+    str::eq(name, "lain_atomic_cas");
+};
+
+let emit_atomic_call_x64 = func(code: Mut(Vec(u8)), name: Slice(u8)) !{ OomErr } -> bool {
+  if str::eq(name, "lain_atomic_fence") {
+    push3(code, 15, 174, 240); // mfence
+    return true;
   }
-  if str::eq(name, "fclose") { return "lain_ext_fclose";
+  if str::eq(name, "lain_atomic_load") {
+    push3(code, 72, 139, 1); // mov rax, [rcx]
+    return true;
   }
-  if str::eq(name, "fseek") { return "lain_ext_fseek";
+  if str::eq(name, "lain_atomic_store") {
+    push3(code, 72, 135, 17); // xchg [rcx], rdx
+    return true;
   }
-  if str::eq(name, "ftell") { return "lain_ext_ftell";
+  if str::eq(name, "lain_atomic_add") {
+    push3(code, 72, 137, 208); // mov rax, rdx
+    push4(code, 240, 72, 15, 193);
+    push_u8(code, 1); // lock xadd [rcx], rax
+    return true;
   }
-  if str::eq(name, "fread") { return "lain_ext_fread";
+  if str::eq(name, "lain_atomic_cas") {
+    push3(code, 72, 137, 208); // mov rax, rdx
+    push4(code, 240, 76, 15, 177);
+    push_u8(code, 1); // lock cmpxchg [rcx], r8
+    return true;
   }
-  if str::eq(name, "fwrite") { return "lain_ext_fwrite";
-  }
-  if str::eq(name, "fflush") { return "lain_ext_fflush";
-  }
-  if str::eq(name, "remove") { return "lain_ext_remove";
-  }
-  if str::eq(name, "putchar") { return "lain_ext_putchar";
-  }
-  return name;
+  return false;
 };
 
 let emit_rbp_disp = func(buf: Mut(Vec(u8)), reg: u64, disp: i64) !{ OomErr } {
@@ -152,7 +164,7 @@ let emit_store_xmm_off = func(buf: Mut(Vec(u8)), off: u64, xreg: u64) !{ OomErr 
   emit_rbp_disp(buf, xreg, 0 - (off as i64));
 };
 
-let emit_epilogue = func(buf: Mut(Vec(u8)), used_regs: Array(u64, 5), n_saved: u64, save_base: u64) !{ OomErr } {
+let emit_epilogue = func(buf: Mut(Vec(u8)), used_regs: Array(u64, 4), n_saved: u64, save_base: u64) !{ OomErr } {
   for si in 0..n_saved { emit_load_off(buf, used_regs[si], save_base + ((si + 1) * 8));
   };
   push3(buf, 72, 137, 236);
@@ -620,10 +632,13 @@ data_sym_idx: u64
         ai = ai + 1;
       };
       if op == Op::Call {
-        push_u8(code, 232);
-        let poff: u64 = code.len();
-        push_u32(code, 0);
-        call_patches.push(CallPatch { patch_off: poff, target_proc: ins.a });
+        let cp_call: Ref(Proc) = m.procs.get_ref(ins.a);
+        if (cp_call.is_extern == false) or (emit_atomic_call_x64(code, cp_call.link_name) == false) {
+          push_u8(code, 232);
+          let poff: u64 = code.len();
+          push_u32(code, 0);
+          call_patches.push(CallPatch { patch_off: poff, target_proc: ins.a });
+        }
       } else {
         emit_load_val(code, 0, ins.a, ref_of(reg_of));
         push_u8(code, 255);
@@ -858,7 +873,8 @@ pub let emit_coff_obj = func(m: Ref(IrModule), entry: Slice(u8)) ?{ out: io::Sin
       found_entry = true;
     }
     if sp.is_extern {
-      let ename: Slice(u8) = map_extern_name(sp.link_name);
+      if is_atomic_ext(sp.link_name) == false {
+        let ename: Slice(u8) = sp.link_name;
       let ei: u64 = 0;
       let found_ex: i64 = -1;
       while ei < ext_names.len() {
@@ -867,9 +883,10 @@ pub let emit_coff_obj = func(m: Ref(IrModule), entry: Slice(u8)) ?{ out: io::Sin
         }
         ei = ei + 1;
       };
-      if found_ex < 0 { proc_sym_idx.set(pi, base_sym_idx + ext_names.len());
-        ext_names.push(ename);
-      } else { proc_sym_idx.set(pi, base_sym_idx + (found_ex as u64));
+        if found_ex < 0 { proc_sym_idx.set(pi, base_sym_idx + ext_names.len());
+          ext_names.push(ename);
+        } else { proc_sym_idx.set(pi, base_sym_idx + (found_ex as u64));
+        }
       }
     } else {
       while (code.len() % 16) != 0 { code.push(204 as u8);
