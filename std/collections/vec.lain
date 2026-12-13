@@ -1,30 +1,24 @@
 let mem = import("std::mem");
-let option = import("std::option");
+use import("std::option")::{ Option };
 
-use mem.{ OomErr, allocator };
+use mem.{ allocator, Allocator };
 
-pub let Vec = func(T: Type) ?{ al: mem.Allocator = mem.UnifiedAlloc } -> Module {
+pub let Vec = func(T: Type) -> Module {
   return module {
-    let opt = option.Option(T);
-
-    pub let Opt = opt.Opt;
+    pub let Opt = Option(T);
 
     pub let Self = struct {
 
       buf: MutSlice(T),
       len: u64,
       cap: u64,
-      alloc: al.Self,
+      alloc: Allocator::Self,
     };
 
     pub let Vec = Self;
 
-    let elem_at = func(base: u64, i: u64) -> Mut(T) {
-      return ptr_cast(Mut(T), base + i * (size_of(T) as u64));
-    };
-
     let empty_buf = func() -> MutSlice(T) {
-      return make_slice(MutSlice(T), null_ref(Mut(T)), 0);
+      return make_slice(MutSlice(T), ptr_cast(Mut(T), align_of(T) as u64), 0);
     };
 
     pub let len = func(v: Ref(Self)) -> u64 {
@@ -52,88 +46,69 @@ pub let Vec = func(T: Type) ?{ al: mem.Allocator = mem.UnifiedAlloc } -> Module 
       return reloc(out);
     };
 
-    pub let reserve = func(v: Mut(Self), need: u64) !{ OomErr } {
-      if try_reserve(v, need) == false {
-        perform OomErr.oom(need * (size_of(T) as u64));
-      }
-    };
-
-    pub let try_reserve = func(v: Mut(Self), need: u64) -> bool {
+    pub let reserve = func(v: Mut(Self), need: u64) !{ Allocator::Effects } {
       let cur: u64 = v.cap;
       if cur >= need {
-        return true;
+        return;
       }
       let wanted: u64 = if cur == 0 { 8 } else { cur * 2 };
       if wanted < need {
         wanted = need;
       }
       let esz: u64 = size_of(T) as u64;
-      let h: Mut(al.Self) = mut_of(v.alloc);
-      let raw: u64 = al.alloc(h, wanted * esz);
-      if raw == 0 {
-        return false;
-      }
+      let raw: u64 = Allocator::alloc(v.alloc, wanted * esz)!;
       let block: MutSlice(T) = make_slice(MutSlice(T), ptr_cast(Mut(T), raw), wanted);
       let n: u64 = v.len;
       let old: MutSlice(T) = v.buf;
-      if (old.ptr as u64) != 0 {
-        let src: Mut(u8) = ptr_cast(Mut(u8), old.ptr as u64);
-        let dst: Mut(u8) = ptr_cast(Mut(u8), raw);
-        let i: u64 = 0;
-        while i < n * esz {
-          deref(dst + i) = deref(src + i);
-          i = i + 1;
-        };
-        let hf: Mut(al.Self) = mut_of(v.alloc);
-        let freed: u64 = al.free(hf, old.ptr as u64);
+      if cur > 0 {
+        mem::copy_bytes(ptr_cast(Mut(u8), raw), ptr_cast(Ref(u8), old.ptr as u64), n * esz);
+        let freed: u64 = Allocator::free(v.alloc, old.ptr as u64);
       }
       v.buf = block;
       v.cap = wanted;
-      return true;
     };
 
-    pub let try_push = func(v: Mut(Self), item: T) -> bool {
-      let n: u64 = v.len;
-      let ok: bool = try_reserve(v, n + 1);
-      if ok {
-        let base: u64 = v.buf.ptr as u64;
-        let slot: Mut(T) = elem_at(base, n);
-        let raw: Uninit(T) = ptr_cast(Uninit(T), slot);
-        init_at(raw, reloc(item));
-        v.len = n + 1;
-      }
-      return ok;
+    pub let allocator_of = func(v: Ref(Self)) -> Allocator::Self {
+      return v.alloc;
     };
 
-    pub let with_alloc = func(a: al.Self) -> Self {
+    pub let with_alloc = func(a: Allocator::Self) -> Self {
       return Self { buf: empty_buf(), len: 0, cap: 0, alloc: a };
     };
 
-    pub let filled = func(n: u64, val: T) @{ allocator } !{ OomErr } -> Self {
+    pub let filled = func(n: u64, val: T) @{ allocator } !{ Allocator::Effects } -> Self {
       let v: Self = with_alloc(allocator);
       if n > 0 {
-        reserve(mut_of(v), n);
-        for _i in 0..n {
-          push(mut_of(v), val);
+        reserve(mut_of(v), n)!;
+        let base: u64 = v.buf.ptr as u64;
+        let esz: u64 = size_of(T) as u64;
+        for i in 0..n {
+          let raw: Uninit(T) = ptr_cast(Uninit(T), base + i * esz);
+          init_at(raw, val);
         };
+        v.len = n;
       }
       return reloc(v);
     };
 
-    pub let extend_slice = func(v: Mut(Self), src: Slice(T)) !{ OomErr } {
+    pub let extend_slice = func(v: Mut(Self), src: Slice(T)) !{ Allocator::Effects } {
       if src.len == 0 { return; }
-      reserve(v, v.len + src.len);
+      let n: u64 = v.len;
+      reserve(v, n + src.len)!;
+      let base: u64 = v.buf.ptr as u64;
+      let esz: u64 = size_of(T) as u64;
       for i in 0..src.len {
-        push(v, src[i]);
+        let raw: Uninit(T) = ptr_cast(Uninit(T), base + (n + i) * esz);
+        init_at(raw, src[i]);
       };
+      v.len = n + src.len;
     };
 
-    pub let with_capacity = func(a: al.Self, wanted: u64) -> Self {
+    pub let with_capacity = func(a: Allocator::Self, wanted: u64) -> Self {
       if wanted == 0 {
         return Self { buf: empty_buf(), len: 0, cap: 0, alloc: a };
       }
-      let h: Mut(al.Self) = mut_of(a);
-      let raw: u64 = al.alloc(h, wanted * (size_of(T) as u64));
+      let raw: u64 = Allocator::try_alloc(a, wanted * (size_of(T) as u64));
       if raw == 0 {
         return Self { buf: empty_buf(), len: 0, cap: 0, alloc: a };
       }
@@ -145,67 +120,64 @@ pub let Vec = func(T: Type) ?{ al: mem.Allocator = mem.UnifiedAlloc } -> Module 
       let n: u64 = v.len;
       let block: MutSlice(T) = v.buf;
       let base: u64 = block.ptr as u64;
+      let esz: u64 = size_of(T) as u64;
       let i: u64 = 0;
       while i < n {
-        let elem: Mut(T) = elem_at(base, i);
+        let elem: Mut(T) = ptr_cast(Mut(T), base + i * esz);
         let gone: Uninit(T) = drop_at(elem);
         i = i + 1;
       };
-      if base != 0 {
-        let h: Mut(al.Self) = mut_of(v.alloc);
-        let freed: u64 = al.free(h, base);
+      if v.cap > 0 {
+        let freed: u64 = Allocator::free(v.alloc, base);
       }
       v.buf = empty_buf();
       v.len = 0;
       v.cap = 0;
     };
 
-    pub let push = func(v: Mut(Self), item: T) !{ OomErr } {
+    pub let push = func(v: Mut(Self), item: T) !{ Allocator::Effects } {
       let n: u64 = v.len;
       reserve(v, n + 1)!;
       let base: u64 = v.buf.ptr as u64;
-      let slot: Mut(T) = elem_at(base, n);
-      let raw: Uninit(T) = ptr_cast(Uninit(T), slot);
+      let raw: Uninit(T) = ptr_cast(Uninit(T), base + n * (size_of(T) as u64));
       init_at(raw, reloc(item));
       v.len = n + 1;
     };
 
-    pub let pop = func(v: Mut(Self)) -> opt.Opt {
+    pub let pop = func(v: Mut(Self)) -> Option(T) {
       let n: u64 = v.len;
       if n == 0 {
-        return opt.none();
+        return Option(T)::none();
       }
       v.len = n - 1;
-      let slot: Mut(T) = elem_at(v.buf.ptr as u64, n - 1);
-      return opt.some(deref(slot));
+      let slot: Mut(T) = ptr_cast(Mut(T), (v.buf.ptr as u64) + (n - 1) * (size_of(T) as u64));
+      return Option(T)::some(deref(slot));
     };
 
     pub let get = func(v: Ref(Self), i: u64) -> T {
-      let slot: Mut(T) = elem_at(v.buf.ptr as u64, i);
+      let slot: Mut(T) = ptr_cast(Mut(T), (v.buf.ptr as u64) + i * (size_of(T) as u64));
       return deref(slot);
     };
 
     pub let get_ref = func(v: Ref(Self), i: u64) -> Ref(T) {
-      let slot: Mut(T) = elem_at(v.buf.ptr as u64, i);
-      return ptr_cast(Ref(T), slot as u64);
+      return ptr_cast(Ref(T), (v.buf.ptr as u64) + i * (size_of(T) as u64));
     };
 
     pub let get_mut = func(v: Mut(Self), i: u64) -> Mut(T) {
-      return elem_at(v.buf.ptr as u64, i);
+      return ptr_cast(Mut(T), (v.buf.ptr as u64) + i * (size_of(T) as u64));
     };
 
-    pub let get_opt = func(v: Ref(Self), i: u64) -> opt.Opt {
+    pub let get_opt = func(v: Ref(Self), i: u64) -> Option(T) {
       if i >= v.len {
-        return opt.none();
+        return Option(T)::none();
       }
-      return opt.some(deref(elem_at(v.buf.ptr as u64, i)));
+      return Option(T)::some(deref(ptr_cast(Mut(T), (v.buf.ptr as u64) + i * (size_of(T) as u64))));
     };
 
     pub let set = func(v: Mut(Self), i: u64, item: T) -> bool {
       let ok: bool = i < v.len;
       if ok {
-        let base: u64 = v.buf.ptr as u64;
-        let old: Mut(T) = elem_at(base, i);
+        let old: Mut(T) = ptr_cast(Mut(T), (v.buf.ptr as u64) + i * (size_of(T) as u64));
         let free_slot: Uninit(T) = drop_at(old);
         init_at(free_slot, reloc(item));
       }
@@ -218,9 +190,10 @@ pub let Vec = func(T: Type) ?{ al: mem.Allocator = mem.UnifiedAlloc } -> Module 
         return;
       }
       let base: u64 = v.buf.ptr as u64;
+      let esz: u64 = size_of(T) as u64;
       let i: u64 = new_len;
       while i < n {
-        let slot: Mut(T) = elem_at(base, i);
+        let slot: Mut(T) = ptr_cast(Mut(T), base + i * esz);
         let gone: Uninit(T) = drop_at(slot);
         i = i + 1;
       };
@@ -232,18 +205,12 @@ pub let Vec = func(T: Type) ?{ al: mem.Allocator = mem.UnifiedAlloc } -> Module 
     };
 
     pub let deinit = func(v: Mut(Self)) {
-      truncate(v, 0);
-      if (v.buf.ptr as u64) != 0 {
-        let hf: Mut(al.Self) = mut_of(v.alloc);
-        let freed: u64 = al.free(hf, v.buf.ptr as u64);
-        v.buf = empty_buf();
-        v.cap = 0;
-      }
+      drop(v);
     };
 
     pub let as_slice = func(v: Ref(Self)) -> Slice(T) {
       if v.len == 0 {
-        return make_slice(Slice(T), null_ref(Ref(T)), 0);
+        return make_slice(Slice(T), ptr_cast(Ref(T), align_of(T) as u64), 0);
       }
       return make_slice(Slice(T), ptr_cast(Ref(T), v.buf.ptr), v.len);
     };

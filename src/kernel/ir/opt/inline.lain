@@ -1,0 +1,114 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, IrModule, op_uses_a, op_uses_b };
+
+let is_inlinable = func(p: Ref(Proc), pid: u64) -> bool {
+  if p.is_extern { return false; }
+  let n: u64 = p.insts.len();
+  if (n == 0) or (n > 24) or (p.val_count > 32) { return false; }
+  if p.insts.get_ref(n - 1).op != Op::Return { return false; }
+  for pc in 0..n {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    let op: Op = ins.op;
+    if (op == Op::Alloca) or (op == Op::Loop) or (op == Op::EndLoop) or (op == Op::Switch) or (op == Op::Case) or (op == Op::Default) or (op == Op::EndSwitch) or (op == Op::Break) or (op == Op::Continue) or (op == Op::CallIndirect) or (op == Op::Trap) or (op == Op::Unreachable) {
+      return false;
+    }
+    if (op == Op::Return) and (pc != (n - 1)) {
+      return false;
+    }
+    if (op == Op::Call) and (ins.a == pid) {
+      return false;
+    }
+  };
+  return true;
+};
+
+let map_val = func(v: u64, nparams: u64, base_v: u64, arg_base: u64, caller_args: Ref(Vec(u64))) -> u64 {
+  if v == 0 { return 0; }
+  if v <= nparams {
+    return caller_args.get(arg_base + (v - 1));
+  }
+  return base_v + (v - nparams);
+};
+
+pub let inline_module = func(m: Mut(IrModule)) !{ OomErr } -> u64 {
+  let nprocs: u64 = m.procs.len();
+  if nprocs == 0 { return 0; }
+  let can: Vec(bool) = Vec(bool)::filled(nprocs, false);
+  for i in 0..nprocs {
+    can.set(i, is_inlinable(m.procs.get_ref(i), i));
+  };
+
+  let total_inlined: u64 = 0;
+  for pid in 0..nprocs {
+    let mp0: Ref(Proc) = m.procs.get_ref(pid);
+    let caller_len: u64 = mp0.insts.len();
+    if (mp0.is_extern == false) and (caller_len > 0) and (caller_len <= 2000) {
+      let has_inline_call: bool = false;
+      for pc in 0..caller_len {
+        let ins: Ref(Inst) = mp0.insts.get_ref(pc);
+        if (ins.op == Op::Call) and (ins.a < nprocs) and (ins.a != pid) and can.get(ins.a) {
+          has_inline_call = true;
+        }
+      };
+
+      if has_inline_call {
+        let out_insts: Vec(Inst) = Vec(Inst)::new();
+        let inlined_here: u64 = 0;
+        for pc in 0..caller_len {
+          let mp1: Ref(Proc) = m.procs.get_ref(pid);
+          let ins: Inst = mp1.insts.get(pc);
+          if (ins.op == Op::Call) and (ins.a < nprocs) and (ins.a != pid) and can.get(ins.a) and (inlined_here < 16) and (out_insts.len() < 2400) {
+            let callee_id: u64 = ins.a;
+            let cp: Ref(Proc) = m.procs.get_ref(callee_id);
+            let callee_np: u64 = cp.params.len();
+            let callee_vc: u64 = cp.val_count;
+            let callee_ni: u64 = cp.insts.len();
+            if ins.c == callee_np {
+              let caller_vc: u64 = mp1.val_count;
+              let extra_v: u64 = if callee_vc > callee_np { callee_vc - callee_np } else { 0 };
+              m.procs.get_mut(pid).val_count = caller_vc + extra_v;
+
+              for ci in 0..(callee_ni - 1) {
+                let cins: Inst = cp.insts.get(ci);
+                let mp2: Ref(Proc) = m.procs.get_ref(pid);
+                let ndst: u64 = map_val(cins.dst, callee_np, caller_vc, ins.b, ref_of(mp2.call_args));
+                let na: u64 = if op_uses_a(cins.op) { map_val(cins.a, callee_np, caller_vc, ins.b, ref_of(mp2.call_args)) } else { cins.a };
+                let nb: u64 = if op_uses_b(cins.op) { map_val(cins.b, callee_np, caller_vc, ins.b, ref_of(mp2.call_args)) } else { cins.b };
+                if (cins.op == Op::Call) or (cins.op == Op::CallIndirect) {
+                  let new_b: u64 = m.procs.get_ref(pid).call_args.len();
+                  for ai in 0..cins.c {
+                    let av: u64 = cp.call_args.get(cins.b + ai);
+                    let mav: u64 = map_val(av, callee_np, caller_vc, ins.b, ref_of(m.procs.get_ref(pid).call_args));
+                    m.procs.get_mut(pid).call_args.push(mav);
+                  };
+                  nb = new_b;
+                }
+                out_insts.push(Inst { op: cins.op, ty: cins.ty, dst: ndst, a: na, b: nb, c: cins.c, imm: cins.imm, aux: cins.aux });
+              };
+
+              let ret_ins: Inst = cp.insts.get(callee_ni - 1);
+              if (ins.dst != 0) and (ret_ins.a != 0) {
+                let mp3: Ref(Proc) = m.procs.get_ref(pid);
+                let mrv: u64 = map_val(ret_ins.a, callee_np, caller_vc, ins.b, ref_of(mp3.call_args));
+                out_insts.push(Inst { op: Op::Bitcast, ty: ins.ty, dst: ins.dst, a: mrv, b: 0, c: 0, imm: 0, aux: 0 });
+              }
+              inlined_here = inlined_here + 1;
+              total_inlined = total_inlined + 1;
+            } else {
+              out_insts.push(ins);
+            }
+          } else {
+            out_insts.push(ins);
+          }
+        };
+        let old_insts: Vec(Inst) = m.procs.get_mut(pid).insts.take();
+        m.procs.get_mut(pid).insts = reloc(out_insts);
+        old_insts.deinit();
+      }
+    }
+  };
+
+  can.deinit();
+  return total_inlined;
+};

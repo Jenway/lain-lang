@@ -1,0 +1,129 @@
+let mem = import("std::mem");
+let sync = import("std::sync");
+use mem::{ OomErr, HeaderBuffer, allocator };
+
+pub let ThinVecHdr = struct { len: u64, cap: u64 };
+
+pub let ThinVec = func(T: Type) -> Module {
+  let Buf = HeaderBuffer(ThinVecHdr, T);
+  return module {
+    pub let Self = struct { ptr: Mut(T) };
+
+    pub let with_cap = func(cap: u64) @{ allocator } !{ OomErr } -> Self {
+      let c: u64 = if cap == 0 { 4 } else { cap };
+      let hb: Buf::Self = Buf::alloc(ThinVecHdr { len: 0, cap: c }, c)!;
+      return Self { ptr: Buf::into_raw(reloc(hb)) };
+    };
+
+    pub let len = func(v: Ref(Self)) -> u64 {
+      let hp: Ref(ThinVecHdr) = ptr_cast(Ref(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+      return hp.len;
+    };
+
+    pub let cap = func(v: Ref(Self)) -> u64 {
+      let hp: Ref(ThinVecHdr) = ptr_cast(Ref(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+      return hp.cap;
+    };
+
+    pub let push = func(v: Mut(Self), elem: T) @{ allocator } !{ OomErr } {
+      let hp: Mut(ThinVecHdr) = ptr_cast(Mut(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+      if hp.len >= hp.cap {
+        let ncap: u64 = hp.cap * 2;
+        let nhb: Buf::Self = Buf::alloc(ThinVecHdr { len: hp.len, cap: ncap }, ncap)!;
+        let np: Mut(T) = Buf::into_raw(reloc(nhb));
+        for i in 0..hp.len { deref(ptr_offset(np, i)) = deref(ptr_offset(v.ptr, i)); };
+        let _f = mem::Allocator::free(allocator, (v.ptr as u64) - Buf::data_offset());
+        v.ptr = np;
+        hp = ptr_cast(Mut(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+      }
+      deref(ptr_offset(v.ptr, hp.len)) = reloc(elem);
+      hp.len = hp.len + 1;
+    };
+
+    pub let get = func(v: Ref(Self), idx: u64) -> T {
+      return deref(ptr_offset(v.ptr, idx));
+    };
+
+    pub let as_slice = func(v: Ref(Self)) -> Slice(T) {
+      return make_slice(Slice(T), ptr_cast(Ref(T), v.ptr), len(v));
+    };
+
+    pub let deinit = func(v: Mut(Self)) @{ allocator } {
+      if (v.ptr as u64) != 0 {
+        let _f = mem::Allocator::free(allocator, (v.ptr as u64) - Buf::data_offset());
+        v.ptr = ptr_cast(Mut(T), 0 as u64);
+      }
+    };
+  };
+};
+
+pub let SdsHdr = struct { len: u64, cap: u64 };
+
+pub let Sds = module {
+  let Buf = HeaderBuffer(SdsHdr, u8);
+  pub let Self = struct { ptr: Mut(u8) };
+
+  pub let from_slice = func(s: Slice(u8)) @{ allocator } !{ OomErr } -> Self {
+    let hb: Buf::Self = Buf::alloc(SdsHdr { len: s.len, cap: s.len }, s.len + 1)!;
+    let p: Mut(u8) = Buf::into_raw(reloc(hb));
+    for i in 0..s.len { deref(ptr_offset(p, i)) = s[i]; };
+    deref(ptr_offset(p, s.len)) = 0;
+    return Self { ptr: p };
+  };
+
+  pub let len = func(s: Ref(Self)) -> u64 {
+    let hp: Ref(SdsHdr) = ptr_cast(Ref(SdsHdr), (s.ptr as u64) - Buf::data_offset());
+    return hp.len;
+  };
+
+  pub let as_slice = func(s: Ref(Self)) -> Slice(u8) {
+    return make_slice(Slice(u8), ptr_cast(Ref(u8), s.ptr), len(s));
+  };
+
+  pub let deinit = func(s: Mut(Self)) @{ allocator } {
+    if (s.ptr as u64) != 0 {
+      let _f = mem::Allocator::free(allocator, (s.ptr as u64) - Buf::data_offset());
+      s.ptr = ptr_cast(Mut(u8), 0 as u64);
+    }
+  };
+};
+
+pub let ArcSliceHdr = struct { count: sync::AtomicU64, len: u64 };
+
+pub let ArcSlice = func(T: Type) -> Module {
+  let Buf = HeaderBuffer(ArcSliceHdr, T);
+  return module {
+    pub let Self = struct { ptr: Mut(T) };
+
+    pub let from_slice = func(s: Slice(T)) @{ allocator } !{ OomErr } -> Self {
+      let hb: Buf::Self = Buf::alloc(ArcSliceHdr { count: sync::AtomicU64 { val: 1 }, len: s.len }, s.len)!;
+      let p: Mut(T) = Buf::into_raw(reloc(hb));
+      for i in 0..s.len { deref(ptr_offset(p, i)) = s[i]; };
+      return Self { ptr: p };
+    };
+
+    pub let clone = func(a: Ref(Self)) -> Self {
+      let hp: Mut(ArcSliceHdr) = ptr_cast(Mut(ArcSliceHdr), (a.ptr as u64) - Buf::data_offset());
+      let _n = sync::atomic_u64_add(mut_of(hp.count), 1, sync::MemOrder.Relaxed as u64);
+      return Self { ptr: a.ptr };
+    };
+
+    pub let as_slice = func(a: Ref(Self)) -> Slice(T) {
+      let hp: Ref(ArcSliceHdr) = ptr_cast(Ref(ArcSliceHdr), (a.ptr as u64) - Buf::data_offset());
+      return make_slice(Slice(T), ptr_cast(Ref(T), a.ptr), hp.len);
+    };
+
+    pub let release = func(a: Self) @{ allocator } {
+      let (p) = unpack(reloc(a));
+      let raw: u64 = (p as u64) - Buf::data_offset();
+      let hp: Mut(ArcSliceHdr) = ptr_cast(Mut(ArcSliceHdr), raw);
+      if sync::atomic_u64_add(mut_of(hp.count), 0 - 1, sync::MemOrder.AcqRel as u64) == 1 {
+        let _f = mem::Allocator::free(allocator, raw);
+      }
+    };
+  };
+};
+
+pub let PacketBuf = func(ProtoHdr: Type) -> Module {
+  return HeaderBuffer(ProtoHdr, u8);
+};

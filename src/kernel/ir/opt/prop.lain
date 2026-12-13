@@ -1,21 +1,6 @@
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
-use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, DerefBound, RangeBound, AlignBound, op_uses_a, op_uses_b };
-
-let mask_bits = func(bits: u64) -> u64 {
-  if bits >= 64 { return 18446744073709551615;
-  }
-  if bits == 0 { return 0;
-  }
-  return ((1 as u64) << bits) - 1;
-};
-
-let sign_extend = func(v: u64, bits: u64) -> i64 {
-  if (bits == 0) or (bits >= 64) { return v as i64;
-  }
-  let shift: u64 = 64 - bits;
-  return ((v << shift) as i64) >> (shift as i64);
-};
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, DerefBound, RangeBound, AlignBound, op_uses_a, op_uses_b, mask_bits, sign_extend, replace_insts };
 
 let is_pure_inst = func(op: Op) -> bool {
   return match op {
@@ -233,19 +218,36 @@ pub let propagate_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
 };
 
 pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
-  let uses: Vec(u64) = Vec(u64)::filled(p.val_count + 1, 0);
+  let vc: u64 = p.val_count;
+  let uses: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let non_store_uses: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let is_alloca: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let is_local_lea: Vec(bool) = Vec(bool)::filled(vc + 1, false);
   let i: u64 = 0;
   let n: u64 = p.insts.len();
   while i < n {
     let ins: Ref(Inst) = p.insts.get_ref(i);
-    if (ins.a > 0) and (ins.a <= p.val_count) and op_uses_a(ins.op) { uses.set(ins.a, uses.get(ins.a) + 1);
+    if (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) {
+      is_alloca.set(ins.dst, true);
+    } else if (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and is_alloca.get(ins.a) and ((ins.b == 0) or (ins.c == 0)) {
+      is_local_lea.set(ins.dst, true);
     }
-    if (ins.b > 0) and (ins.b <= p.val_count) and op_uses_b(ins.op) { uses.set(ins.b, uses.get(ins.b) + 1);
+    if (ins.a > 0) and (ins.a <= vc) and op_uses_a(ins.op) {
+      uses.set(ins.a, uses.get(ins.a) + 1);
+      non_store_uses.set(ins.a, non_store_uses.get(ins.a) + 1);
+    }
+    if (ins.b > 0) and (ins.b <= vc) and op_uses_b(ins.op) {
+      uses.set(ins.b, uses.get(ins.b) + 1);
+      if ins.op != Op::Store {
+        non_store_uses.set(ins.b, non_store_uses.get(ins.b) + 1);
+      }
     }
     if (ins.op == Op::Call) or (ins.op == Op::CallIndirect) {
       for ai in 0..ins.c {
         let av: u64 = p.call_args.get(ins.b + ai);
-        if (av > 0) and (av <= p.val_count) { uses.set(av, uses.get(av) + 1);
+        if (av > 0) and (av <= vc) {
+          uses.set(av, uses.get(av) + 1);
+          non_store_uses.set(av, non_store_uses.get(av) + 1);
         }
       };
     }
@@ -254,7 +256,11 @@ pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
   let removed: u64 = 0;
   for j in 0..n {
     let ins: Mut(Inst) = p.insts.get_mut(j);
-    if (strip_assume and (ins.op == Op::Assume)) or (is_pure_inst(ins.op) and (ins.dst > 0) and (ins.dst <= p.val_count) and (uses.get(ins.dst) == 0)) {
+    let dead_store: bool = (ins.op == Op::Store) and (ins.b > 0) and (ins.b <= vc) and is_alloca.get(ins.b) and (non_store_uses.get(ins.b) == 0);
+    let dead_alloca: bool = (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) and (non_store_uses.get(ins.dst) == 0);
+    let dead_pure: bool = is_pure_inst(ins.op) and (ins.dst > 0) and (ins.dst <= vc) and (uses.get(ins.dst) == 0);
+    let dead_assume: bool = strip_assume and (ins.op == Op::Assume);
+    if dead_store or dead_alloca or dead_pure or dead_assume {
       ins.op = Op::Const;
       ins.dst = 0;
       ins.a = 0;
@@ -264,6 +270,9 @@ pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
     }
   };
   uses.deinit();
+  non_store_uses.deinit();
+  is_alloca.deinit();
+  is_local_lea.deinit();
   return removed;
 };
 

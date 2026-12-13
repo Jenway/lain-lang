@@ -1,0 +1,266 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom };
+
+let CacheEntry = struct {
+  base: u64,
+  off: u64,
+  ty: Ty,
+  val: u64,
+  is_local: bool,
+  is_ro: bool,
+};
+
+let cache_find = func(cache: Ref(Vec(CacheEntry)), base: u64, off: u64, ty: Ty) -> u64 {
+  let i: u64 = cache.len();
+  while i > 0 {
+    i = i - 1;
+    let e: CacheEntry = cache.get(i);
+    if (e.base == base) and (e.off == off) and (e.ty == ty) {
+      return e.val;
+    }
+  };
+  return 0;
+};
+
+let cache_set = func(cache: Mut(Vec(CacheEntry)), base: u64, off: u64, ty: Ty, val: u64, is_local: bool, is_ro: bool) !{ OomErr } {
+  let i: u64 = 0;
+  while i < cache.len() {
+    let e: CacheEntry = cache.get(i);
+    if (e.base == base) and (e.off == off) {
+      if e.ty == ty {
+        cache.set(i, CacheEntry { base: base, off: off, ty: ty, val: val, is_local: is_local, is_ro: is_ro });
+        return;
+      }
+      cache.set(i, CacheEntry { base: 0, off: 0, ty: Ty::Void, val: 0, is_local: false, is_ro: false });
+    }
+    i = i + 1;
+  };
+  if cache.len() < 48 {
+    cache.push(CacheEntry { base: base, off: off, ty: ty, val: val, is_local: is_local, is_ro: is_ro });
+  }
+};
+
+let cache_invalidate_alias = func(cache: Mut(Vec(CacheEntry)), base: u64, is_local: bool) {
+  let i: u64 = 0;
+  while i < cache.len() {
+    let e: CacheEntry = cache.get(i);
+    if e.base != 0 {
+      if is_local {
+        if e.is_local and (e.base == base) {
+          cache.set(i, CacheEntry { base: 0, off: 0, ty: Ty::Void, val: 0, is_local: false, is_ro: false });
+        }
+      } else {
+        if (e.is_local == false) and (e.is_ro == false) {
+          cache.set(i, CacheEntry { base: 0, off: 0, ty: Ty::Void, val: 0, is_local: false, is_ro: false });
+        }
+      }
+    }
+    i = i + 1;
+  };
+};
+
+let cache_invalidate_call = func(cache: Mut(Vec(CacheEntry))) {
+  let i: u64 = 0;
+  while i < cache.len() {
+    let e: CacheEntry = cache.get(i);
+    if (e.base != 0) and (e.is_local == false) and (e.is_ro == false) {
+      cache.set(i, CacheEntry { base: 0, off: 0, ty: Ty::Void, val: 0, is_local: false, is_ro: false });
+    }
+    i = i + 1;
+  };
+};
+
+let is_block_sep = func(op: Op) -> bool {
+  return match op {
+    If => true, Else => true, EndIf => true,
+    Loop => true, EndLoop => true,
+    Switch => true, Case => true, Default => true, EndSwitch => true,
+    _ => false,
+  };
+};
+
+pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
+  let n: u64 = p.insts.len();
+  if n == 0 { return 0; }
+  let vc: u64 = p.val_count;
+
+  let is_alloca: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let escaped: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let alloca_pc: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let alloca_ty: Vec(Ty) = Vec(Ty)::filled(vc + 1, Ty::Void);
+  let store_cnt: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let store_pc: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let store_val: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let store_depth: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let min_load_pc: Vec(u64) = Vec(u64)::filled(vc + 1, n + 1);
+
+  let is_ro: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  for axi in 0..p.axioms.len() {
+    match p.axioms.get(axi) {
+      ReadOnly(v) => { if v <= vc { is_ro.set(v, true); } },
+      _ => {},
+    };
+  };
+
+  let lea_base: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let lea_off: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+
+  let depth: u64 = 0;
+  for pc in 0..n {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    let op: Op = ins.op;
+    if (op == Op::If) or (op == Op::Loop) or (op == Op::Switch) { depth = depth + 1; }
+    else if (op == Op::EndIf) or (op == Op::EndLoop) or (op == Op::EndSwitch) {
+      if depth > 0 { depth = depth - 1; }
+    }
+
+    if op == Op::Alloca {
+      if (ins.dst > 0) and (ins.dst <= vc) and (ins.imm == 1) and (ins.ty != Ty::Void) {
+        if is_alloca.get(ins.dst) {
+          escaped.set(ins.dst, true);
+        } else {
+          is_alloca.set(ins.dst, true);
+          alloca_pc.set(ins.dst, pc);
+          alloca_ty.set(ins.dst, ins.ty);
+        }
+      }
+    } else if op == Op::Lea {
+      if (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and ((ins.b == 0) or (ins.c == 0)) {
+        if is_alloca.get(ins.a) {
+          escaped.set(ins.a, true);
+        }
+        lea_base.set(ins.dst, ins.a);
+        lea_off.set(ins.dst, ins.imm);
+      } else {
+        if (ins.a > 0) and (ins.a <= vc) { escaped.set(ins.a, true); }
+        if (ins.b > 0) and (ins.b <= vc) { escaped.set(ins.b, true); }
+      }
+    } else if op == Op::Load {
+      if (ins.a > 0) and (ins.a <= vc) and is_alloca.get(ins.a) {
+        if ins.ty != alloca_ty.get(ins.a) {
+          escaped.set(ins.a, true);
+        } else if pc < min_load_pc.get(ins.a) {
+          min_load_pc.set(ins.a, pc);
+        }
+      }
+    } else if op == Op::Store {
+      if (ins.a > 0) and (ins.a <= vc) { escaped.set(ins.a, true); }
+      if (ins.b > 0) and (ins.b <= vc) and is_alloca.get(ins.b) {
+        if ins.ty != alloca_ty.get(ins.b) {
+          escaped.set(ins.b, true);
+        } else {
+          store_cnt.set(ins.b, store_cnt.get(ins.b) + 1);
+          store_pc.set(ins.b, pc);
+          store_val.set(ins.b, ins.a);
+          store_depth.set(ins.b, depth);
+        }
+      }
+    } else {
+      if (ins.a > 0) and (ins.a <= vc) { escaped.set(ins.a, true); }
+      if (ins.b > 0) and (ins.b <= vc) { escaped.set(ins.b, true); }
+      if (op == Op::Call) or (op == Op::CallIndirect) {
+        for ai in 0..ins.c {
+          let av: u64 = p.call_args.get(ins.b + ai);
+          if (av > 0) and (av <= vc) { escaped.set(av, true); }
+        };
+      }
+    }
+  };
+
+  let changed: u64 = 0;
+  let promoted: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  for v in 1..(vc + 1) {
+    if is_alloca.get(v) and (escaped.get(v) == false) and (store_cnt.get(v) == 1) and (store_depth.get(v) == 0) {
+      let spc: u64 = store_pc.get(v);
+      let sval: u64 = store_val.get(v);
+      if (spc > alloca_pc.get(v)) and (min_load_pc.get(v) > spc) and (sval > 0) and (sval <= vc) and (sval != v) {
+        promoted.set(v, sval);
+      }
+    }
+  };
+
+  for pc in 0..n {
+    let ins: Mut(Inst) = p.insts.get_mut(pc);
+    if ins.op == Op::Load {
+      if (ins.a > 0) and (ins.a <= vc) {
+        let pv: u64 = promoted.get(ins.a);
+        if pv != 0 {
+          ins.op = Op::Bitcast;
+          ins.a = pv;
+          ins.b = 0;
+          ins.c = 0;
+          ins.imm = 0;
+          changed = changed + 1;
+        }
+      }
+    }
+  };
+
+  let cache: Vec(CacheEntry) = Vec(CacheEntry)::new();
+  for pc in 0..n {
+    let ins: Mut(Inst) = p.insts.get_mut(pc);
+    let op: Op = ins.op;
+    if is_block_sep(op) or (op == Op::Return) or (op == Op::Trap) or (op == Op::Unreachable) {
+      cache.clear();
+    } else if (op == Op::Call) or (op == Op::CallIndirect) {
+      cache_invalidate_call(mut_of(cache));
+    } else if op == Op::Load {
+      let ptr: u64 = ins.a;
+      let base: u64 = ptr;
+      let off: u64 = 0;
+      if (ptr > 0) and (ptr <= vc) and (lea_base.get(ptr) != 0) {
+        base = lea_base.get(ptr);
+        off = lea_off.get(ptr);
+      }
+      if (base > 0) and (base <= vc) {
+        let hit: u64 = cache_find(ref_of(cache), base, off, ins.ty);
+        if hit != 0 {
+          ins.op = Op::Bitcast;
+          ins.a = hit;
+          ins.b = 0;
+          ins.c = 0;
+          ins.imm = 0;
+          changed = changed + 1;
+        } else if (ins.dst > 0) and (ins.dst <= vc) {
+          let loc: bool = is_alloca.get(base) and (escaped.get(base) == false);
+          let ro: bool = is_ro.get(base);
+          cache_set(mut_of(cache), base, off, ins.ty, ins.dst, loc, ro);
+        }
+      }
+    } else if op == Op::Store {
+      let ptr: u64 = ins.b;
+      let base: u64 = ptr;
+      let off: u64 = 0;
+      if (ptr > 0) and (ptr <= vc) and (lea_base.get(ptr) != 0) {
+        base = lea_base.get(ptr);
+        off = lea_off.get(ptr);
+      }
+      if (base > 0) and (base <= vc) {
+        let loc: bool = is_alloca.get(base) and (escaped.get(base) == false);
+        cache_invalidate_alias(mut_of(cache), base, loc);
+        if (ins.a > 0) and (ins.a <= vc) {
+          cache_set(mut_of(cache), base, off, ins.ty, ins.a, loc, false);
+        }
+      } else {
+        cache.clear();
+      }
+    }
+  };
+
+  cache.deinit();
+  is_alloca.deinit();
+  escaped.deinit();
+  alloca_pc.deinit();
+  alloca_ty.deinit();
+  store_cnt.deinit();
+  store_pc.deinit();
+  store_val.deinit();
+  store_depth.deinit();
+  min_load_pc.deinit();
+  is_ro.deinit();
+  lea_base.deinit();
+  lea_off.deinit();
+  promoted.deinit();
+  return changed;
+};

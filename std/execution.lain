@@ -210,12 +210,14 @@ let WaitState = func(T: Type) -> Module {
       let p: Mut(Self) = ptr_cast(Mut(Self), raw);
       p.val = v;
       sync::atomic_u64_store(mut_of(p.done), 1, sync::MemOrder::Release as u64);
+      sync::atomic_u64_wake_all(mut_of(p.done));
     };
 
     pub let on_err = func(raw: Mut(u8), _: u64) {
       let p: Mut(Self) = ptr_cast(Mut(Self), raw);
       p.has_err = true;
       sync::atomic_u64_store(mut_of(p.done), 1, sync::MemOrder::Release as u64);
+      sync::atomic_u64_wake_all(mut_of(p.done));
     };
   };
 };
@@ -232,8 +234,13 @@ pub let sync_wait = func(T: Type, s: Mut(S::Self), fallback: T)
     val: fallback
   };
   S::start(s, ptr_cast(Mut(u8), mut_of(st)), WaitState(T)::on_val, WaitState(T)::on_err);
+  let spins: u64 = 0;
   while sync::atomic_u64_load(mut_of(st.done), sync::MemOrder::Acquire as u64) == 0 {
-    thread::sleep_ms(0);
+    if spins < 32 {
+      spins = spins + 1;
+    } else {
+      sync::atomic_u64_wait(mut_of(st.done), 0);
+    }
   };
   return st.val;
 };
@@ -248,7 +255,10 @@ let BulkItem = struct {
 let bulk_trampoline = func(raw: Mut(u8)) -> u64 {
   let item: Mut(BulkItem) = ptr_cast(Mut(BulkItem), raw);
   (item.work)(item.idx, item.user_ctx);
-  let _: u64 = sync::atomic_u64_add(item.rem, 0 - 1, sync::MemOrder::Release as u64);
+  let prev: u64 = sync::atomic_u64_add(item.rem, 0 - 1, sync::MemOrder::AcqRel as u64);
+  if prev == 1 {
+    sync::atomic_u64_wake_all(item.rem);
+  }
   return 0;
 };
 
@@ -274,7 +284,7 @@ pub let bulk = func(sched: Mut(Sc::Self), n: u64, user_ctx: Mut(u8), work: Fn((u
       batch = 64;
     }
     sync::atomic_u64_store(mut_of(rem), batch, sync::MemOrder::Release as u64);
-    for i in 0..batch {
+    for i in 0..(batch - 1) {
       items[i].idx = base + i;
       items[i].user_ctx = user_ctx;
       items[i].work = work;
@@ -282,11 +292,20 @@ pub let bulk = func(sched: Mut(Sc::Self), n: u64, user_ctx: Mut(u8), work: Fn((u
       let ok: bool = Sc::schedule(sched, bulk_trampoline, ptr_cast(Mut(u8), mut_of(items[i])));
       if ok == false {
         work(base + i, user_ctx);
-        let _: u64 = sync::atomic_u64_add(mut_of(rem), 0 - 1, sync::MemOrder::Release as u64);
+        let _: u64 = sync::atomic_u64_add(mut_of(rem), 0 - 1, sync::MemOrder::AcqRel as u64);
       }
     };
-    while sync::atomic_u64_load(mut_of(rem), sync::MemOrder::Acquire as u64) > 0 {
-      thread::sleep_ms(0);
+    work(base + (batch - 1), user_ctx);
+    let _: u64 = sync::atomic_u64_add(mut_of(rem), 0 - 1, sync::MemOrder::AcqRel as u64);
+    let spins: u64 = 0;
+    let cur: u64 = sync::atomic_u64_load(mut_of(rem), sync::MemOrder::Acquire as u64);
+    while cur > 0 {
+      if spins < 32 {
+        spins = spins + 1;
+      } else {
+        sync::atomic_u64_wait(mut_of(rem), cur);
+      }
+      cur = sync::atomic_u64_load(mut_of(rem), sync::MemOrder::Acquire as u64);
     };
     base = base + batch;
   };

@@ -1,8 +1,97 @@
 let cli = import("std::cli");
-let v3 = import("tools/build/next_v3");
+use cli::{ cli_env };
+let os = import("std::os");
+let fs = import("std::fs");
+let log = import("std::log");
+let cc = import("std::build::cc");
+use import("std::path")::{ Path, PathBuf, exe_path };
+use import("std::mem")::{ OomErr };
+
+let build_exe = func(name: Slice(u8)) !{ OomErr } -> PathBuf::Self {
+  return exe_path(Path::new("build"), name)!;
+};
+
+let run_stage = func(stage: Slice(u8), compiler: Path::Self, out_c: Path::Self) -> bool {
+  let cs: Slice(u8) = compiler.as_bytes();
+  let os_c: Slice(u8) = out_c.as_bytes();
+  log.info("build", f"building {stage} via {cs}");
+  return handle os.exec_or_err(f"{cs} src/driver/cli.lain --opt --out {os_c}") with {
+    return(_) => true,
+    fail(code) => {
+      log.fail("build/compile", f"exit={code}");
+      false
+    },
+  };
+};
+
+let emit_lir = func(compiler: Path::Self, out_lir: Path::Self) -> bool {
+  let cs: Slice(u8) = compiler.as_bytes();
+  let ol: Slice(u8) = out_lir.as_bytes();
+  log.info("build", f"emitting {ol} via {cs}");
+  return handle os.exec_or_err(f"{cs} src/driver/cli.lain --target lainvm --opt --emit-lir {ol}") with {
+    return(_) => true,
+    fail(code) => {
+      log.fail("build/lir", f"exit={code}");
+      false
+    },
+  };
+};
+
+let run = func(lir: bool, verify: bool) !{ OomErr } -> i64 {
+  let host_buf: PathBuf::Self = build_exe("lainc")!;
+  let host: Path::Self = host_buf.as_path();
+  if fs.exists_path(host) == false {
+    log.fail("build", "build/lainc not found; cold-start via bootstrap/lainvm.c + bootstrap/lainc.lir first");
+    return 1;
+  }
+
+  let stage2_c: Path::Self = Path::new("build/stage2.c");
+  if run_stage("stage2", host, stage2_c) == false { return 1; }
+
+  let s2_buf: PathBuf::Self = build_exe("lainc_stage2")!;
+  let s2: Path::Self = s2_buf.as_path();
+  if cc.compile_c99(stage2_c, s2) != 0 { return 1; }
+
+  if verify {
+    let stage3_c: Path::Self = Path::new("build/stage3.c");
+    if run_stage("stage3", s2, stage3_c) == false { return 1; }
+    if fs.same_content(stage2_c, stage3_c) == false {
+      log.fail("build/verify", "stage2.c != stage3.c");
+      return 1;
+    }
+    log.info("build", "fixed point OK (stage2.c == stage3.c)");
+  }
+
+  if lir {
+    if emit_lir(s2, Path::new("bootstrap/lainc.lir")) == false { return 1; }
+  }
+
+  log.info("build", "DONE");
+  return 0;
+};
+
+let Args = struct {
+  lir: bool,
+  verify: bool,
+};
 
 @root
 let main = func() -> i64 {
-  let bootstrap = cli.has_flag("--bootstrap");
-  return v3.run(bootstrap);
+  return @{ cli_env: cli::CliEnv::host() } {
+    let def_args: Args = Args { lir: false, verify: false };
+    let parsed_ok: bool = false;
+    let res: i64 = 0;
+    let args: Args = handle cli::parse(def_args) with {
+      return(a) => { parsed_ok = true; a },
+      help() => { res = 0; def_args },
+      bad_arg(flag, reason) => {
+        log.fail("cli", reason);
+        res = 2;
+        def_args
+      },
+      oom(_) => { res = 1; def_args },
+    };
+    if parsed_ok == false { return res; }
+    handle run(args.lir, args.verify) with { return(v) => v, oom(_) => 1 }
+  };
 };

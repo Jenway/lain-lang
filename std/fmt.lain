@@ -1,140 +1,232 @@
-let io = import("std::io");
-let mem = import("std::mem");
+use import("std::mem")::{ Allocator, temp_allocator, copy_bytes };
+pub use import("std::io")::{ Writer };
 
 pub let Cursor = struct {
-  base: Mut(u8),
-  p: Mut(u8),
-  left: u64,
+  ptr: Mut(u8),
+  len: u64,
+  cap: u64,
+  alloc: Allocator::Self,
 };
 
-pub let capacity = func() -> u64 { return 1024; };
-let chunks = func() -> u64 { return 16; };
-
-let pool_words = func() -> u64 { return 2049; };
-let data_off = func() -> u64 { return 8; };
-
-let PoolStore = struct {
-  words: Array(u64, 2049),
-};
-
-let pool_store: PoolStore = PoolStore { };
-
-let pool_addr = func() -> u64 { return ptr_of(pool_store); };
-
-let slots = func() -> MutSlice(u64) {
-  let base: Mut(u64) = ptr_cast(Mut(u64), pool_addr());
-  return make_slice(MutSlice(u64), base, pool_words());
-};
-
-let bytes = func() -> Mut(u8) {
-  return ptr_cast(Mut(u8), pool_addr());
-};
-
-let put_byte = func(c: Cursor, b: u8) -> Cursor {
-  if c.left == 0 {
-    mem.trap_abort(capacity());
+let cursor_grow = func(c: Mut(Cursor), need: u64) -> bool {
+  let cur: Cursor = deref(c);
+  let want: u64 = cur.len + need;
+  if want <= cur.cap { return true; }
+  let ncap: u64 = if cur.cap == 0 { 128 } else { cur.cap * 2 };
+  while ncap < want { ncap = ncap * 2; };
+  let raw: u64 = Allocator::try_alloc(cur.alloc, ncap);
+  if raw == 0 { return false; }
+  let np: Mut(u8) = ptr_cast(Mut(u8), raw);
+  if (cur.len > 0) and (is_null(cur.ptr) == false) {
+    copy_bytes(np, ptr_cast(Ref(u8), cur.ptr), cur.len);
+    let _f = Allocator::free(cur.alloc, cur.ptr as u64);
   }
-  let q: Mut(u8) = c.p;
-  deref(q) = b;
-  return Cursor { base: c.base, p: q + 1, left: c.left - 1 };
+  deref(c) = Cursor { ptr: np, len: cur.len, cap: ncap, alloc: cur.alloc };
+  return true;
 };
 
-let str_at = func(c: Cursor, s: Slice(u8), i: u64) -> Cursor {
-  if i >= s.len { return c; }
-  return str_at(put_byte(c, s[i]), s, i + 1);
+pub let CursorWriter: Writer = module {
+  pub let Self = Cursor;
+  pub let write_bytes = func(c: Mut(Cursor), s: Slice(u8)) {
+    if s.len == 0 { return; }
+    if cursor_grow(c, s.len) == false { return; }
+    let cur: Cursor = deref(c);
+    copy_bytes(cur.ptr + cur.len, s.ptr, s.len);
+    deref(c) = Cursor { ptr: cur.ptr, len: cur.len + s.len, cap: cur.cap, alloc: cur.alloc };
+  };
 };
 
-pub let write_str = func(c: Cursor, s: Slice(u8)) -> Cursor {
-  return str_at(c, s, 0);
-};
-
-pub let write_u64 = func(c: Cursor, v: u64) -> Cursor {
-  if v >= 10 {
-    let head: Cursor = write_u64(c, v / 10);
-    return put_byte(head, (48 + (v % 10)) as u8);
+let format_u64 = func(out: Mut(W), v: u64) ?{ W: Type, w: Writer } {
+  let buf: Array(u8, 32) = [0; 32];
+  let i: u64 = 32;
+  let n: u64 = v;
+  if n == 0 {
+    i = 31;
+    buf[31] = 48;
+  } else {
+    while n > 0 {
+      i = i - 1;
+      buf[i] = (48 + (n % 10)) as u8;
+      n = n / 10;
+    };
   }
-  return put_byte(c, (48 + v) as u8);
+  w.write_bytes(out, make_slice(Slice(u8), ref_of(buf[i]), 32 - i));
 };
 
-pub let write_i64 = func(c: Cursor, v: i64) -> Cursor {
+let format_i64 = func(out: Mut(W), v: i64) ?{ W: Type, w: Writer } {
   if v < 0 {
-    let head: Cursor = put_byte(c, 45);
-    let uv: u64 = v as u64;
-    return write_u64(head, 0 - uv);
+    w.write_bytes(out, "-");
+    format_u64(out, 0 - (v as u64)) ?{ W: W, w: w };
+    return;
   }
-  return write_u64(c, v as u64);
+  format_u64(out, v as u64) ?{ W: W, w: w };
 };
 
-pub let write_bool = func(c: Cursor, v: bool) -> Cursor {
-  if v { return write_str(c, "true"); }
-  return write_str(c, "false");
+let format_bool = func(out: Mut(W), v: bool) ?{ W: Type, w: Writer } {
+  if v { w.write_bytes(out, "true"); return; }
+  w.write_bytes(out, "false");
 };
 
-pub let fmt_begin = func() -> Cursor {
-  let s: MutSlice(u64) = slots();
-  let idx: u64 = s[0];
-  s[0] = (idx + 1) % chunks();
-  let base: Mut(u8) = bytes() + data_off() + idx * capacity();
-  return Cursor { base: base, p: base, left: capacity() };
+pub let fmt_begin = func() @{ temp_allocator } -> Cursor {
+  let alloc: Allocator::Self = temp_allocator;
+  let raw: u64 = Allocator::try_alloc(alloc, 128);
+  return Cursor {
+    ptr: ptr_cast(Mut(u8), raw),
+    len: 0,
+    cap: if raw != 0 { 128 } else { 0 },
+    alloc: alloc,
+  };
 };
 
 pub let fmt_done = func(c: Cursor) -> Slice(u8) {
-  return make_slice(Slice(u8), c.base, capacity() - c.left);
+  if (c.len == 0) or is_null(c.ptr) { return ""; }
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), c.ptr), c.len);
 };
 
 pub let Formattable = sig {
   pub let Self: Type;
-  pub let write: Fn((Cursor, Self) -> Cursor);
+  pub let fmt_write: Fn((Mut(Cursor), Self) -> ());
 };
 
-pub let fmt_val = func(c: Cursor, v: T) ?{ T: Type, f: Formattable } -> Cursor {
-  return f.write(c, v);
+pub let write = func(out: Mut(W), val: T) ?{ W: Type, T: Type, w: Writer, f: Formattable } {
+  f.fmt_write(out, val) ?{ W: W, w: w };
 };
 
-pub let FmtI64: Formattable = module {
-  pub let Self = i64;
-  pub let write = func(c: Cursor, v: i64) -> Cursor { return write_i64(c, v); };
+pub let FmtU8: Formattable = module {
+  pub let Self = u8;
+  pub let fmt_write = func(out: Mut(W), v: u8) ?{ W: Type, w: Writer } { format_u64(out, v as u64) ?{ W: W, w: w }; };
 };
 
-pub let FmtU64: Formattable = module {
-  pub let Self = u64;
-  pub let write = func(c: Cursor, v: u64) -> Cursor { return write_u64(c, v); };
+pub let FmtU16: Formattable = module {
+  pub let Self = u16;
+  pub let fmt_write = func(out: Mut(W), v: u16) ?{ W: Type, w: Writer } { format_u64(out, v as u64) ?{ W: W, w: w }; };
 };
 
 pub let FmtU32: Formattable = module {
   pub let Self = u32;
-  pub let write = func(c: Cursor, v: u32) -> Cursor { return write_u64(c, v as u64); };
+  pub let fmt_write = func(out: Mut(W), v: u32) ?{ W: Type, w: Writer } { format_u64(out, v as u64) ?{ W: W, w: w }; };
+};
+
+pub let FmtU64: Formattable = module {
+  pub let Self = u64;
+  pub let fmt_write = func(out: Mut(W), v: u64) ?{ W: Type, w: Writer } { format_u64(out, v) ?{ W: W, w: w }; };
+};
+
+pub let FmtI8: Formattable = module {
+  pub let Self = i8;
+  pub let fmt_write = func(out: Mut(W), v: i8) ?{ W: Type, w: Writer } { format_i64(out, v as i64) ?{ W: W, w: w }; };
+};
+
+pub let FmtI16: Formattable = module {
+  pub let Self = i16;
+  pub let fmt_write = func(out: Mut(W), v: i16) ?{ W: Type, w: Writer } { format_i64(out, v as i64) ?{ W: W, w: w }; };
 };
 
 pub let FmtI32: Formattable = module {
   pub let Self = i32;
-  pub let write = func(c: Cursor, v: i32) -> Cursor { return write_i64(c, v as i64); };
+  pub let fmt_write = func(out: Mut(W), v: i32) ?{ W: Type, w: Writer } { format_i64(out, v as i64) ?{ W: W, w: w }; };
+};
+
+pub let FmtI64: Formattable = module {
+  pub let Self = i64;
+  pub let fmt_write = func(out: Mut(W), v: i64) ?{ W: Type, w: Writer } { format_i64(out, v) ?{ W: W, w: w }; };
 };
 
 pub let FmtBool: Formattable = module {
   pub let Self = bool;
-  pub let write = func(c: Cursor, v: bool) -> Cursor { return write_bool(c, v); };
+  pub let fmt_write = func(out: Mut(W), v: bool) ?{ W: Type, w: Writer } { format_bool(out, v) ?{ W: W, w: w }; };
 };
 
 pub let FmtStr: Formattable = module {
   pub let Self = Slice(u8);
-  pub let write = func(c: Cursor, s: Slice(u8)) -> Cursor { return write_str(c, s); };
+  pub let fmt_write = func(out: Mut(W), v: Slice(u8)) ?{ W: Type, w: Writer } { if v.len > 0 { w.write_bytes(out, v); } };
 };
 
-pub let f_step = func(head: Slice(u8), v: T, tail: Slice(u8)) ?{ T: Type, w: Formattable } -> Slice(u8) {
-  let c0: Cursor = write_str(fmt_begin(), head);
-  let c1: Cursor = w.write(c0, v);
-  return fmt_done(write_str(c1, tail));
+pub let FmtCStr: Formattable = module {
+  pub let Self = Ref(u8);
+  pub let fmt_write = func(out: Mut(W), v: Ref(u8)) ?{ W: Type, w: Writer } {
+    if is_null(v) { return; }
+    let n: u64 = 0;
+    while deref(v + n) != 0 { n = n + 1; };
+    if n > 0 { w.write_bytes(out, make_slice(Slice(u8), v, n)); }
+  };
 };
 
-pub let emit = func(c: Cursor) -> u64 {
-  return io.write_str(fmt_done(c));
+pub let f = macro(lit: Syntax) -> Syntax {
+  let raw: Slice(u8) = syn_text(lit);
+  let m_begin: Syntax = syn_mod_ident("fmt_begin");
+  let m_write: Syntax = syn_mod_ident("write");
+  let m_done: Syntax = syn_mod_ident("fmt_done");
+  let out: Syntax = quote { let _fc = $m_begin(); };
+  let n: u64 = if raw.len >= 2 { raw.len - 1 } else { 0 };
+  let j: u64 = 1;
+  let lit_start: u64 = 1;
+  while j < n {
+    let b: u8 = raw[j];
+    if b == 92 {
+      j = j + 2;
+    } else if b == 123 {
+      if ((j + 1) < n) and (raw[j + 1] == 123) {
+        if j > lit_start {
+          let s0: Syntax = syn_raw_str_lit(make_slice(Slice(u8), raw.ptr + lit_start, j - lit_start));
+          out = syn_concat(out, quote { $m_write(mut_of(_fc), $s0); });
+        }
+        let lb: Syntax = syn_raw_str_lit("{");
+        out = syn_concat(out, quote { $m_write(mut_of(_fc), $lb); });
+        j = j + 2;
+        lit_start = j;
+      } else {
+        if j > lit_start {
+          let s1: Syntax = syn_raw_str_lit(make_slice(Slice(u8), raw.ptr + lit_start, j - lit_start));
+          out = syn_concat(out, quote { $m_write(mut_of(_fc), $s1); });
+        }
+        let e_start: u64 = j + 1;
+        let k: u64 = e_start;
+        let depth: u64 = 1;
+        let in_s: bool = false;
+        while (k < n) and (depth > 0) {
+          let c: u8 = raw[k];
+          if in_s {
+            if c == 92 { k = k + 2; }
+            else if c == 34 { in_s = false; k = k + 1; }
+            else { k = k + 1; }
+          } else if c == 34 {
+            in_s = true; k = k + 1;
+          } else if c == 123 {
+            depth = depth + 1; k = k + 1;
+          } else if c == 125 {
+            depth = depth - 1; k = k + 1;
+          } else {
+            k = k + 1;
+          }
+        };
+        let expr_s: Syntax = syn_parse(make_slice(Slice(u8), raw.ptr + e_start, (k - 1) - e_start));
+        out = syn_concat(out, quote { $m_write(mut_of(_fc), ($expr_s)); });
+        j = k;
+        lit_start = k;
+      }
+    } else if b == 125 {
+      if ((j + 1) < n) and (raw[j + 1] == 125) {
+        if j > lit_start {
+          let s2: Syntax = syn_raw_str_lit(make_slice(Slice(u8), raw.ptr + lit_start, j - lit_start));
+          out = syn_concat(out, quote { $m_write(mut_of(_fc), $s2); });
+        }
+        let rb: Syntax = syn_raw_str_lit("}");
+        out = syn_concat(out, quote { $m_write(mut_of(_fc), $rb); });
+        j = j + 2;
+        lit_start = j;
+      } else {
+        j = j + 1;
+      }
+    } else {
+      j = j + 1;
+    }
+  };
+  if n > lit_start {
+    let s3: Syntax = syn_raw_str_lit(make_slice(Slice(u8), raw.ptr + lit_start, n - lit_start));
+    out = syn_concat(out, quote { $m_write(mut_of(_fc), $s3); });
+  }
+  let tail: Syntax = quote { $m_done(_fc) };
+  let body: Syntax = syn_concat(out, tail);
+  return quote { { $body } };
 };
-
-pub let emit_line = func(c: Cursor) -> u64 {
-  return io.write_str(fmt_done(c)) + io.newline();
-};
-
-pub let print = func(s: Slice(u8)) -> u64 { return io.write_str(s); };
-
-pub let println = func(s: Slice(u8)) -> u64 { return io.write_str(s) + io.newline(); };

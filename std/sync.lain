@@ -1,3 +1,5 @@
+let thread = import("std::thread");
+
 extern atomic_fence(o: u64) = lain_atomic_fence;
 extern atomic_load(p: Mut(u64), o: u64) -> u64 = lain_atomic_load;
 extern atomic_store(p: Mut(u64), v: u64, o: u64) = lain_atomic_store;
@@ -45,6 +47,37 @@ pub let atomic_u64_cas = func(a: Mut(AtomicU64), expected: u64, desired: u64, or
   let word: Mut(u64) = ptr_cast(Mut(u64), a);
   return atomic_cas(word, expected, desired, order);
 };
+
+comptime if is_vm() {
+  @extern(abi = "lainvm", link = "lain_vm_atomic_wait")
+  let vm_atomic_wait = func(p: Mut(u8), expected: u64) -> u64;
+
+  @extern(abi = "lainvm", link = "lain_vm_atomic_wake_all")
+  let vm_atomic_wake_all = func(p: Mut(u8)) -> u64;
+
+  pub let atomic_u64_wait = func(a: Mut(AtomicU64), expected: u64) {
+    let _: u64 = vm_atomic_wait(ptr_cast(Mut(u8), a), expected);
+  };
+
+  pub let atomic_u64_wake_all = func(a: Mut(AtomicU64)) {
+    let _: u64 = vm_atomic_wake_all(ptr_cast(Mut(u8), a));
+  };
+} else {
+  pub let atomic_u64_wait = func(a: Mut(AtomicU64), expected: u64) {
+    let spins: u64 = 0;
+    while atomic_u64_load(a, MemOrder::Acquire as u64) == expected {
+      if spins < 16 {
+        let _: u64 = thread::sleep_ms(0);
+        spins = spins + 1;
+      } else {
+        let _: u64 = thread::sleep_ms(1);
+      }
+    };
+  };
+
+  pub let atomic_u64_wake_all = func(_a: Mut(AtomicU64)) {
+  };
+}
 
 pub let AtomicU64Mod = module {
   pub let Self = AtomicU64;
@@ -94,4 +127,90 @@ pub let SpinLockMod = module {
   pub let new = func() -> SpinLock { return spin_new(); };
   pub let lock = func(l: Mut(SpinLock)) -> u64 { return spin_lock(l); };
   pub let unlock = func(l: Mut(SpinLock)) -> u64 { return spin_unlock(l); };
+};
+
+pub let CounterPolicy = sig {
+  pub let Self: Type;
+  pub let make: Fn((u64) -> Self);
+  pub let inc: Fn((Mut(Self)) -> u64);
+  pub let dec: Fn((Mut(Self)) -> u64);
+  pub let load: Fn((Ref(Self)) -> u64);
+};
+
+pub let LocalCounter: CounterPolicy = module {
+  pub let Self = struct { n: u64 };
+  pub let make = func(v: u64) -> Self { return Self { n: v }; };
+  pub let inc = func(c: Mut(Self)) -> u64 { c.n = c.n + 1; return c.n; };
+  pub let dec = func(c: Mut(Self)) -> u64 { c.n = c.n - 1; return c.n; };
+  pub let load = func(c: Ref(Self)) -> u64 { return c.n; };
+};
+
+pub let AtomicCounter: CounterPolicy = module {
+  pub let Self = AtomicU64;
+  pub let make = func(v: u64) -> Self { return AtomicU64 { val: v }; };
+  pub let inc = func(c: Mut(Self)) -> u64 { return atomic_u64_add(c, 1, MemOrder.Relaxed as u64) + 1; };
+  pub let dec = func(c: Mut(Self)) -> u64 { return atomic_u64_add(c, 0 - 1, MemOrder.AcqRel as u64) - 1; };
+  pub let load = func(c: Ref(Self)) -> u64 { return atomic_load(ptr_cast(Mut(u64), c), MemOrder.Acquire as u64); };
+};
+
+pub let RcBase = func(T: Type, C: Type, is_atomic: Type, WeakCap: Type) -> Module {
+  let mem = import("std::mem");
+  return module {
+    pub let Inner = struct { strong: C, weak: u64, val: T };
+    pub let Self = struct { ptr: Mut(Inner) };
+
+    pub let new = func(v: T) @{ allocator: mem::allocator } !{ mem::OomErr } -> Self {
+      let raw: u64 = mem::Allocator::alloc(allocator, size_of(Inner))!;
+      let p: Mut(Inner) = ptr_cast(Mut(Inner), raw);
+      let sw: Mut(u64) = ptr_cast(Mut(u64), p);
+      deref(sw) = 1;
+      deref(p).weak = if size_of(WeakCap) > 0 { 1 } else { 0 };
+      deref(p).val = reloc(v);
+      return Self { ptr: p };
+    };
+
+    pub let clone = func(r: Ref(Self)) -> Self {
+      let sw: Mut(u64) = ptr_cast(Mut(u64), r.ptr);
+      if size_of(is_atomic) > 0 {
+        let _n = atomic_add(sw, 1, MemOrder.Relaxed as u64);
+      } else {
+        deref(sw) = deref(sw) + 1;
+      }
+      return Self { ptr: r.ptr };
+    };
+
+    pub let get = func(r: Ref(Self)) -> Ref(T) {
+      return ref_of(deref(r.ptr).val);
+    };
+
+    pub let strong_count = func(r: Ref(Self)) -> u64 {
+      let sw: Mut(u64) = ptr_cast(Mut(u64), r.ptr);
+      if size_of(is_atomic) > 0 {
+        return atomic_load(sw, MemOrder.Acquire as u64);
+      }
+      return deref(sw);
+    };
+
+    pub let release = func(r: Self) @{ allocator: mem::allocator } {
+      let (p) = unpack(reloc(r));
+      let sw: Mut(u64) = ptr_cast(Mut(u64), p);
+      let is_last: bool = if size_of(is_atomic) > 0 {
+        atomic_add(sw, 0 - 1, MemOrder.AcqRel as u64) == 1
+      } else {
+        deref(sw) = deref(sw) - 1;
+        deref(sw) == 0
+      };
+      if is_last {
+        let _f = mem::Allocator::free(allocator, p as u64);
+      }
+    };
+  };
+};
+
+pub let Rc = func(T: Type) -> Module {
+  return RcBase(T, u64, (), ());
+};
+
+pub let Arc = func(T: Type) -> Module {
+  return RcBase(T, AtomicU64, u8, ());
 };

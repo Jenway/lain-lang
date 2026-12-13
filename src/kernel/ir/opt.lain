@@ -4,26 +4,75 @@ let os = import("std::os");
 let pool = import("std::pool");
 use import("kernel::ir::model")::{ Proc, IrModule };
 use import("kernel::ir::opt::prop")::{ propagate_proc, dce_proc, renumber_proc };
+use import("kernel::ir::opt::mem2reg")::{ mem2reg_proc };
+use import("kernel::ir::opt::axiom")::{ axiom_proc };
+use import("kernel::ir::opt::gvn")::{ gvn_proc };
+use import("kernel::ir::opt::licm")::{ licm_proc };
+use import("kernel::ir::opt::inline")::{ inline_module };
 use import("kernel::ir::opt::reach")::{ prune_unreachable };
 
 pub {
-  let optimize_proc_with_opts = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } {
+  let OptPolicy = struct {
+    rounds: u64,
+    run_mem2reg: bool,
+    run_gvn: bool,
+    run_axiom: bool,
+    run_licm: bool,
+    run_inline: bool,
+    strip_assume: bool
+  };
+
+  let policy_fast = func() -> OptPolicy {
+    return OptPolicy {
+      rounds: 1, run_mem2reg: false, run_gvn: false, run_axiom: false,
+      run_licm: false, run_inline: false, strip_assume: false
+    };
+  };
+
+  let policy_vm = func(strip_assume: bool) -> OptPolicy {
+    return OptPolicy {
+      rounds: 2, run_mem2reg: true, run_gvn: false, run_axiom: true,
+      run_licm: false, run_inline: true, strip_assume: strip_assume
+    };
+  };
+
+  let policy_full = func(strip_assume: bool) -> OptPolicy {
+    return OptPolicy {
+      rounds: 4, run_mem2reg: true, run_gvn: true, run_axiom: true,
+      run_licm: true, run_inline: true, strip_assume: strip_assume
+    };
+  };
+
+  let optimize_proc_with_policy = func(p: Mut(Proc), pol: OptPolicy) !{ OomErr } {
     if p.is_extern { return;
     }
-    for round in (0 as u64)..4 {
-      let c1: u64 = propagate_proc(p);
-      let c2: u64 = dce_proc(p, strip_assume);
-      if (c1 + c2) == 0 { renumber_proc(p);
+    for round in (0 as u64)..pol.rounds {
+      let c0: u64 = 0;
+      let c1: u64 = 0;
+      let c3: u64 = 0;
+      let c4: u64 = 0;
+      if pol.run_mem2reg { c0 = mem2reg_proc(p); }
+      if pol.run_gvn { c1 = gvn_proc(p); }
+      let c2: u64 = propagate_proc(p);
+      if pol.run_axiom { c3 = axiom_proc(p); }
+      if pol.run_licm { c4 = licm_proc(p); }
+      let c5: u64 = dce_proc(p, pol.strip_assume);
+      if (c0 + c1 + c2 + c3 + c4 + c5) == 0 { renumber_proc(p);
         return;
       }
     };
     renumber_proc(p);
   };
 
-  let optimize_proc = func(p: Mut(Proc)) !{ OomErr } { optimize_proc_with_opts(p, false);
+  let optimize_proc_with_opts = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } {
+    optimize_proc_with_policy(p, policy_full(strip_assume));
   };
 
-  let OptCtx = struct { m: Mut(IrModule), n: u64, chunk: u64, strip_assume: bool, ooms: Array(u64, 8) };
+  let optimize_proc = func(p: Mut(Proc)) !{ OomErr } {
+    optimize_proc_with_policy(p, policy_vm(false));
+  };
+
+  let OptCtx = struct { m: Mut(IrModule), n: u64, chunk: u64, pol: OptPolicy, ooms: Array(u64, 8) };
 
   let opt_chunk_work = func(idx: u64, raw: Mut(u8)) {
     let ctx: Mut(OptCtx) = ptr_cast(Mut(OptCtx), raw);
@@ -34,7 +83,7 @@ pub {
     }
     let i: u64 = st;
     while i < en {
-      let rc: u64 = handle optimize_proc_with_opts(m.procs.get_mut(i), ctx.strip_assume) with { return(_) => 0, oom(_) => 1 };
+      let rc: u64 = handle optimize_proc_with_policy(m.procs.get_mut(i), ctx.pol) with { return(_) => 0, oom(_) => 1 };
       if rc == 1 { ctx.ooms[idx] = 1;
         return;
       }
@@ -42,7 +91,7 @@ pub {
     };
   };
 
-  let optimize_procs_with = func(m: Mut(IrModule), strip_assume: bool, sched: Mut(Sc::Self))
+  let optimize_procs_with = func(m: Mut(IrModule), pol: OptPolicy, sched: Mut(Sc::Self))
   ?{ Sc: exec::Scheduler }
   !{ OomErr, Sc::Effects }
   {
@@ -51,7 +100,7 @@ pub {
     }
     let workers: u64 = 8;
     let chunk: u64 = (n + workers - 1) / workers;
-    let ctx: OptCtx = OptCtx { m: m, n: n, chunk: chunk, strip_assume: strip_assume, ooms: [0; 8] };
+    let ctx: OptCtx = OptCtx { m: m, n: n, chunk: chunk, pol: pol, ooms: [0; 8] };
     exec::bulk(sched, workers, ptr_cast(Mut(u8), mut_of(ctx)), opt_chunk_work);
     for k in 0..workers {
       if ctx.ooms[k] != 0 { perform OomErr::oom(0);
@@ -59,48 +108,58 @@ pub {
     };
   };
 
-  comptime if is_portable_c99() {
-    let optimize_procs_impl = func(m: Mut(IrModule), strip_assume: bool) !{ OomErr } {
+  let optimize_procs_impl = func(m: Mut(IrModule), pol: OptPolicy) !{ OomErr } {
+    if m.procs.len() < 128 {
       let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-      optimize_procs_with(m, strip_assume, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
-    };
-    let optimize_procs_on_pool = func(m: Mut(IrModule), strip_assume: bool, _p: Mut(pool::ThreadPool)) !{ OomErr } {
+      optimize_procs_with(m, pol, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    } else {
+      let p: Mut(pool::ThreadPool) = pool::pool_new(os::cpu_count(), 32);
+      let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+      optimize_procs_with(m, pol, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+      pool::pool_shutdown(p);
+    }
+  };
+  let optimize_procs_on_pool = func(m: Mut(IrModule), pol: OptPolicy, p: Mut(pool::ThreadPool)) !{ OomErr } {
+    if m.procs.len() < 128 {
       let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-      optimize_procs_with(m, strip_assume, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
-    };
-  } else {
-    let optimize_procs_impl = func(m: Mut(IrModule), strip_assume: bool) !{ OomErr } {
-      if m.procs.len() < 128 {
-        let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-        optimize_procs_with(m, strip_assume, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
-      } else {
-        let p: Mut(pool::ThreadPool) = pool::pool_new(os::cpu_count(), 32);
-        let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
-        optimize_procs_with(m, strip_assume, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
-        pool::pool_shutdown(p);
-      }
-    };
-    let optimize_procs_on_pool = func(m: Mut(IrModule), strip_assume: bool, p: Mut(pool::ThreadPool)) !{ OomErr } {
-      if m.procs.len() < 128 {
-        let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-        optimize_procs_with(m, strip_assume, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
-      } else {
-        let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
-        optimize_procs_with(m, strip_assume, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
-      }
-    };
-  }
+      optimize_procs_with(m, pol, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    } else {
+      let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+      optimize_procs_with(m, pol, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+    }
+  };
+
+  let optimize_module_with_policy = func(m: Mut(IrModule), entry: Slice(u8), pol: OptPolicy) !{ OomErr } {
+    prune_unreachable(m, entry);
+    optimize_procs_impl(m, pol);
+    if pol.run_inline and (inline_module(m) > 0) {
+      optimize_procs_impl(m, pol);
+      prune_unreachable(m, entry);
+    }
+  };
+
+  let optimize_module_with_policy_pool = func(m: Mut(IrModule), entry: Slice(u8), pol: OptPolicy, p: Mut(pool::ThreadPool)) !{ OomErr } {
+    prune_unreachable(m, entry);
+    optimize_procs_on_pool(m, pol, p);
+    if pol.run_inline and (inline_module(m) > 0) {
+      optimize_procs_on_pool(m, pol, p);
+      prune_unreachable(m, entry);
+    }
+  };
 
   let optimize_module_with_opts = func(m: Mut(IrModule), entry: Slice(u8), strip_assume: bool) !{ OomErr } {
-    prune_unreachable(m, entry);
-    optimize_procs_impl(m, strip_assume);
+    optimize_module_with_policy(m, entry, policy_full(strip_assume));
   };
 
   let optimize_module_with_pool = func(m: Mut(IrModule), entry: Slice(u8), strip_assume: bool, p: Mut(pool::ThreadPool)) !{ OomErr } {
-    prune_unreachable(m, entry);
-    optimize_procs_on_pool(m, strip_assume, p);
+    optimize_module_with_policy_pool(m, entry, policy_full(strip_assume), p);
   };
 
-  let optimize_module = func(m: Mut(IrModule)) !{ OomErr } { optimize_module_with_opts(m, "", false);
+  let optimize_module_fast = func(m: Mut(IrModule)) !{ OomErr } {
+    optimize_module_with_policy(m, "", policy_fast());
+  };
+
+  let optimize_module = func(m: Mut(IrModule)) !{ OomErr } {
+    optimize_module_with_policy(m, "", policy_vm(false));
   };
 };

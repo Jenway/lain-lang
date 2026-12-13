@@ -1,78 +1,103 @@
-let option = import("std::option");
 let os = import("std::os");
 let str = import("std::str");
 let io = import("std::io");
 let bytes = import("std::bytes");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ Allocator, OomErr, temp_allocator };
 use import("std::path")::{ Path };
 use str::{ StringView };
-use option::{ Option };
-
-pub let OptSlice = option.Option(Slice(u8));
-
-let empty = func() -> Slice(u8) {
-  return make_slice(Slice(u8), null_ref(Ref(u8)), 0);
-};
-
-pub let count = func() -> u64 {
-  return os.argc();
-};
-
-pub let arg = func(i: u64) -> OptSlice.Opt {
-  if i >= os.argc() {
-    return OptSlice.Opt.None { };
-  }
-  let n: u64 = os.argv_len(i);
-  let cap: u64 = n + 1;
-  let raw: u64 = os.alloc_bytes(cap);
-  if raw == 0 {
-    return OptSlice.Opt.None { };
-  }
-  let dst: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), raw), cap);
-  let got: u64 = os.argv_copy(i, dst);
-  return OptSlice.Opt.Some { make_slice(Slice(u8), ptr_cast(Ref(u8), raw), got) };
-};
-
-let release = func(s: Slice(u8)) -> () {
-  os.free_bytes(s.ptr as u64);
-};
-
-let flag_at = func(i: u64, flag: Slice(u8)) -> bool {
-  let a: OptSlice.Opt = arg(i);
-  if OptSlice.is_none(a) {
-    return false;
-  }
-  let s: Slice(u8) = OptSlice.unwrap_or(a, empty());
-  let same: bool = str.eq(s, flag);
-  release(s);
-  return same;
-};
-
-let plain_at = func(i: u64) -> bool {
-  let a: OptSlice.Opt = arg(i);
-  if OptSlice.is_none(a) {
-    return false;
-  }
-  let s: Slice(u8) = OptSlice.unwrap_or(a, empty());
-  let plain: bool = if s.len == 0 { false } else { s[0] != 45 };
-  release(s);
-  return plain;
-};
-
-pub let has_flag = func(flag: Slice(u8)) -> bool {
-  let n: u64 = os.argc();
-  let i: u64 = 0;
-  let found: bool = false;
-  while (i < n) and (found == false) {
-    if flag_at(i, flag) { found = true; }
-    i = i + 1;
-  };
-  let hit: bool = found;
-  return hit;
-};
+use import("std::option")::{ Option };
 
 pub let ParseErr = effect {
-  op help() -> u64;
-  op bad_arg(flag: StringView::Self, reason: StringView::Self) -> u64;
+  op help() -> Never;
+  op bad_arg(arg: Slice(u8), reason: Slice(u8)) -> Never;
+};
+
+let copy_host_arg = func(idx: u64, al: Allocator::Self) -> Slice(u8) {
+  let n: u64 = os.argv_len(idx);
+  let raw: u64 = Allocator::try_alloc(al, n + 1);
+  if raw == 0 { return ""; }
+  let dst: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), raw), n + 1);
+  let got: u64 = os.argv_copy(idx, dst);
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), raw), got);
+};
+
+pub let CliEnv = module {
+  pub let Self = struct {
+    prog: Slice(u8),
+    args: Slice(Slice(u8)),
+  };
+
+  pub let empty = func() -> Self {
+    return Self { prog: "", args: make_slice(Slice(Slice(u8)), null_ref(Ref(Slice(u8))), 0) };
+  };
+
+  pub let from_args = func(args: Slice(Slice(u8))) -> Self {
+    return Self { prog: "app", args: args };
+  };
+
+  pub let host = func() @{ temp_allocator } -> Self {
+    let argc: u64 = os.argc();
+    if argc == 0 { return empty(); }
+    let alloc: Allocator::Self = temp_allocator;
+    let prog: Slice(u8) = copy_host_arg(0, alloc);
+    let ac: u64 = argc - 1;
+    if ac == 0 {
+      return Self { prog: prog, args: make_slice(Slice(Slice(u8)), null_ref(Ref(Slice(u8))), 0) };
+    }
+    let arr_raw: u64 = Allocator::try_alloc(alloc, ac * 16);
+    if arr_raw == 0 { return Self { prog: prog, args: make_slice(Slice(Slice(u8)), null_ref(Ref(Slice(u8))), 0) }; }
+    let arr: MutSlice(Slice(u8)) = make_slice(MutSlice(Slice(u8)), ptr_cast(Mut(Slice(u8)), arr_raw), ac);
+    for i in 0..ac {
+      arr[i] = copy_host_arg(i + 1, alloc);
+    };
+    return Self { prog: prog, args: make_slice(Slice(Slice(u8)), ptr_cast(Ref(Slice(u8)), arr_raw), ac) };
+  };
+};
+
+pub context cli_env: CliEnv::Self = CliEnv::empty();
+
+pub let prog_name = func() @{ cli_env } -> Slice(u8) {
+  return if cli_env.prog.len > 0 { cli_env.prog } else { "app" };
+};
+
+pub let args = func() @{ cli_env } -> Slice(Slice(u8)) {
+  return cli_env.args;
+};
+
+pub let has = func(flag: Slice(u8)) @{ cli_env } -> bool {
+  let av: Slice(Slice(u8)) = cli_env.args;
+  for i in 0..av.len {
+    if str.eq(av[i], flag) { return true; }
+  };
+  return false;
+};
+
+pub let opt = func(flag: Slice(u8)) @{ cli_env } -> Option(Slice(u8)) {
+  let av: Slice(Slice(u8)) = cli_env.args;
+  let i: u64 = 0;
+  while (i + 1) < av.len {
+    if str.eq(av[i], flag) { return Option(Slice(u8))::some(av[i + 1]); }
+    i = i + 1;
+  };
+  return Option(Slice(u8))::none();
+};
+
+pub let ExitCode = enum {
+  Ok,
+  Code(u8),
+};
+
+pub let ok = func() -> ExitCode { return ExitCode.Ok { }; };
+pub let err = func(code: u8) -> ExitCode { return ExitCode.Code(code); };
+
+pub let host_exit = func(code: ExitCode) {
+  match code {
+    Ok => {},
+    Code(n) => {
+      if n != (0 as u8) { os.exit(n as i64); }
+    },
+  };
 };
 
 pub let CliValue = sig {
@@ -82,19 +107,57 @@ pub let CliValue = sig {
   pub let parse: Fn((Slice(u8), Mut(Self)) -> bool);
 };
 
+let parse_signed = func(s: Slice(u8), min_v: i64, max_v: i64) -> Option(i64) {
+  let parsed: Option(i64) = str::parse_i64(s);
+  return match parsed {
+    Some(v) => if (v < min_v) or (v > max_v) { Option(i64)::none() } else { Option(i64)::some(v) },
+    None => Option(i64)::none(),
+  };
+};
+
 pub let CliU64: CliValue = module {
   pub let Self = u64;
   pub let is_flag = func() -> bool { return false; };
   pub let type_name = func() -> Slice(u8) { return "u64"; };
   pub let parse = func(s: Slice(u8), out: Mut(u64)) -> bool {
-    let parsed: Option(i64) = str::parse_i64(s);
-    return match parsed {
-      Some(v) => {
-        if v < 0 { false } else {
-          deref(out) = v as u64;
-          true
-        }
-      },
+    return match str::parse_i64(s) {
+      Some(v) => if v < 0 { false } else { deref(out) = v as u64; true },
+      None => false,
+    };
+  };
+};
+
+pub let CliU32: CliValue = module {
+  pub let Self = u32;
+  pub let is_flag = func() -> bool { return false; };
+  pub let type_name = func() -> Slice(u8) { return "u32"; };
+  pub let parse = func(s: Slice(u8), out: Mut(u32)) -> bool {
+    return match parse_signed(s, 0, 4294967295) {
+      Some(v) => { deref(out) = v as u32; true },
+      None => false,
+    };
+  };
+};
+
+pub let CliU16: CliValue = module {
+  pub let Self = u16;
+  pub let is_flag = func() -> bool { return false; };
+  pub let type_name = func() -> Slice(u8) { return "u16"; };
+  pub let parse = func(s: Slice(u8), out: Mut(u16)) -> bool {
+    return match parse_signed(s, 0, 65535) {
+      Some(v) => { deref(out) = v as u16; true },
+      None => false,
+    };
+  };
+};
+
+pub let CliU8: CliValue = module {
+  pub let Self = u8;
+  pub let is_flag = func() -> bool { return false; };
+  pub let type_name = func() -> Slice(u8) { return "u8"; };
+  pub let parse = func(s: Slice(u8), out: Mut(u8)) -> bool {
+    return match parse_signed(s, 0, 255) {
+      Some(v) => { deref(out) = v as u8; true },
       None => false,
     };
   };
@@ -105,12 +168,20 @@ pub let CliI64: CliValue = module {
   pub let is_flag = func() -> bool { return false; };
   pub let type_name = func() -> Slice(u8) { return "i64"; };
   pub let parse = func(s: Slice(u8), out: Mut(i64)) -> bool {
-    let parsed: Option(i64) = str::parse_i64(s);
-    return match parsed {
-      Some(v) => {
-        deref(out) = v;
-        true
-      },
+    return match str::parse_i64(s) {
+      Some(v) => { deref(out) = v; true },
+      None => false,
+    };
+  };
+};
+
+pub let CliI32: CliValue = module {
+  pub let Self = i32;
+  pub let is_flag = func() -> bool { return false; };
+  pub let type_name = func() -> Slice(u8) { return "i32"; };
+  pub let parse = func(s: Slice(u8), out: Mut(i32)) -> bool {
+    return match parse_signed(s, -2147483648, 2147483647) {
+      Some(v) => { deref(out) = v as i32; true },
       None => false,
     };
   };
@@ -121,12 +192,9 @@ pub let CliBool: CliValue = module {
   pub let is_flag = func() -> bool { return true; };
   pub let type_name = func() -> Slice(u8) { return "bool"; };
   pub let parse = func(s: Slice(u8), out: Mut(bool)) -> bool {
-    if str::eq(s, "false") or str::eq(s, "0") {
-      deref(out) = false;
-      return true;
-    }
-    deref(out) = true;
-    return true;
+    if str::eq(s, "true") or str::eq(s, "1") { deref(out) = true; return true; }
+    if str::eq(s, "false") or str::eq(s, "0") { deref(out) = false; return true; }
+    return false;
   };
 };
 
@@ -161,103 +229,87 @@ pub let CliSlice: CliValue = module {
 };
 
 use CliU64;
+use CliU32;
+use CliU16;
+use CliU8;
 use CliI64;
+use CliI32;
 use CliBool;
 use CliStrView;
 use CliPath;
 use CliSlice;
 
-let flag_matches_field = func(arg_s: Slice(u8), field_name: Slice(u8)) -> bool {
-  if arg_s.len != (field_name.len + 2) { return false; }
-  if (arg_s[0] != 45) or (arg_s[1] != 45) { return false; }
+let flag_name_eq = func(arg_part: Slice(u8), field_name: Slice(u8)) -> bool {
+  if arg_part.len != field_name.len { return false; }
   for i in 0..field_name.len {
     let fc: u8 = if field_name[i] == 95 { 45 } else { field_name[i] };
-    if arg_s[i + 2] != fc { return false; }
+    if arg_part[i] != fc { return false; }
   };
   return true;
 };
 
-let eq_flag_matches_field = func(arg_s: Slice(u8), field_name: Slice(u8)) -> bool {
-  if arg_s.len < (field_name.len + 3) { return false; }
-  if (arg_s[0] != 45) or (arg_s[1] != 45) { return false; }
-  for i in 0..field_name.len {
-    let fc: u8 = if field_name[i] == 95 { 45 } else { field_name[i] };
-    if arg_s[i + 2] != fc { return false; }
+let format_flag_kebab = func(field_name: Slice(u8)) -> Slice(u8) {
+  let s: Slice(u8) = f"{field_name}";
+  let p: Mut(u8) = ptr_cast(Mut(u8), s.ptr as u64);
+  for i in 0..s.len {
+    if deref(p + i) == 95 { deref(p + i) = 45; }
   };
-  return arg_s[field_name.len + 2] == 61;
-};
-
-let print_flag_name = func(field_name: Slice(u8)) {
-  let _a: u64 = io.write_str("  --");
-  for i in 0..field_name.len {
-    let c: u8 = if field_name[i] == 95 { 45 } else { field_name[i] };
-    let ch: Array(u8, 1) = [c];
-    let _b: u64 = io.write_str(make_slice(Slice(u8), ref_of(ch[0]), 1));
-  };
-};
-
-let ctx_arg_count = func() @{ cli_env } -> u64 {
-  return match cli_env {
-    Empty => 0,
-    Host => os.argc(),
-    Custom(args) => args.len,
-  };
-};
-
-let ctx_arg_start = func() @{ cli_env } -> u64 {
-  return match cli_env {
-    Empty => 0,
-    Host => 1,
-    Custom(_) => 0,
-  };
-};
-
-let ctx_arg_at = func(i: u64) @{ cli_env } -> Slice(u8) {
-  return match cli_env {
-    Empty => "",
-    Host => OptSlice.unwrap_or(arg(i), ""),
-    Custom(args) => if i < args.len { args[i].raw } else { "" },
-  };
+  return s;
 };
 
 let parse_field_at = func(fname: Slice(u8), dst: Mut(V), arg_s: Slice(u8), next_s: Slice(u8), has_next: bool, step_out: Mut(u64), already: bool)
   ?{ V: Type, cv: CliValue } !{ ParseErr } -> bool
 {
   if already { return true; }
-  if flag_matches_field(arg_s, fname) {
-    if cv.is_flag() {
-      let _ok: bool = cv.parse("true", dst);
-      deref(step_out) = 1;
+  if (arg_s.len < 3) or (arg_s[0] != 45) or (arg_s[1] != 45) { return false; }
+  let body: Slice(u8) = bytes::sub(arg_s, 2, arg_s.len);
+  let eq_pos: i64 = -1 as i64;
+  for i in 0..body.len {
+    if (eq_pos < 0) and (body[i] == 61) { eq_pos = i as i64; }
+  };
+  if eq_pos < 0 {
+    if flag_name_eq(body, fname) {
+      if cv.is_flag() {
+        let _ok: bool = cv.parse("true", dst);
+        deref(step_out) = 1;
+        return true;
+      }
+      if has_next == false {
+        perform ParseErr::bad_arg(arg_s, "missing value");
+      }
+      if cv.parse(next_s, dst) == false {
+        perform ParseErr::bad_arg(arg_s, f"invalid {cv.type_name()} value");
+      }
+      deref(step_out) = 2;
       return true;
     }
-    if has_next == false {
-      let _0: u64 = perform ParseErr::bad_arg(StringView::from_bytes(arg_s), "missing value");
-      deref(step_out) = 1;
-      return true;
+    if cv.is_flag() and (body.len > 3) and (body[0] == 110) and (body[1] == 111) and (body[2] == 45) {
+      let neg_body: Slice(u8) = bytes::sub(body, 3, body.len);
+      if flag_name_eq(neg_body, fname) {
+        let _ok2: bool = cv.parse("false", dst);
+        deref(step_out) = 1;
+        return true;
+      }
     }
-    if cv.parse(next_s, dst) == false {
-      let _1: u64 = perform ParseErr::bad_arg(StringView::from_bytes(arg_s), "invalid value");
-    }
-    deref(step_out) = 2;
-    return true;
+    return false;
   }
-  if eq_flag_matches_field(arg_s, fname) {
-    let vsub: Slice(u8) = bytes::sub(arg_s, fname.len + 3, arg_s.len);
-    if cv.parse(vsub, dst) == false {
-      let _2: u64 = perform ParseErr::bad_arg(StringView::from_bytes(arg_s), "invalid value");
-    }
-    deref(step_out) = 1;
-    return true;
+  let name_part: Slice(u8) = bytes::sub(body, 0, eq_pos as u64);
+  if flag_name_eq(name_part, fname) == false { return false; }
+  let vsub: Slice(u8) = bytes::sub(body, (eq_pos as u64) + 1, body.len);
+  if cv.parse(vsub, dst) == false {
+    perform ParseErr::bad_arg(arg_s, f"invalid {cv.type_name()} value");
   }
-  return false;
+  deref(step_out) = 1;
+  return true;
 };
 
 let print_field_help = func(fname: Slice(u8), _v: Ref(V)) ?{ V: Type, cv: CliValue } {
-  print_flag_name(fname);
-  let _0: u64 = io.write_str(" <");
-  let _1: u64 = io.write_str(cv.type_name());
-  let _2: u64 = io.write_str(">");
-  let _3: u64 = io.newline();
+  let kname: Slice(u8) = format_flag_kebab(fname);
+  if cv.is_flag() {
+    io.println(f"  --{kname} / --no-{kname}");
+  } else {
+    io.println(f"  --{kname} <{cv.type_name()}>");
+  }
 };
 
 let parse_one_arg = func(out: Mut(T), arg_s: Slice(u8), next_s: Slice(u8), has_next: bool, step_out: Mut(u64))
@@ -267,154 +319,351 @@ let parse_one_arg = func(out: Mut(T), arg_s: Slice(u8), next_s: Slice(u8), has_n
   for f in meta::fields(T) {
     matched = parse_field_at(f.name, f.ptr(out), arg_s, next_s, has_next, step_out, matched);
   }
+  if matched == false {
+    perform ParseErr::bad_arg(arg_s, "unknown option");
+  }
 };
 
-pub let parse_into = func(defaults: T) ?{ T: Type } @{ cli_env } !{ ParseErr } -> T {
-  if has("--help") or has("-h") {
-    let _h0: u64 = io.write_str("options:");
-    let _h1: u64 = io.newline();
-    for f in meta::fields(T) {
-      print_field_help(f.name, f.ptr(ref_of(defaults)));
+pub let parse_with_pos = func(defaults: T, pos_out: Mut(Vec(Slice(u8)))) ?{ T: Type } @{ cli_env } !{ OomErr, ParseErr } -> T {
+  let av: Slice(Slice(u8)) = cli_env.args;
+  for hi in 0..av.len {
+    if str.eq(av[hi], "--") { break; }
+    if str.eq(av[hi], "--help") or str.eq(av[hi], "-h") {
+      io.println(f"Usage: {prog_name()} [OPTIONS]");
+      io.println("");
+      io.println("Options:");
+      for f in meta::fields(T) {
+        print_field_help(f.name, f.ptr(ref_of(defaults)));
+      }
+      io.println("  -h, --help");
+      perform ParseErr::help();
     }
-    let _ex: u64 = perform ParseErr::help();
-    return defaults;
-  }
+  };
   let out: T = defaults;
-  let n: u64 = ctx_arg_count();
-  let i: u64 = ctx_arg_start();
-  while i < n {
-    let arg_s: Slice(u8) = ctx_arg_at(i);
-    let has_next: bool = (i + 1) < n;
-    let next_s: Slice(u8) = if has_next { ctx_arg_at(i + 1) } else { "" };
-    let step: u64 = 1;
-    parse_one_arg(mut_of(out), arg_s, next_s, has_next, mut_of(step));
-    i = i + step;
+  let i: u64 = 0;
+  let only_pos: bool = false;
+  while i < av.len {
+    let arg_s: Slice(u8) = av[i];
+    if only_pos {
+      pos_out.push(arg_s);
+      i = i + 1;
+    } else if str.eq(arg_s, "--") {
+      only_pos = true;
+      i = i + 1;
+    } else if (arg_s.len > 0) and (arg_s[0] == 45) and (str.eq(arg_s, "-") == false) {
+      let has_next: bool = (i + 1) < av.len;
+      let next_s: Slice(u8) = if has_next { av[i + 1] } else { "" };
+      let step: u64 = 1;
+      parse_one_arg(mut_of(out), arg_s, next_s, has_next, mut_of(step));
+      i = i + step;
+    } else {
+      pos_out.push(arg_s);
+      i = i + 1;
+    }
   };
   return out;
 };
 
-pub let get_opt = func(flag: Slice(u8)) -> OptSlice.Opt {
-  let n: u64 = os.argc();
-  let i: u64 = 0;
-  let at: u64 = 0;
-  while (i < n) and (at == 0) {
-    if flag_at(i, flag) { at = i + 1; }
-    i = i + 1;
-  };
-  let next: u64 = at;
-  if next == 0 {
-    return OptSlice.Opt.None { };
+pub let parse = func(defaults: T) ?{ T: Type } @{ cli_env } !{ OomErr, ParseErr } -> T {
+  let pos: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let res: T = parse_with_pos(defaults, mut_of(pos))!;
+  if pos.len() > 0 {
+    let first: Slice(u8) = pos.get(0);
+    pos.deinit();
+    perform ParseErr::bad_arg(first, "unexpected argument");
   }
-  return arg(next);
+  pos.deinit();
+  return res;
 };
 
-pub let positional = func(idx: u64) -> OptSlice.Opt {
-  let n: u64 = os.argc();
-  let i: u64 = 1;
-  let seen: u64 = 0;
-  let hit: u64 = 0;
-  while (i < n) and (hit == 0) {
-    if plain_at(i) {
-      if seen == idx { hit = i; }
-      seen = seen + 1;
+pub let ArgSpec = struct {
+  long: Slice(u8),
+  short: u8,
+  value_name: Slice(u8),
+  help: Slice(u8),
+  is_flag: bool,
+  required: bool,
+  positional: bool,
+};
+
+pub let CommandSpec = struct {
+  name: Slice(u8),
+  about: Slice(u8),
+  args: Slice(ArgSpec),
+};
+
+pub let ArgVal = struct {
+  name: Slice(u8),
+  val: Slice(u8),
+  set: bool,
+};
+
+pub let Matches = module {
+  pub let Self = struct {
+    vals: Vec(ArgVal),
+    pos_args: Vec(Slice(u8)),
+  };
+
+  pub let deinit = func(m: Mut(Self)) {
+    m.vals.deinit();
+    m.pos_args.deinit();
+  };
+
+  pub let has = func(m: Ref(Self), name: Slice(u8)) -> bool {
+    for i in 0..m.vals.len() {
+      let v: Ref(ArgVal) = m.vals.get_ref(i);
+      if v.set and str.eq(v.name, name) { return str.eq(v.val, "false") == false; }
+    };
+    return false;
+  };
+
+  pub let get = func(m: Ref(Self), name: Slice(u8)) -> Option(Slice(u8)) {
+    for i in 0..m.vals.len() {
+      let v: Ref(ArgVal) = m.vals.get_ref(i);
+      if v.set and str.eq(v.name, name) { return Option(Slice(u8))::some(v.val); }
+    };
+    return Option(Slice(u8))::none();
+  };
+
+  pub let get_as = func(m: Ref(Self), name: Slice(u8), out: Mut(V)) ?{ V: Type, cv: CliValue } !{ ParseErr } -> bool {
+    let Some(raw) = get(m, name) else { return false; };
+    if cv.parse(raw, out) == false {
+      perform ParseErr::bad_arg(name, f"invalid {cv.type_name()} value");
     }
-    i = i + 1;
+    return true;
   };
-  let at: u64 = hit;
-  if at == 0 {
-    return OptSlice.Opt.None { };
+
+  pub let pos = func(m: Ref(Self)) -> Slice(Slice(u8)) {
+    return m.pos_args.as_slice();
+  };
+};
+
+let print_spec_help = func(spec: CommandSpec) {
+  let has_pos: bool = false;
+  let has_opt: bool = false;
+  for i in 0..spec.args.len {
+    if spec.args[i].positional { has_pos = true; } else { has_opt = true; }
+  };
+  let u_opts: Slice(u8) = if has_opt { " [OPTIONS]" } else { "" };
+  let u_pos: Slice(u8) = if has_pos { " [ARGS]" } else { "" };
+  io.println(f"Usage: {spec.name}{u_opts}{u_pos}");
+  if spec.about.len > 0 {
+    io.println("");
+    io.println(spec.about);
   }
-  return arg(at);
-};
-
-pub let CliEnv = module {
-  pub let Self = enum {
-    Empty,
-    Host,
-    Custom(Slice(StringView::Self)),
-  };
-
-  pub let empty = func() -> Self {
-    return Self.Empty { };
-  };
-
-  pub let host = func() -> Self {
-    return Self.Host { };
-  };
-
-  pub let from_args = func(args: Slice(StringView::Self)) -> Self {
-    return Self.Custom(args);
-  };
-};
-
-pub context cli_env: CliEnv::Self = CliEnv::empty();
-
-pub let ExitCode = enum {
-  Ok,
-  Code(u8),
-};
-
-pub let ok = func() -> ExitCode {
-  return ExitCode.Ok { };
-};
-
-pub let err = func(code: u8) -> ExitCode {
-  return ExitCode.Code(code);
-};
-
-pub let Exit = effect {
-  op exit(code: ExitCode) -> u64;
-};
-
-pub let host_exit = func(code: ExitCode) {
-  match code {
-    Ok => {},
-    Code(n) => {
-      if n != (0 as u8) {
-        os.exit(n as i64);
+  if has_pos {
+    io.println("");
+    io.println("Arguments:");
+    for i in 0..spec.args.len {
+      let a: ArgSpec = spec.args[i];
+      if a.positional {
+        let tag: Slice(u8) = if a.required { f"<{a.long}>" } else { f"[{a.long}]" };
+        io.println(f"  {tag}  {a.help}");
       }
-    },
-  };
-};
-
-pub let has = func(flag: StringView::Self) @{ cli_env } -> bool {
-  return match cli_env {
-    Empty => false,
-    Host => has_flag(flag.raw),
-    Custom(args) => {
-      let i: u64 = 0;
-      let found: bool = false;
-      while (i < args.len) and (found == false) {
-        if str.eq(args[i].raw, flag.raw) { found = true; }
-        i = i + 1;
+    };
+  }
+  io.println("");
+  io.println("Options:");
+  for i in 0..spec.args.len {
+    let a: ArgSpec = spec.args[i];
+    if a.positional == false {
+      let sh_s: Slice(u8) = if a.short != 0 {
+        let ch: Array(u8, 1) = [a.short];
+        let s: Slice(u8) = make_slice(Slice(u8), ref_of(ch[0]), 1);
+        f"-{s}, "
+      } else { "    " };
+      let val_s: Slice(u8) = if a.is_flag { "" } else {
+        let vn: Slice(u8) = if a.value_name.len > 0 { a.value_name } else { "VALUE" };
+        f" <{vn}>"
       };
-      found
-    },
+      io.println(f"  {sh_s}--{a.long}{val_s}  {a.help}");
+    }
   };
+  io.println("  -h, --help  Print help");
 };
 
-pub let opt = func(flag: StringView::Self) @{ cli_env } -> Option(StringView::Self) {
-  return match cli_env {
-    Empty => Option(StringView::Self)::none(),
-    Host => {
-      let o: OptSlice.Opt = get_opt(flag.raw);
-      match o {
-        Some(v) => Option(StringView::Self)::some(StringView::from_bytes(v)),
-        None => Option(StringView::Self)::none(),
+let find_long_spec = func(args: Slice(ArgSpec), name: Slice(u8)) -> i64 {
+  for i in 0..args.len {
+    if (args[i].positional == false) and str.eq(args[i].long, name) { return i as i64; }
+  };
+  return -1 as i64;
+};
+
+let find_short_spec = func(args: Slice(ArgSpec), ch: u8) -> i64 {
+  for i in 0..args.len {
+    if (args[i].positional == false) and (args[i].short == ch) { return i as i64; }
+  };
+  return -1 as i64;
+};
+
+pub let parse_spec = func(spec: CommandSpec) @{ cli_env } !{ OomErr, ParseErr } -> Matches::Self {
+  let av: Slice(Slice(u8)) = cli_env.args;
+  for hi in 0..av.len {
+    if str.eq(av[hi], "--") { break; }
+    if str.eq(av[hi], "--help") or str.eq(av[hi], "-h") {
+      print_spec_help(spec);
+      perform ParseErr::help();
+    }
+  };
+  let vals: Vec(ArgVal) = Vec(ArgVal)::new();
+  for si in 0..spec.args.len {
+    vals.push(ArgVal { name: spec.args[si].long, val: "", set: false });
+  };
+  let pos_args: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let pos_idx: u64 = 0;
+  let only_pos: bool = false;
+  let i: u64 = 0;
+  while i < av.len {
+    let cur: Slice(u8) = av[i];
+    if only_pos {
+      pos_args.push(cur);
+      i = i + 1;
+    } else if str.eq(cur, "--") {
+      only_pos = true;
+      i = i + 1;
+    } else if (cur.len >= 2) and (cur[0] == 45) and (cur[1] == 45) {
+      let body: Slice(u8) = bytes::sub(cur, 2, cur.len);
+      let eq_pos: i64 = -1 as i64;
+      for ei in 0..body.len {
+        if (eq_pos < 0) and (body[ei] == 61) { eq_pos = ei as i64; }
+      };
+      let nm: Slice(u8) = if eq_pos < 0 { body } else { bytes::sub(body, 0, eq_pos as u64) };
+      let idx: i64 = find_long_spec(spec.args, nm);
+      let is_neg: bool = false;
+      if (idx < 0) and (eq_pos < 0) and (nm.len > 3) and (nm[0] == 110) and (nm[1] == 111) and (nm[2] == 45) {
+        idx = find_long_spec(spec.args, bytes::sub(nm, 3, nm.len));
+        if (idx >= 0) and spec.args[idx as u64].is_flag { is_neg = true; } else { idx = -1 as i64; }
       }
-    },
-    Custom(args) => {
-      let i: u64 = 0;
-      let hit: Option(StringView::Self) = Option(StringView::Self)::none();
-      let done: bool = false;
-      while ((i + 1) < args.len) and (done == false) {
-        if str.eq(args[i].raw, flag.raw) {
-          hit = Option(StringView::Self)::some(args[i + 1]);
-          done = true;
+      if idx < 0 {
+        vals.deinit();
+        pos_args.deinit();
+        perform ParseErr::bad_arg(cur, "unknown option");
+      }
+      let sp: ArgSpec = spec.args[idx as u64];
+      let slot: Mut(ArgVal) = vals.get_mut(idx as u64);
+      if sp.is_flag {
+        if eq_pos >= 0 {
+          let v_eq: Slice(u8) = bytes::sub(body, (eq_pos as u64) + 1, body.len);
+          slot.val = v_eq;
+        } else {
+          slot.val = if is_neg { "false" } else { "true" };
         }
+        slot.set = true;
         i = i + 1;
+      } else if eq_pos >= 0 {
+        slot.val = bytes::sub(body, (eq_pos as u64) + 1, body.len);
+        slot.set = true;
+        i = i + 1;
+      } else {
+        if (i + 1) >= av.len {
+          vals.deinit();
+          pos_args.deinit();
+          perform ParseErr::bad_arg(cur, "missing value");
+        }
+        slot.val = av[i + 1];
+        slot.set = true;
+        i = i + 2;
+      }
+    } else if (cur.len >= 2) and (cur[0] == 45) {
+      let k: u64 = 1;
+      let adv: u64 = 1;
+      while k < cur.len {
+        let ch: u8 = cur[k];
+        let sidx: i64 = find_short_spec(spec.args, ch);
+        if sidx < 0 {
+          vals.deinit();
+          pos_args.deinit();
+          perform ParseErr::bad_arg(cur, "unknown short option");
+        }
+        let sp2: ArgSpec = spec.args[sidx as u64];
+        let slot2: Mut(ArgVal) = vals.get_mut(sidx as u64);
+        if sp2.is_flag {
+          slot2.val = "true";
+          slot2.set = true;
+          k = k + 1;
+        } else {
+          if (k + 1) < cur.len {
+            let eq_off: u64 = if cur[k + 1] == 61 { k + 2 } else { k + 1 };
+            slot2.val = bytes::sub(cur, eq_off, cur.len);
+            slot2.set = true;
+            k = cur.len;
+          } else {
+            if (i + 1) >= av.len {
+              vals.deinit();
+              pos_args.deinit();
+              perform ParseErr::bad_arg(cur, "missing value");
+            }
+            slot2.val = av[i + 1];
+            slot2.set = true;
+            adv = 2;
+            k = cur.len;
+          }
+        }
       };
-      hit
-    },
+      i = i + adv;
+    } else {
+      let bound: bool = false;
+      let p_seen: u64 = 0;
+      for pi in 0..spec.args.len {
+        if spec.args[pi].positional {
+          if p_seen == pos_idx {
+            let pslot: Mut(ArgVal) = vals.get_mut(pi);
+            pslot.val = cur;
+            pslot.set = true;
+            bound = true;
+          }
+          p_seen = p_seen + 1;
+        }
+      };
+      if bound { pos_idx = pos_idx + 1; } else { pos_args.push(cur); }
+      i = i + 1;
+    }
   };
+  for ri in 0..spec.args.len {
+    if spec.args[ri].required and (vals.get_ref(ri).set == false) {
+      let req_name: Slice(u8) = spec.args[ri].long;
+      vals.deinit();
+      pos_args.deinit();
+      perform ParseErr::bad_arg(req_name, "missing required argument");
+    }
+  };
+  return Matches::Self { vals: vals, pos_args: pos_args };
+};
+
+pub let SubcommandSpec = struct {
+  name: Slice(u8),
+  about: Slice(u8),
+};
+
+pub let parse_subcommand = func(prog: Slice(u8), about: Slice(u8), subs: Slice(SubcommandSpec)) @{ cli_env } !{ ParseErr } -> (Slice(u8), CliEnv::Self) {
+  let av: Slice(Slice(u8)) = cli_env.args;
+  let print_sub_help = func(p: Slice(u8), ab: Slice(u8), list: Slice(SubcommandSpec)) {
+    io.println(f"Usage: {p} <COMMAND>");
+    if ab.len > 0 { io.println(""); io.println(ab); }
+    io.println("");
+    io.println("Commands:");
+    for i in 0..list.len {
+      io.println(f"  {list[i].name}  {list[i].about}");
+    };
+    io.println("  help  Print help");
+  };
+  if av.len == 0 {
+    print_sub_help(prog, about, subs);
+    perform ParseErr::help();
+  }
+  let first: Slice(u8) = av[0];
+  if str.eq(first, "-h") or str.eq(first, "--help") or str.eq(first, "help") {
+    print_sub_help(prog, about, subs);
+    perform ParseErr::help();
+  }
+  if (first.len > 0) and (first[0] == 45) {
+    perform ParseErr::bad_arg(first, "expected subcommand");
+  }
+  for i in 0..subs.len {
+    if str.eq(first, subs[i].name) {
+      let rest: Slice(Slice(u8)) = make_slice(Slice(Slice(u8)), av.ptr + 1, av.len - 1);
+      return (subs[i].name, CliEnv::Self { prog: f"{prog} {subs[i].name}", args: rest });
+    }
+  };
+  perform ParseErr::bad_arg(first, "unknown subcommand");
 };

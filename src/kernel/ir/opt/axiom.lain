@@ -1,0 +1,136 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, RangeBound };
+
+pub let axiom_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
+  let n: u64 = p.insts.len();
+  if n == 0 { return 0; }
+  let vc: u64 = p.val_count;
+
+  let def_cnt: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let def_pc: Vec(i64) = Vec(i64)::filled(vc + 1, -1 as i64);
+  for pc in 0..n {
+    let ins: Ref(Inst) = p.insts.get_ref(pc);
+    if (ins.dst > 0) and (ins.dst <= vc) {
+      def_cnt.set(ins.dst, def_cnt.get(ins.dst) + 1);
+      def_pc.set(ins.dst, pc as i64);
+    }
+  };
+
+  let non_zero: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let has_range: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let r_min: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let r_max: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+
+  for axi in 0..p.axioms.len() {
+    match p.axioms.get(axi) {
+      NonNull(v) => { if v <= vc { non_zero.set(v, true); } },
+      NonZero(v) => { if v <= vc { non_zero.set(v, true); } },
+      Range(rb) => {
+        if rb.val_id <= vc {
+          has_range.set(rb.val_id, true);
+          r_min.set(rb.val_id, rb.min);
+          r_max.set(rb.val_id, rb.max);
+          if rb.min > 0 { non_zero.set(rb.val_id, true); }
+        }
+      },
+      _ => {},
+    };
+  };
+
+  let is_const: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let const_val: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+
+  let changed: u64 = 0;
+  let depth: u64 = 0;
+  for pc in 0..n {
+    let ins: Mut(Inst) = p.insts.get_mut(pc);
+    let op: Op = ins.op;
+    if (op == Op::If) or (op == Op::Loop) or (op == Op::Switch) { depth = depth + 1; }
+    else if (op == Op::EndIf) or (op == Op::EndLoop) or (op == Op::EndSwitch) {
+      if depth > 0 { depth = depth - 1; }
+    }
+
+    let single: bool = (ins.dst > 0) and (ins.dst <= vc) and (def_cnt.get(ins.dst) == 1);
+    if op == Op::Const {
+      if single {
+        is_const.set(ins.dst, true);
+        const_val.set(ins.dst, ins.imm);
+      }
+    } else if op == Op::Assume {
+      if (ins.a > 0) and (ins.a <= vc) {
+        if is_const.get(ins.a) and ((const_val.get(ins.a) & 1) != 0) {
+          ins.op = Op::Const;
+          ins.dst = 0;
+          ins.a = 0;
+          ins.imm = 0;
+          changed = changed + 1;
+        } else if (depth == 0) and (def_cnt.get(ins.a) == 1) {
+          let cpc: i64 = def_pc.get(ins.a);
+          if cpc >= 0 {
+            let cins: Ref(Inst) = p.insts.get_ref(cpc as u64);
+            let cop: Op = cins.op;
+            if (cop == Op::Ne) and (cins.a > 0) and (cins.a <= vc) and (cins.b > 0) and (cins.b <= vc) and is_const.get(cins.b) and (const_val.get(cins.b) == 0) {
+              non_zero.set(cins.a, true);
+            } else if (cop == Op::Ult) and (cins.a > 0) and (cins.a <= vc) and (cins.b > 0) and (cins.b <= vc) and is_const.get(cins.b) and (const_val.get(cins.b) > 0) {
+              has_range.set(cins.a, true);
+              r_min.set(cins.a, 0);
+              r_max.set(cins.a, const_val.get(cins.b) - 1);
+            } else if (cop == Op::Ule) and (cins.a > 0) and (cins.a <= vc) and (cins.b > 0) and (cins.b <= vc) and is_const.get(cins.b) {
+              has_range.set(cins.a, true);
+              r_min.set(cins.a, 0);
+              r_max.set(cins.a, const_val.get(cins.b));
+            }
+          }
+        }
+      }
+    } else if (op == Op::Eq) or (op == Op::Ne) or (op == Op::Ult) or (op == Op::Ule) or (op == Op::Ugt) or (op == Op::Uge) {
+      if (ins.a > 0) and (ins.a <= vc) and (ins.b > 0) and (ins.b <= vc) and is_const.get(ins.b) {
+        let c: u64 = const_val.get(ins.b);
+        let folded: i64 = -1 as i64;
+        if (c == 0) and non_zero.get(ins.a) {
+          if op == Op::Eq { folded = 0; }
+          else if op == Op::Ne { folded = 1; }
+        }
+        if (folded < 0) and has_range.get(ins.a) {
+          let mn: u64 = r_min.get(ins.a);
+          let mx: u64 = r_max.get(ins.a);
+          if op == Op::Ult {
+            if mx < c { folded = 1; } else if mn >= c { folded = 0; }
+          } else if op == Op::Ule {
+            if mx <= c { folded = 1; } else if mn > c { folded = 0; }
+          } else if op == Op::Ugt {
+            if mn > c { folded = 1; } else if mx <= c { folded = 0; }
+          } else if op == Op::Uge {
+            if mn >= c { folded = 1; } else if mx < c { folded = 0; }
+          } else if op == Op::Eq {
+            if (c < mn) or (c > mx) { folded = 0; }
+          } else if op == Op::Ne {
+            if (c < mn) or (c > mx) { folded = 1; }
+          }
+        }
+        if folded >= 0 {
+          ins.op = Op::Const;
+          ins.imm = folded as u64;
+          ins.a = 0;
+          ins.b = 0;
+          if single {
+            is_const.set(ins.dst, true);
+            const_val.set(ins.dst, folded as u64);
+          }
+          changed = changed + 1;
+        }
+      }
+    }
+  };
+
+  def_cnt.deinit();
+  def_pc.deinit();
+  non_zero.deinit();
+  has_range.deinit();
+  r_min.deinit();
+  r_max.deinit();
+  is_const.deinit();
+  const_val.deinit();
+  return changed;
+};

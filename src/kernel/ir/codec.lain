@@ -1,0 +1,167 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, find_proc };
+
+let push_var = func(buf: Mut(Vec(u8)), v_in: u64) !{ OomErr } {
+  let v: u64 = v_in;
+  while v >= 128 {
+    buf.push(((v & 127) | 128) as u8);
+    v = v >> 7;
+  };
+  buf.push(v as u8);
+};
+
+let push_u32 = func(buf: Mut(Vec(u8)), v: u32) !{ OomErr } {
+  buf.push((v & 255) as u8);
+  buf.push(((v >> 8) & 255) as u8);
+  buf.push(((v >> 16) & 255) as u8);
+  buf.push(((v >> 24) & 255) as u8);
+};
+
+let push_bytes = func(buf: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  push_var(buf, s.len);
+  for i in 0..s.len { buf.push(s[i]); };
+};
+
+let push_ty = func(buf: Mut(Vec(u8)), t: Ty) !{ OomErr } {
+  match t {
+    Void => { buf.push(0); },
+    Bits(n) => {
+      if n == 1 { buf.push(5); }
+      else if n == 8 { buf.push(6); }
+      else if n == 16 { buf.push(7); }
+      else if n == 32 { buf.push(8); }
+      else if n == 64 { buf.push(9); }
+      else { buf.push(1); push_var(buf, n as u64); }
+    },
+    Float(n) => {
+      if n == 32 { buf.push(10); }
+      else if n == 64 { buf.push(11); }
+      else { buf.push(2); push_var(buf, n as u64); }
+    },
+    Vec(n) => {
+      if n == 128 { buf.push(12); }
+      else { buf.push(3); push_var(buf, n as u64); }
+    },
+    Addr => { buf.push(4); },
+  };
+};
+
+let lz_compress = func(src: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  let n: u64 = src.len;
+  let ht: Vec(i64) = Vec(i64)::filled(4096, -1 as i64);
+  let blk: Vec(u8) = Vec(u8)::new();
+  let pos: u64 = 0;
+  while pos < n {
+    let tag: u8 = 0;
+    blk.clear();
+    let bit: u64 = 0;
+    while (bit < 8) and (pos < n) {
+      let best_len: u64 = 0;
+      let best_off: u64 = 0;
+      if (pos + 3) <= n {
+        let h: u64 = (((src[pos] as u64) * 2654435761) ^ ((src[pos + 1] as u64) << 8) ^ (src[pos + 2] as u64)) & 4095;
+        let prev: i64 = ht.get(h);
+        ht.set(h, pos as i64);
+        if (prev >= 0) and ((pos - (prev as u64)) <= 4096) and (pos > (prev as u64)) {
+          let off: u64 = pos - (prev as u64);
+          let maxl: u64 = n - pos;
+          if maxl > 18 { maxl = 18; }
+          let ml: u64 = 0;
+          while (ml < maxl) and (src[pos + ml] == src[(prev as u64) + ml]) {
+            ml = ml + 1;
+          };
+          if ml >= 3 {
+            best_len = ml;
+            best_off = off;
+          }
+        }
+      }
+      if best_len >= 3 {
+        tag = tag | ((1 << bit) as u8);
+        let w: u64 = ((best_off - 1) << 4) | (best_len - 3);
+        blk.push((w & 255) as u8);
+        blk.push(((w >> 8) & 255) as u8);
+        pos = pos + best_len;
+      } else {
+        blk.push(src[pos]);
+        pos = pos + 1;
+      }
+      bit = bit + 1;
+    };
+    out.push(tag);
+    for bi in 0..blk.len() { out.push(blk.get(bi)); };
+  };
+  blk.deinit();
+  ht.deinit();
+};
+
+pub let encode_lir = func(ir: Ref(IrModule), entry: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  let raw: Vec(u8) = Vec(u8)::new();
+  let entry_idx: u64 = match find_proc(ir, entry) {
+    Some(ei) => ei,
+    None => 0xffffffff,
+  };
+  push_var(mut_of(raw), entry_idx);
+  let ndatas: u64 = ir.datas.len();
+  push_var(mut_of(raw), ndatas);
+  for di in 0..ndatas {
+    let ds: Ref(DataSeg) = ir.datas.get_ref(di);
+    push_bytes(mut_of(raw), ds.name);
+    raw.push(if ds.mutable { 1 } else { 0 });
+    push_var(mut_of(raw), ds.align);
+    push_bytes(mut_of(raw), ds.bytes.as_slice());
+  };
+  let nprocs: u64 = ir.procs.len();
+  push_var(mut_of(raw), nprocs);
+  for pi in 0..nprocs {
+    let p: Ref(Proc) = ir.procs.get_ref(pi);
+    push_bytes(mut_of(raw), p.name);
+    push_bytes(mut_of(raw), p.link_name);
+    raw.push(if p.is_extern { 1 } else { 0 });
+    push_ty(mut_of(raw), p.ret_ty);
+    push_var(mut_of(raw), p.val_count);
+    let np: u64 = p.params.len();
+    push_var(mut_of(raw), np);
+    for k in 0..np { push_ty(mut_of(raw), p.params.get(k)); };
+    let ni: u64 = p.insts.len();
+    let keep_ni: u64 = 0;
+    for ii in 0..ni {
+      let ins0: Ref(Inst) = p.insts.get_ref(ii);
+      if ((ins0.op == Op::Const) and (ins0.dst == 0)) == false { keep_ni = keep_ni + 1; }
+    };
+    push_var(mut_of(raw), keep_ni);
+    for ii in 0..ni {
+      let ins: Ref(Inst) = p.insts.get_ref(ii);
+      if ((ins.op == Op::Const) and (ins.dst == 0)) == false {
+        raw.push((ins.op as u64) as u8);
+        let has_ty: bool = ins.ty != Ty::Void;
+        let flags: u8 = 0;
+        if has_ty { flags = flags | 1; }
+        if ins.dst != 0 { flags = flags | 2; }
+        if ins.a != 0 { flags = flags | 4; }
+        if ins.b != 0 { flags = flags | 8; }
+        if ins.c != 0 { flags = flags | 16; }
+        if ins.imm != 0 { flags = flags | 32; }
+        if ins.aux != 0 { flags = flags | 64; }
+        raw.push(flags);
+        if has_ty { push_ty(mut_of(raw), ins.ty); }
+        if ins.dst != 0 { push_var(mut_of(raw), ins.dst); }
+        if ins.a != 0 { push_var(mut_of(raw), ins.a); }
+        if ins.b != 0 { push_var(mut_of(raw), ins.b); }
+        if ins.c != 0 { push_var(mut_of(raw), ins.c); }
+        if ins.imm != 0 { push_var(mut_of(raw), ins.imm); }
+        if ins.aux != 0 { push_var(mut_of(raw), ins.aux); }
+      }
+    };
+    let nca: u64 = p.call_args.len();
+    push_var(mut_of(raw), nca);
+    for ci in 0..nca { push_var(mut_of(raw), p.call_args.get(ci)); };
+  };
+
+  out.push(76); out.push(65); out.push(73); out.push(78);
+  out.push(73); out.push(82); out.push(48); out.push(51);
+  push_u32(out, raw.len() as u32);
+  lz_compress(raw.as_slice(), out);
+  raw.deinit();
+};

@@ -1,48 +1,22 @@
 use import("std::collections")::{ Vec };
-use import("std::mem")::{ SystemAlloc, OomErr };
+let mem = import("std::mem");
+use mem::{ OomErr };
 use import("std::option")::{ Option };
 use import("std::str")::{ String };
-use import("kernel::target")::{ current_src_path };
+use import("frontend::syntax::span")::{ current_src_path };
 let algo = import("std::algo");
 let ascii = import("std::ascii");
 let os = import("std::os");
 let bytes = import("std::bytes");
-
-pub let push_bytes = func(dst: Mut(Vec(u8)), src: Slice(u8)) !{ OomErr } { dst.extend_slice(src);
-};
+use import("std::bytes")::{ push_bytes, push_u64_dec };
+let diag = import("std::diag");
+let fs = import("std::fs");
 
 pub let clone_slice = func(src: Slice(u8)) !{ OomErr } -> Slice(u8) {
-  if src.len == 0 { return "";
-  }
-  let ms: MutSlice(u8) = os::alloc_slice(src.len);
+  if src.len == 0 { return ""; }
+  let ms: MutSlice(u8) = mem::alloc_slice(src.len);
   algo::copy(ms, src);
   return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), ms.len);
-};
-
-pub let read_all_handle = func(fh: Mut(u8), out: Mut(Vec(u8))) !{ OomErr } {
-  let chunk: MutSlice(u8) = os::alloc_slice(4096);
-  loop pump() {
-    let got: u64 = os::c_fread(chunk.ptr, 1, chunk.len, fh) as u64;
-    if got == 0 { break pump;
-    }
-    out.extend_slice(make_slice(Slice(u8), ptr_cast(Ref(u8), chunk.ptr), got));
-  };
-  os::free_slice(chunk);
-};
-
-pub let read_all_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
-  let fh: Mut(u8) = os::open_file(path, "rb");
-  if is_null(fh) { return false;
-  }
-  read_all_handle(fh, out);
-  os::c_fclose(fh);
-  return true;
-};
-
-pub let push_u64_dec = func(dst: Mut(Vec(u8)), n: u64) !{ OomErr } {
-  let tmp: String::Self = String::new();
-  String::push_u64(mut_of(tmp), n);
-  push_bytes(dst, String::as_bytes(ref_of(tmp)));
 };
 
 pub let push_imp_name = func(dst: Mut(Vec(u8)), idx: u64) !{ OomErr } { push_bytes(dst, "__imp_");
@@ -146,35 +120,144 @@ let spec_to_rel_path = func(cur_dir: Slice(u8), spec: Slice(u8), out: Mut(Vec(u8
   spec_to_path(s_sub, out);
 };
 
-let resolve_spec_file = func(cur_dir: Slice(u8), spec: Slice(u8), path_buf: Mut(Vec(u8))) !{ OomErr } -> Mut(u8) {
-  let is_explicit_rel: bool = (spec.len >= 2) and (spec[0] == 46) and ((spec[1] == 47) or (spec[1] == 92));
-  if is_explicit_rel == false {
-    spec_to_path(spec, path_buf);
-    let ps0: Slice(u8) = deref(path_buf).as_slice();
-    let psl0: Slice(u8) = make_slice(Slice(u8), ps0.ptr, deref(path_buf).len() - 1);
-    let fh0: Mut(u8) = os::open_file(psl0, "rb");
-    if is_null(fh0) == false { return fh0;
+let is_explicit_rel = func(spec: Slice(u8)) -> bool {
+  return (spec.len >= 2) and (spec[0] == 46) and ((spec[1] == 47) or (spec[1] == 92));
+};
+
+let candidate_count = func(cur_dir: Slice(u8), spec: Slice(u8)) -> u64 {
+  let explicit: bool = is_explicit_rel(spec);
+  let has_rel: bool = (cur_dir.len > 0) or explicit;
+  return if explicit { (if has_rel { 1 } else { 0 }) } else { 2 + (if has_rel { 1 } else { 0 }) };
+};
+
+let candidate_path = func(cur_dir: Slice(u8), spec: Slice(u8), i: u64, path_buf: Mut(Vec(u8))) !{ OomErr } -> bool {
+  deref(path_buf).clear();
+  let explicit: bool = is_explicit_rel(spec);
+  let base: u64 = if explicit { 0 } else { 2 };
+  if explicit == false {
+    if i == 0 {
+      spec_to_path(spec, path_buf);
+      return true;
     }
-    deref(path_buf).clear();
-    push_bytes(path_buf, "src/");
-    spec_to_path(spec, path_buf);
-    let ps_src: Slice(u8) = deref(path_buf).as_slice();
-    let psl_src: Slice(u8) = make_slice(Slice(u8), ps_src.ptr, deref(path_buf).len() - 1);
-    let fh_src: Mut(u8) = os::open_file(psl_src, "rb");
-    if is_null(fh_src) == false { return fh_src;
+    if i == 1 {
+      push_bytes(path_buf, "src/");
+      spec_to_path(spec, path_buf);
+      return true;
     }
   }
-  if (cur_dir.len > 0) or is_explicit_rel {
-    deref(path_buf).clear();
+  if (i == base) and ((cur_dir.len > 0) or explicit) {
     spec_to_rel_path(cur_dir, spec, path_buf);
-    let ps1: Slice(u8) = deref(path_buf).as_slice();
-    let psl1: Slice(u8) = make_slice(Slice(u8), ps1.ptr, deref(path_buf).len() - 1);
-    return os::open_file(psl1, "rb");
+    return true;
   }
+  return false;
+};
+
+let report_unresolved = func(cur_dir: Slice(u8), spec: Slice(u8)) !{ OomErr } {
+  diag::emit_msg("loader", f"cannot resolve import \"{spec}\"");
+  let cand: Vec(u8) = Vec(u8)::new();
+  let total: u64 = candidate_count(cur_dir, spec);
+  let i: u64 = 0;
+  while i < total {
+    let hit: bool = candidate_path(cur_dir, spec, i, mut_of(cand))!;
+    if hit {
+      let cps: Slice(u8) = cand.as_slice();
+      let cpath: Slice(u8) = make_slice(Slice(u8), cps.ptr, cand.len() - 1);
+      diag::emit_msg("loader", f"  tried {cpath}");
+    }
+    i = i + 1;
+  };
+  cand.deinit();
+};
+
+let resolve_spec_file = func(cur_dir: Slice(u8), spec: Slice(u8), path_buf: Mut(Vec(u8))) !{ OomErr } -> Mut(u8) {
+  let total: u64 = candidate_count(cur_dir, spec);
+  let i: u64 = 0;
+  while i < total {
+    let hit: bool = candidate_path(cur_dir, spec, i, path_buf)!;
+    if hit {
+      let ps: Slice(u8) = deref(path_buf).as_slice();
+      let psl: Slice(u8) = make_slice(Slice(u8), ps.ptr, deref(path_buf).len() - 1);
+      let fh: Mut(u8) = fs::open_handle(psl, "rb");
+      if is_null(fh) == false { return fh;
+      }
+    }
+    i = i + 1;
+  };
+  deref(path_buf).clear();
   return ptr_cast(Mut(u8), 0);
 };
 
-let process_src = func(src: Slice(u8), cur_dir: Slice(u8), body_out: Mut(Vec(u8)), mods_out: Mut(Vec(u8)), s_bytes: Mut(Vec(u8)), s_starts: Mut(Vec(u64)), s_lens: Mut(Vec(u64))) !{ OomErr } -> bool {
+let is_ident_byte = func(b: u8) -> bool {
+  return ascii::is_alnum(b) or (b == 95);
+};
+
+let match_fstring = func(src: Slice(u8), pos: u64) -> bool {
+  if (pos + 1) >= src.len { return false;
+  }
+  if src[pos] != 102 { return false;
+  }
+  if src[pos + 1] != 34 { return false;
+  }
+  if pos > 0 { if is_ident_byte(src[pos - 1]) { return false;
+    }
+  }
+  return true;
+};
+
+let skip_quoted = func(src: Slice(u8), k: u64) -> u64 {
+  let q: u8 = src[k];
+  let i: u64 = k + 1;
+  while (i < src.len) and (src[i] != q) {
+    if src[i] == 92 { i = i + 2; } else { i = i + 1;
+    }
+  };
+  if i >= src.len { return i;
+  }
+  return i + 1;
+};
+
+let import_module = func(spec: Slice(u8), cur_dir: Slice(u8), mods_out: Mut(Vec(u8)), s_bytes: Mut(Vec(u8)), s_starts: Mut(Vec(u64)), s_lens: Mut(Vec(u64))) !{ OomErr } -> i64 {
+  let path_buf: Vec(u8) = Vec(u8)::new();
+  let fh: Mut(u8) = resolve_spec_file(cur_dir, spec, mut_of(path_buf));
+  let ps: Slice(u8) = path_buf.as_slice();
+  let path_sl: Slice(u8) = if path_buf.len() > 0 { make_slice(Slice(u8), ps.ptr, path_buf.len() - 1) } else { "" };
+  let existing: i64 = if is_null(fh) { -1 as i64 } else { find_seen(s_bytes, s_starts, s_lens, path_sl) };
+  let mod_idx: i64 = -1 as i64;
+  if existing >= 0 {
+    fs::close_handle(fh);
+    mod_idx = existing;
+  } else if is_null(fh) {
+    report_unresolved(cur_dir, spec)!;
+  } else {
+    mod_idx = add_seen(s_bytes, s_starts, s_lens, path_sl) as i64;
+    let raw_buf: Vec(u8) = Vec(u8)::new();
+    fs::read_all_handle(fh, mut_of(raw_buf));
+    fs::close_handle(fh);
+    let sub_body: Vec(u8) = Vec(u8)::new();
+    if process_file(raw_buf.as_slice(), dir_of_path(path_sl), mut_of(sub_body), mods_out, s_bytes, s_starts, s_lens) {
+      push_bytes(mods_out, "let ");
+      push_imp_name(mods_out, mod_idx as u64);
+      push_bytes(mods_out, " = module {\n// @file ");
+      push_bytes(mods_out, path_sl);
+      push_bytes(mods_out, "\n");
+      push_bytes(mods_out, sub_body.as_slice());
+      push_bytes(mods_out, "\n};\n");
+    } else {
+      mod_idx = -1 as i64;
+    }
+    sub_body.deinit();
+    raw_buf.deinit();
+  }
+  path_buf.deinit();
+  return mod_idx;
+};
+
+let process_file = func(src: Slice(u8), cur_dir: Slice(u8), body_out: Mut(Vec(u8)), mods_out: Mut(Vec(u8)), s_bytes: Mut(Vec(u8)), s_starts: Mut(Vec(u64)), s_lens: Mut(Vec(u64))) !{ OomErr } -> bool {
+  let fm: i64 = -1 as i64;
+  return process_src(src, cur_dir, body_out, mods_out, s_bytes, s_starts, s_lens, mut_of(fm));
+};
+
+let process_src = func(src: Slice(u8), cur_dir: Slice(u8), body_out: Mut(Vec(u8)), mods_out: Mut(Vec(u8)), s_bytes: Mut(Vec(u8)), s_starts: Mut(Vec(u64)), s_lens: Mut(Vec(u64)), fm: Mut(i64)) !{ OomErr } -> bool {
   let ok: bool = true;
   let i: u64 = 0;
   while (i < src.len) and ok {
@@ -213,43 +296,24 @@ let process_src = func(src: Slice(u8), cur_dir: Slice(u8), body_out: Mut(Vec(u8)
       };
     } else if match_kw_import(src, i) {
       let next_opt: Option((u64, u64, u64)) = next_import_spec(src, i);
-      let Some(tup) = next_opt else { ok = false;
+      let Some(tup) = next_opt else {
+        diag::emit_msg_u64("loader", "malformed import statement at byte", i);
+        ok = false;
       };
       if ok {
         let spec: Slice(u8) = make_slice(Slice(u8), ptr_offset(src.ptr, tup.0), tup.1 - tup.0);
-        let path_buf: Vec(u8) = Vec(u8)::new();
-        let fh: Mut(u8) = resolve_spec_file(cur_dir, spec, mut_of(path_buf));
-        let ps: Slice(u8) = path_buf.as_slice();
-        let path_sl: Slice(u8) = if path_buf.len() > 0 { make_slice(Slice(u8), ps.ptr, path_buf.len() - 1) } else { "" };
-        let existing: i64 = if is_null(fh) { -1 } else { find_seen(s_bytes, s_starts, s_lens, path_sl) };
-        let mod_idx: u64 = 0;
-        if existing >= 0 { os::c_fclose(fh);
-          mod_idx = existing as u64;
-        } else if is_null(fh) { ok = false;
-        } else {
-          mod_idx = add_seen(s_bytes, s_starts, s_lens, path_sl);
-          let raw_buf: Vec(u8) = Vec(u8)::new();
-          read_all_handle(fh, mut_of(raw_buf));
-          os::c_fclose(fh);
-          let sub_body: Vec(u8) = Vec(u8)::new();
-          if process_src(raw_buf.as_slice(), dir_of_path(path_sl), mut_of(sub_body), mods_out, s_bytes, s_starts, s_lens) == false {
-            ok = false;
-          } else {
-            push_bytes(mods_out, "let ");
-            push_imp_name(mods_out, mod_idx);
-            push_bytes(mods_out, " = module {\n// @file ");
-            push_bytes(mods_out, path_sl);
-            push_bytes(mods_out, "\n");
-            push_bytes(mods_out, sub_body.as_slice());
-            push_bytes(mods_out, "\n};\n");
-          }
-          sub_body.deinit();
-          raw_buf.deinit();
-        }
-        path_buf.deinit();
-        if ok { push_imp_name(body_out, mod_idx);
+        let mod_idx: i64 = import_module(spec, cur_dir, mods_out, s_bytes, s_starts, s_lens)!;
+        if mod_idx < 0 { ok = false; } else {
+          push_imp_name(body_out, mod_idx as u64);
           i = tup.2;
         }
+      }
+    } else if match_fstring(src, i) {
+      if deref(fm) < 0 { deref(fm) = import_module("std::fmt", cur_dir, mods_out, s_bytes, s_starts, s_lens)!; }
+      if deref(fm) < 0 { ok = false; } else {
+        let end_f: u64 = skip_quoted(src, i + 1);
+        for fi in i..end_f { body_out.push(src[fi]); };
+        i = end_f;
       }
     } else { body_out.push(c);
       i = i + 1;
@@ -274,7 +338,7 @@ pub {
     let mods_out: Vec(u8) = Vec(u8)::new();
     let body_out: Vec(u8) = Vec(u8)::new();
     let root_dir: Slice(u8) = dir_of_path(current_src_path);
-    let ok: bool = process_src(src, root_dir, mut_of(body_out), mut_of(mods_out), mut_of(s_bytes), mut_of(s_starts), mut_of(s_lens));
+    let ok: bool = process_file(src, root_dir, mut_of(body_out), mut_of(mods_out), mut_of(s_bytes), mut_of(s_starts), mut_of(s_lens));
     if ok {
       push_bytes(out, mods_out.as_slice());
       push_bytes(out, "// @file <root>\n");

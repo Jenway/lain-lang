@@ -1,10 +1,76 @@
 let option = import("std::option");
+let mem = import("std::mem");
 let os = import("std::os");
+let bytes = import("std::bytes");
+use import("std::collections")::{ Vec };
+use mem::{ OomErr };
 use import("std::path")::{ Path };
 
 let OptSlice = option.Option(MutSlice(u8));
 
 use os.{ IoErr };
+
+@extern(abi = "C", link = "fopen")
+let c_fopen = func(path: Ref(u8), mode: Ref(u8)) -> Mut(u8);
+
+@extern(abi = "C", link = "fclose")
+let c_fclose = func(f: Mut(u8)) -> c_int;
+
+@extern(abi = "C", link = "fseek")
+let c_fseek = func(f: Mut(u8), offset: c_long, whence: c_int) -> c_int;
+
+@extern(abi = "C", link = "ftell")
+let c_ftell = func(f: Mut(u8)) -> c_long;
+
+@extern(abi = "C", link = "fread")
+let c_fread = func(buf: Mut(u8), size: c_size, count: c_size, f: Mut(u8)) -> c_size;
+
+@extern(abi = "C", link = "fwrite")
+let c_fwrite = func(buf: Ref(u8), size: c_size, count: c_size, f: Mut(u8)) -> c_size;
+
+comptime if is_vm() {
+  @extern(abi = "C", link = "remove")
+  let c_remove = func(path: Ref(u8)) -> c_int;
+} else if is_windows() {
+  @extern(abi = "C", link = "DeleteFileA")
+  let w_delete_file = func(path: Ref(u8)) -> c_int;
+} else {
+  @extern(abi = "C", link = "unlink")
+  let p_unlink = func(path: Ref(u8)) -> c_int;
+}
+
+let alloc_cstr = func(s: Slice(u8)) -> Mut(u8) {
+  let p: Mut(u8) = ptr_cast(Mut(u8), mem::alloc_bytes(s.len + 1));
+  if is_null(p) { return p; }
+  mem::copy_bytes(p, s.ptr, s.len);
+  deref(p + s.len) = 0;
+  return p;
+};
+
+pub let open_handle = func(path: Slice(u8), mode: Slice(u8)) -> Mut(u8) {
+  let cpath: Mut(u8) = alloc_cstr(path);
+  if is_null(cpath) { return null_ref(Mut(u8)); }
+  let cmode: Mut(u8) = alloc_cstr(mode);
+  if is_null(cmode) {
+    mem::free_bytes(cpath as u64);
+    return null_ref(Mut(u8));
+  }
+  let f: Mut(u8) = c_fopen(cpath, cmode);
+  mem::free_bytes(cmode as u64);
+  mem::free_bytes(cpath as u64);
+  return f;
+};
+
+pub let close_handle = func(h: Mut(u8)) {
+  if is_null(h) == false {
+    let _r: c_int = c_fclose(h);
+  }
+};
+
+pub let write_handle = func(h: Mut(u8), data: Slice(u8)) -> u64 {
+  if data.len == 0 { return 0; }
+  return c_fwrite(data.ptr, 1, data.len, h) as u64;
+};
 
 pub let File = module {
   pub {
@@ -13,17 +79,12 @@ pub let File = module {
     };
 
     let drop = func(f: Mut(Self)) {
-      let h: Mut(u8) = deref(f).handle;
-      if is_null(h) == false {
-        os.c_fclose(h);
-      }
+      close_handle(deref(f).handle);
     };
 
     let open = func(path: Slice(u8), mode: Slice(u8)) -> Self !{ IoErr } {
-      let h: Mut(u8) = os.open_file(path, mode);
-      if is_null(h) {
-        perform IoErr.fail(1);
-      }
+      let h: Mut(u8) = open_handle(path, mode);
+      if is_null(h) { perform IoErr.fail(1); }
       return Self { handle: h };
     };
 
@@ -32,52 +93,113 @@ pub let File = module {
     };
 
     let read = func(f: Mut(Self), buf: MutSlice(u8)) -> u64 !{ IoErr } {
-      let h: Mut(u8) = deref(f).handle;
-      let got: c_size = os.c_fread(buf.ptr, 1, buf.len, h);
-      return got as u64;
+      return c_fread(buf.ptr, 1, buf.len, deref(f).handle) as u64;
     };
 
     let write = func(f: Mut(Self), data: Slice(u8)) -> u64 !{ IoErr } {
-      let h: Mut(u8) = deref(f).handle;
-      let wrote: c_size = if data.len > 0 { os.c_fwrite(data.ptr, 1, data.len, h) } else { 0 };
-      if wrote != data.len {
-        perform IoErr.fail(2);
-      }
-      return wrote as u64;
+      let wrote: u64 = write_handle(deref(f).handle, data);
+      if wrote != data.len { perform IoErr.fail(2); }
+      return wrote;
     };
   };
 };
 
 pub let exists = func(path: Slice(u8)) -> bool {
-  return os.file_exists(path);
+  let f: Mut(u8) = open_handle(path, "rb");
+  if is_null(f) { return false; }
+  close_handle(f);
+  return true;
 };
 
 pub let read_bytes = func(path: Slice(u8)) -> OptSlice.Opt {
-  return os.read_file_slice(path);
+  let f: Mut(u8) = open_handle(path, "rb");
+  if is_null(f) { return OptSlice.Opt.None { }; }
+  if c_fseek(f, 0, 2) != 0 {
+    close_handle(f);
+    return OptSlice.Opt.None { };
+  }
+  let sz: c_long = c_ftell(f);
+  if sz < 0 {
+    close_handle(f);
+    return OptSlice.Opt.None { };
+  }
+  if c_fseek(f, 0, 0) != 0 {
+    close_handle(f);
+    return OptSlice.Opt.None { };
+  }
+  let want: u64 = sz as u64;
+  let buf: Mut(u8) = ptr_cast(Mut(u8), mem::alloc_bytes(want + 1));
+  if is_null(buf) {
+    close_handle(f);
+    return OptSlice.Opt.None { };
+  }
+  let got: c_size = c_fread(buf, 1, want, f);
+  close_handle(f);
+  if got != want {
+    mem::free_bytes(buf as u64);
+    return OptSlice.Opt.None { };
+  }
+  deref(buf + got) = 0;
+  return OptSlice.Opt.Some { make_slice(MutSlice(u8), buf, got) };
 };
 
 pub let write_bytes = func(path: Slice(u8), data: Slice(u8)) -> bool {
-  return os.write_file_bool(path, data);
+  let f: Mut(u8) = open_handle(path, "wb");
+  if is_null(f) { return false; }
+  let wrote: u64 = write_handle(f, data);
+  let rc: c_int = c_fclose(f);
+  return (rc == 0) and (wrote == data.len);
 };
 
 pub let remove = func(path: Slice(u8)) -> bool {
-  return os.remove_file(path) == 0;
+  let cpath: Mut(u8) = alloc_cstr(path);
+  if is_null(cpath) { return false; }
+  let ok: bool = false;
+  comptime if is_vm() {
+    ok = c_remove(cpath) == 0;
+  } else if is_windows() {
+    ok = w_delete_file(cpath) != 0;
+  } else {
+    ok = p_unlink(cpath) == 0;
+  }
+  mem::free_bytes(cpath as u64);
+  return ok;
 };
 
 pub let exists_path = func(path: Path::Self) -> bool {
-  return os.file_exists(path.raw);
+  return exists(path.raw);
 };
 
 pub let read_path = func(path: Path::Self) -> OptSlice.Opt {
-  return os.read_file_slice(path.raw);
+  return read_bytes(path.raw);
 };
 
 pub let write_path = func(path: Path::Self, data: Slice(u8)) -> bool {
-  return os.write_file_bool(path.raw, data);
+  return write_bytes(path.raw, data);
 };
 
 pub let remove_path = func(path: Path::Self) -> bool {
-  return os.remove_file(path.raw) == 0;
+  return remove(path.raw);
+};
+
+pub let same_content = func(a: Path::Self, b: Path::Self) -> bool {
+  let oa = read_bytes(a.raw);
+  let ob = read_bytes(b.raw);
+  return match oa {
+    None => false,
+    Some(ba) => match ob {
+      None => {
+        mem::free_bytes(ba.ptr as u64);
+        false
+      },
+      Some(bb) => {
+        let same: bool = bytes::eq(ba, bb);
+        mem::free_bytes(ba.ptr as u64);
+        mem::free_bytes(bb.ptr as u64);
+        same
+      },
+    },
+  };
 };
 
 pub let copy = func(src: Slice(u8), dst: Slice(u8)) !{ IoErr } {
@@ -91,6 +213,24 @@ pub let copy = func(src: Slice(u8), dst: Slice(u8)) !{ IoErr } {
     let n: u64 = File.read(in_p, chunk)!;
     if n == 0 { break pump; }
     let part: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), chunk.ptr), n);
-    let wrote: u64 = File.write(out_p, part)!;
+    let _w: u64 = File.write(out_p, part)!;
   };
+};
+
+pub let read_all_handle = func(fh: Mut(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  let chunk: MutSlice(u8) = mem::alloc_slice(4096);
+  loop pump() {
+    let got: u64 = c_fread(chunk.ptr, 1, chunk.len, fh) as u64;
+    if got == 0 { break pump; }
+    out.extend_slice(make_slice(Slice(u8), ptr_cast(Ref(u8), chunk.ptr), got));
+  };
+  mem::free_slice(chunk);
+};
+
+pub let read_all_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let fh: Mut(u8) = open_handle(path, "rb");
+  if is_null(fh) { return false; }
+  read_all_handle(fh, out);
+  close_handle(fh);
+  return true;
 };

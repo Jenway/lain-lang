@@ -1,7 +1,7 @@
 let diag = import("std::diag");
 use import("std::collections")::{ Vec };
 use import("std::err")::{ Fail };
-use import("std::mem")::{ Allocator, UnifiedAlloc, OomErr };
+use import("std::mem")::{ Allocator, OomErr };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq, sub };
 use import("frontend::syntax::span")::{ SourceId, Span };
@@ -13,11 +13,11 @@ pub {
   let ParseFail = Fail(ParseErr);
 };
 
-let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
+let Parser = func() -> Module {
   return module {
     let OpHit = struct { ok: bool, op: BinOp, prec: u32 };
     let FnTail = struct { ret: Option(ExprId), effects: IdRange };
-    let Attr = struct { link: Span, lib: Span };
+    let Attr = struct { link: Span, lib: Span, abi: Span };
 
     pub {
       let Self = struct {
@@ -133,11 +133,31 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
       let parse_opt_after = func(c: Mut(Self), tok: u8, is_type: bool) !{ OomErr, ParseFail } -> Option(ExprId) {
         if want_punct(c, tok) == false { return no_expr() }
         some_expr(if is_type { parse_ns(c, false)! } else { parse_expr(c)! }) };
+      let parse_attrs = func(c: Mut(Self)) !{ ParseFail } -> u8 {
+        let af: u8 = 0;
+        while cur_punct(c, 35) {
+          if (group_at(c, 1, Delim::Bracket) == false) or (ident_at(c, 2) == false) {
+            let bsp: Span = cur_span(c);
+            bump(c);
+            if cur_group(c, Delim::Bracket) { bump(c) }
+            fail_kind(c, "BadAttribute", ParseErr::UnexpectedToken(bsp), bsp)!
+          }
+          let an: Slice(u8) = text_at(c, c.pos + 2);
+          if eq(an, "noalias") { af = af | 1; bump(c); bump(c) }
+          else if eq(an, "no_reloc") { af = af | 2; bump(c); bump(c) }
+          else {
+            let usp: Span = span_at(c, c.pos + 2);
+            bump(c);
+            bump(c);
+            fail_kind(c, "UnknownAttribute", ParseErr::UnexpectedToken(usp), usp)!
+          } };
+        return af };
       let parse_typed_name = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Param {
         let sp: Span = cur_span(c);
+        let af: u8 = parse_attrs(c)!;
         let name: Span = expect_ident(c)!;
         expect_punct(c, 58)!;
-        Param { name: name, ty: parse_ns(c, false)!, span: Span::merge(sp, c.last) } };
+        Param { name: name, ty: parse_ns(c, false)!, span: Span::merge(sp, c.last), noalias: (af & 1) != 0 } };
       let parse_expr_list = func(c: Mut(Self), d: Delim, is_type: bool) !{ OomErr, ParseFail } -> IdRange {
         let base: u64 = c.expr_buf.len();
         enter_group(c, d)!;
@@ -246,6 +266,15 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         if want_punct(c, 64) { let merged: Span = Span::merge(sp, expect_ident(c)!);
           return parse_postfix(c, add_expr(c, Expr::Ident(merged), merged)!)! }
         if want_punct(c, OP_COLON2) { return parse_postfix(c, add_expr_to(c, sp, Expr::Path(parse_colon_path(c, Option(Span)::none())!))!)! }
+        if cur_punct(c, 35) {
+          let af: u8 = parse_attrs(c)!;
+          let nr: bool = (af & 2) != 0;
+          if cur_ident(c, "struct") { bump(c);
+            if sigil_group(c, 63) { bump(c); bump(c) }
+            return add_expr_to(c, sp, Expr::Struct(StructExpr { fields: parse_field_defs(c, false)!, no_reloc: nr }))! }
+          if cur_ident(c, "enum") { return parse_enum_expr(c, sp, nr)! }
+          fail_tok(c, cur_span(c))!
+        }
         if ident_at(c, 0) { return parse_word(c, id, sp)! }
         if let Open(d) = n { return parse_group_expr(c, id, d, sp)! }
         let Some(lk) = lit_opt(n) else { fail_tok(c, sp)! };
@@ -258,14 +287,14 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         if eq(w, "if") { return parse_if_at(c)! }
         if eq(w, "match") { return parse_match_expr(c, sp)! }
         if eq(w, "func") { return parse_func_expr(c, sp)! }
-        if eq(w, "enum") { return parse_enum_expr(c, sp)! }
+        if eq(w, "enum") { return parse_enum_expr(c, sp, false)! }
         if eq(w, "effect") { return parse_effect_expr(c, sp)! }
         if eq(w, "perform") { return parse_perform_expr(c, sp)! }
         if eq(w, "handle") { return parse_handle_expr(c, sp)! }
         if eq(w, "loop") { return parse_loop_expr(c, sp)! }
         if eq(w, "struct") { bump(c);
           if sigil_group(c, 63) { bump(c);
-            bump(c) } return add_expr_to(c, sp, Expr::Struct(StructExpr { fields: parse_field_defs(c, false)! }))! }
+            bump(c) } return add_expr_to(c, sp, Expr::Struct(StructExpr { fields: parse_field_defs(c, false)!, no_reloc: false }))! }
         if eq(w, "module") { bump(c);
           return add_expr_to(c, sp, Expr::ModuleLit(parse_group_decls(c)!))! }
         if eq(w, "sig") and group_at(c, 1, Delim::Brace) { bump(c);
@@ -349,12 +378,12 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
           kind: if is_tl { WitnessKind::TypeLet } else if is_named { WitnessKind::NamedSig } else { WitnessKind::UnnamedConstraint },
           name: nm, sig_expr: parse_ns(c, false)!, default_expr: if is_tl { no_expr() } else { parse_opt_after(c, 61, false)! }, span: Span::merge(sp, c.last)
         })! };
-      let parse_enum_expr = func(c: Mut(Self), sp: Span) !{ OomErr, ParseFail } -> ExprId {
+      let parse_enum_expr = func(c: Mut(Self), sp: Span, no_reloc: bool) !{ OomErr, ParseFail } -> ExprId {
         bump(c);
         let tag: Option(ExprId) = parse_opt_paren(c)!;
         let start: u32 = deref(c.out).variants.len() as u32;
         each_group(c, Delim::Brace, false, func(c: Mut(Self)) !{ OomErr, ParseFail } { parse_variant(c)! })!;
-        add_expr_to(c, sp, Expr::Enum(EnumExpr { tag_ty: tag, variants: rng_from(start, deref(c.out).variants.len() as u32) }))! };
+        add_expr_to(c, sp, Expr::Enum(EnumExpr { tag_ty: tag, variants: rng_from(start, deref(c.out).variants.len() as u32), no_reloc: no_reloc }))! };
       let parse_variant = func(c: Mut(Self)) !{ OomErr, ParseFail } {
         let sp: Span = cur_span(c);
         let name: Span = expect_ident(c)!;
@@ -418,7 +447,7 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         arms.push(HandleArm { eff: eff, op_name: op, bind_name: bind, binds: rng_from(bstart, deref(c.out).params.len() as u32), body: hbody, span: Span::merge(sp, c.last) })! };
       let push_binder = func(c: Mut(Self)) !{ OomErr } {
         let b: Span = expect_ident(c)!;
-        deref(c.out).params.push(Param { name: b, ty: ExprId { idx: 0 }, span: b })! };
+        deref(c.out).params.push(Param { name: b, ty: ExprId { idx: 0 }, span: b, noalias: false })! };
       let parse_loop_expr = func(c: Mut(Self), sp: Span) !{ OomErr, ParseFail } -> ExprId {
         bump(c);
         let lbl: Option(Span) = if (cur_ident(c, "while") == false) and (cur_group(c, Delim::Paren) == false) and (cur_group(c, Delim::Brace) == false) and peek_some(c) { some_span(expect_ident(c)!) } else { no_span() };
@@ -442,7 +471,7 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         let pstart: u32 = deref(c.out).params.len() as u32;
         for pi in (0 as u32)..ptys.len {
           let pty: ExprId = deref(c.out).expr_lists.get((ptys.start + pi) as u64);
-          deref(c.out).params.push(Param { name: expr_span(c, pty), ty: pty, span: expr_span(c, pty) })!;
+          deref(c.out).params.push(Param { name: expr_span(c, pty), ty: pty, span: expr_span(c, pty), noalias: false })!;
         };
         let fe: ExprId = add_expr(c, Expr::Func(FuncExpr { params: rng_from(pstart, deref(c.out).params.len() as u32), has_captures: false, captures: no_range(), witnesses: no_range(), contexts: no_range(), ret_ty: some_expr(rty), effects: effs, body: ExprId { idx: 0 } }), sp)!;
         if closure == false { return fe }
@@ -538,7 +567,7 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         BlockExpr { stmts: rng_from(start, deref(c.out).stmt_lists.len() as u32), tail: tail } };
       let is_ctrl_kw = func(c: Mut(Self)) -> bool {
         let w: Slice(u8) = word_at(c);
-        return eq(w, "comptime") or eq(w, "while") or eq(w, "for") or eq(w, "break") or eq(w, "continue") or eq(w, "return") };
+        return eq(w, "comptime") or eq(w, "while") or eq(w, "for") or eq(w, "break") or eq(w, "continue") or eq(w, "return") or eq(w, "on_abort") };
       let parse_let_stmt = func(c: Mut(Self), sp: Span, stmts: Mut(Vec(StmtId))) !{ OomErr, ParseFail } -> Option(ExprId) {
         bump(c);
         if cur_group(c, Delim::Paren) or (ident_at(c, 0) and (punct_at(c, 1, 58) or punct_at(c, 1, 61))) { return parse_plain_let(c, sp, stmts)! }
@@ -570,6 +599,7 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         else if want_kw(c, "for") { parse_for_stmt(c, sp, false)! }
         else if want_kw(c, "break") { parse_break(c, sp)! }
         else if want_kw(c, "continue") { parse_continue(c, sp)! }
+        else if want_kw(c, "on_abort") { add_stmt_to(c, sp, Stmt::OnAbort(parse_block(c)!))! }
         else { bump(c);
           parse_return(c, sp)! };
         stmts.push(st)!;
@@ -666,8 +696,10 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
       let parse_fn_params = func(c: Mut(Self)) !{ OomErr, ParseFail } -> IdRange {
         let items: Vec(Param) = Vec(Param)::with_alloc(c.frames.alloc);
         enter_group(c, Delim::Paren)!;
-        while peek_some(c) { items.push(parse_typed_name(c)!)!;
-          expect_comma_or_end(c)! }
+        while peek_some(c) { let p0: u32 = c.pos;
+          items.push(parse_typed_name(c)!)!;
+          expect_comma_or_end(c)!;
+          if c.pos == p0 { break } }
         leave_group(c);
         let start: u32 = deref(c.out).params.len() as u32;
         for pi in 0..items.len() { deref(c.out).params.push(items.get(pi))! }
@@ -716,15 +748,24 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
           bump(c);
           parse_decl(c)!;
           return }
+        let af: u8 = if cur_punct(c, 35) { parse_attrs(c)! } else { 0 };
         let d: Decl = if want_punct(c, 64) { parse_attr_decl(c)! }
         else if cur_ident(c, "comptime") { parse_comptime_decl(c)! }
         else { parse_plain_decl(c)! };
+        if (af & 2) != 0 {
+          if let Let(ld) = d {
+            let ex: Expr = expr_of(c, ld.init);
+            if let Struct(se) = ex { let _u1 = deref(c.out).exprs.set(ld.init.idx as u64, Expr::Struct(StructExpr { fields: se.fields, no_reloc: true })); }
+            else if let Enum(ee) = ex { let _u2 = deref(c.out).exprs.set(ld.init.idx as u64, Expr::Enum(EnumExpr { tag_ty: ee.tag_ty, variants: ee.variants, no_reloc: true })); }
+          }
+        }
         want_punct(c, 59);
         c.decl_buf.push(add_decl(c, d, Span::merge(sp, c.last))!)! };
       let parse_attr_decl = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
         let an: Span = expect_ident(c)!;
         if eq(Span::slice(an, c.text), "extern") == false { fail_tok(c, an)! }
-        let at: Mut(Attr) = mut_of(Attr { link: Span::make(an.src, 0, 0), lib: Span::make(an.src, 0, 0) });
+        let at_val: Attr = Attr { link: Span::make(an.src, 0, 0), lib: Span::make(an.src, 0, 0), abi: Span::make(an.src, 0, 0) };
+        let at: Mut(Attr) = mut_of(at_val);
         if cur_group(c, Delim::Paren) {
           enter_group(c, Delim::Paren)!;
           while peek_some(c) { apply_attr(c, at)! }
@@ -737,7 +778,7 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         expect_kw(c, "func")!;
         let params: IdRange = parse_fn_params(c)!;
         let tail: FnTail = parse_fn_tail(c)!;
-        Decl::Extern(ExternDecl { is_pub: is_pub, name: name, params: params, effects: tail.effects, ret: tail.ret, link: if at.link.end > 0 { at.link } else { name }, lib: at.lib }) };
+        Decl::Extern(ExternDecl { is_pub: is_pub, name: name, params: params, effects: tail.effects, ret: tail.ret, link: if at.link.end > 0 { at.link } else { name }, lib: at.lib, abi: at.abi }) };
       let apply_attr = func(c: Mut(Self), at: Mut(Attr)) !{ OomErr, ParseFail } {
         let k: Span = expect_ident(c)!;
         expect_punct(c, 61)!;
@@ -746,7 +787,8 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         if v.end < (v.start + 2) { return }
         let unq: Span = Span::make(v.src, v.start + 1, v.end - 1);
         if eq(Span::slice(k, c.text), "link") { at.link = unq }
-        if eq(Span::slice(k, c.text), "lib") { at.lib = unq } };
+        if eq(Span::slice(k, c.text), "lib") { at.lib = unq }
+        if eq(Span::slice(k, c.text), "abi") { at.abi = unq } };
       let parse_plain_decl = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
         let is_pub: bool = want_kw(c, "pub");
         if is_pub and cur_group(c, Delim::Brace) { return Decl::PubBlock(parse_group_decls(c)!) }
@@ -766,7 +808,7 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
         let params: IdRange = parse_fn_params(c)!;
         let tail: FnTail = parse_fn_tail(c)!;
         expect_punct(c, 61)!;
-        Decl::Extern(ExternDecl { is_pub: is_pub, name: name, params: params, effects: tail.effects, ret: tail.ret, link: expect_ident(c)!, lib: Span::make(name.src, 0, 0) }) };
+        Decl::Extern(ExternDecl { is_pub: is_pub, name: name, params: params, effects: tail.effects, ret: tail.ret, link: expect_ident(c)!, lib: Span::make(name.src, 0, 0), abi: Span::make(name.src, 0, 0) }) };
       let parse_context_decl = func(c: Mut(Self), is_pub: bool) !{ OomErr, ParseFail } -> Decl {
         let p: Param = parse_typed_name(c)!;
         expect_punct(c, 61)!;
@@ -784,21 +826,33 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
           return Decl::ComptimeFor(ComptimeForDecl { var_name: name, seq: parse_ns(c, false)!, body: parse_group_decls(c)!, span: Span::merge(csp, c.last) });
         }
         parse_comptime_if_decl(c)! };
-      let parse_comptime_if_decl = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
-        bump(c);
+      let parse_comptime_if_body = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
         expect_kw(c, "if")!;
         let cond: ExprId = parse_ns(c, true)!;
         let then_d: IdRange = parse_group_decls(c)!;
         Decl::ComptimeIf(ComptimeIfDecl { cond: cond, then_decls: then_d, else_decls: if want_kw(c, "else") { parse_else_decls(c)! } else { no_range() } }) };
+      let parse_comptime_if_decl = func(c: Mut(Self)) !{ OomErr, ParseFail } -> Decl {
+        bump(c);
+        parse_comptime_if_body(c)! };
       let parse_else_decls = func(c: Mut(Self)) !{ OomErr, ParseFail } -> IdRange {
-        if cur_ident(c, "comptime") == false { return parse_group_decls(c)! }
-        let nsp: Span = cur_span(c);
-        let d: DeclId = add_decl(c, parse_comptime_if_decl(c)!, Span::merge(nsp, c.last))!;
-        let start: u32 = deref(c.out).decl_lists.len() as u32;
-        deref(c.out).decl_lists.push(d)!;
-        rng_from(start, deref(c.out).decl_lists.len() as u32) };
+        if cur_ident(c, "comptime") {
+          let nsp: Span = cur_span(c);
+          bump(c);
+          let d: DeclId = add_decl(c, parse_comptime_if_body(c)!, Span::merge(nsp, c.last))!;
+          let start: u32 = deref(c.out).decl_lists.len() as u32;
+          deref(c.out).decl_lists.push(d)!;
+          return rng_from(start, deref(c.out).decl_lists.len() as u32);
+        }
+        if cur_ident(c, "if") {
+          let nsp2: Span = cur_span(c);
+          let d2: DeclId = add_decl(c, parse_comptime_if_body(c)!, Span::merge(nsp2, c.last))!;
+          let start2: u32 = deref(c.out).decl_lists.len() as u32;
+          deref(c.out).decl_lists.push(d2)!;
+          return rng_from(start2, deref(c.out).decl_lists.len() as u32);
+        }
+        return parse_group_decls(c)! };
 
-      let run = func(raw: Ref(RawAst()), text: Slice(u8), alloc: al::Self) !{ OomErr, ParseFail } -> AstModule() {
+      let run = func(raw: Ref(RawAst()), text: Slice(u8), alloc: Allocator::Self) !{ OomErr, ParseFail } -> AstModule() {
         let out0: AstModule() = AstModule()::with_alloc(raw.src, alloc);
         let c0: Self = Self { raw: raw, text: text, src: raw.src, out: mut_of(out0), pos: 0, end: raw.tok_count() as u32, frames: Vec(u32)::with_alloc(alloc), decl_buf: Vec(DeclId)::with_alloc(alloc), expr_buf: Vec(ExprId)::with_alloc(alloc), last: Span::empty(raw.src, 0), no_struct: false };
         out0.top_decls = parse_decls(mut_of(c0))!;
@@ -807,6 +861,6 @@ let Parser = func() ?{ al: Allocator = UnifiedAlloc } -> Module {
   };
 };
 
-pub let parse = func(raw: Ref(RawAst()), text: Slice(u8), alloc: al::Self) ?{ al: Allocator = UnifiedAlloc } !{ OomErr, ParseFail } -> AstModule() {
+pub let parse = func(raw: Ref(RawAst()), text: Slice(u8), alloc: Allocator::Self) !{ OomErr, ParseFail } -> AstModule() {
   let P = Parser();
   return reloc(P::run(raw, text, alloc)!) };
