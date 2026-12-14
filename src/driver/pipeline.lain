@@ -41,12 +41,48 @@ use import("frontend::expand::macros")::{ expand_with_macros };
 
 pub context out_fp: Mut(u8) = null_ref(Mut(u8));
 
+let FileBuf = struct {
+  buf: Mut(u8),
+  len: u64,
+  cap: u64,
+};
+
+let file_buf: FileBuf = FileBuf { buf: null_ref(Mut(u8)), len: 0, cap: 0 };
+
+let file_sink_flush = func() @{ out_fp } {
+  let fb: Mut(FileBuf) = mut_of(file_buf);
+  if (deref(fb).len > 0) and (is_null(out_fp) == false) {
+    let s: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), deref(fb).buf), deref(fb).len);
+    let _w: u64 = fs::write_handle(out_fp, s);
+    deref(fb).len = 0;
+  }
+};
+
 let FileSink: Sink = module {
   pub let write = func(s: Slice(u8)) @{ out_fp } -> () {
-    if is_null(out_fp) == false {
-      if s.len > 0 { let _w: u64 = fs::write_handle(out_fp, s);
+    if is_null(out_fp) or (s.len == 0) { return; }
+    let fb: Mut(FileBuf) = mut_of(file_buf);
+    if is_null(deref(fb).buf) {
+      let cap: u64 = 262144;
+      let raw: u64 = mem::alloc_bytes(cap);
+      if raw == 0 {
+        let _w: u64 = fs::write_handle(out_fp, s);
+        return;
       }
+      deref(fb).buf = ptr_cast(Mut(u8), raw);
+      deref(fb).cap = cap;
+      deref(fb).len = 0;
     }
+    if s.len >= deref(fb).cap {
+      file_sink_flush();
+      let _w: u64 = fs::write_handle(out_fp, s);
+      return;
+    }
+    if (deref(fb).len + s.len) > deref(fb).cap {
+      file_sink_flush();
+    }
+    mem::copy_bytes(deref(fb).buf + deref(fb).len, s.ptr, s.len);
+    deref(fb).len = deref(fb).len + s.len;
   };
 };
 
@@ -410,13 +446,15 @@ let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: S
     }
     let ce0: u64 = trace::span_begin();
     let ok: bool = @{ out_fp: fp } {
-      handle c99::emit_module_for_target(ir, entry, portable) ?{ out: FileSink } with {
+      let emitted: bool = handle c99::emit_module_for_target(ir, entry, portable) ?{ out: FileSink } with {
         return(v) => { trace::span_end("c99_emit", "compiler", ce0, 0);
           v },
         oom(_) => { trace::span_end("c99_emit", "compiler", ce0, 0);
           diag::emit_msg("c99", "Out of memory during C99 emission");
           false }
-      }
+      };
+      file_sink_flush();
+      emitted
     };
     fs::close_handle(fp);
     return ok;
@@ -524,13 +562,15 @@ pub {
       } else {
         let t_x64: u64 = trace::span_begin();
         ok = @{ out_fp: fp } {
-          handle x64::emit_coff_obj(ref_of(ir), entry) ?{ out: FileSink } with {
+          let emitted: bool = handle x64::emit_coff_obj(ref_of(ir), entry) ?{ out: FileSink } with {
             return(v) => v,
             oom(_) => {
               diag::emit_msg("x64", "Out of memory during x64 emission");
               false
             }
-          }
+          };
+          file_sink_flush();
+          emitted
         };
         trace::span_end("x64_emit", "compiler", t_x64, 0);
         trace::sample_resources();
