@@ -152,3 +152,134 @@ pub let prune_unreachable = func(m: Mut(IrModule), entry: Slice(u8)) !{ OomErr }
   proc_remap.deinit();
   data_remap.deinit();
 };
+
+let mix64 = func(h: u64, v: u64) -> u64 {
+  return (h ^ v) * 0x100000001b3;
+};
+
+let hash_proc = func(p: Ref(Proc), pid: u64) -> u64 {
+  let h: u64 = 0xcbf29ce484222325;
+  h = mix64(h, if p.is_pure { 1 } else { 0 });
+  h = mix64(h, p.ret_ty.bytes());
+  h = mix64(h, p.val_count);
+  h = mix64(h, p.params.len());
+  for pi in 0..p.params.len() {
+    h = mix64(h, p.params.get(pi).bytes() + 1);
+  };
+  let ni: u64 = p.insts.len();
+  h = mix64(h, ni);
+  for ii in 0..ni {
+    let ins: Ref(Inst) = p.insts.get_ref(ii);
+    h = mix64(h, ins.op as u64);
+    h = mix64(h, ins.dst);
+    let a_val: u64 = if (ins.op == Op::Call) and (ins.a == pid) { 0xffffffff } else { ins.a };
+    h = mix64(h, a_val);
+    h = mix64(h, ins.b);
+    h = mix64(h, ins.c);
+    h = mix64(h, ins.imm);
+    h = mix64(h, ins.aux);
+  };
+  return h;
+};
+
+let procs_identical = func(pa: Ref(Proc), pid_a: u64, pb: Ref(Proc), pid_b: u64) -> bool {
+  if pa.is_pure != pb.is_pure { return false; }
+  if pa.ret_ty != pb.ret_ty { return false; }
+  if pa.val_count != pb.val_count { return false; }
+  if pa.params.len() != pb.params.len() { return false; }
+  if pa.insts.len() != pb.insts.len() { return false; }
+  if pa.axioms.len() != pb.axioms.len() { return false; }
+  for pi in 0..pa.params.len() {
+    if pa.params.get(pi) != pb.params.get(pi) { return false; }
+  };
+  for axi in 0..pa.axioms.len() {
+    if pa.axioms.get(axi) != pb.axioms.get(axi) { return false; }
+  };
+  let ni: u64 = pa.insts.len();
+  for ii in 0..ni {
+    let ia: Ref(Inst) = pa.insts.get_ref(ii);
+    let ib: Ref(Inst) = pb.insts.get_ref(ii);
+    if ia.op != ib.op { return false; }
+    if ia.ty != ib.ty { return false; }
+    if ia.dst != ib.dst { return false; }
+    if ia.c != ib.c { return false; }
+    if ia.imm != ib.imm { return false; }
+    if ia.aux != ib.aux { return false; }
+    if ia.op == Op::Call {
+      let ca: u64 = if ia.a == pid_a { 0xffffffff } else { ia.a };
+      let cb: u64 = if ib.a == pid_b { 0xffffffff } else { ib.a };
+      if ca != cb { return false; }
+    } else {
+      if ia.a != ib.a { return false; }
+    }
+    if (ia.op == Op::Call) or (ia.op == Op::CallIndirect) {
+      for ai in 0..ia.c {
+        if pa.call_args.get(ia.b + ai) != pb.call_args.get(ib.b + ai) { return false; }
+      };
+    } else {
+      if ia.b != ib.b { return false; }
+    }
+  };
+  return true;
+};
+
+pub let dedup_procs = func(m: Mut(IrModule), entry: Slice(u8)) !{ OomErr } -> u64 {
+  let nprocs: u64 = m.procs.len();
+  if nprocs < 2 { return 0; }
+  let nbuckets: u64 = 1024;
+  while nbuckets < nprocs { nbuckets = nbuckets * 2; };
+  let buckets: Vec(i64) = Vec(i64)::filled(nbuckets, -1 as i64);
+  let next: Vec(i64) = Vec(i64)::filled(nprocs, -1 as i64);
+  let proc_remap: Vec(u64) = Vec(u64)::new();
+  for i in 0..nprocs { proc_remap.push(i); };
+
+  let merged: u64 = 0;
+  for pid in 0..nprocs {
+    let p: Ref(Proc) = m.procs.get_ref(pid);
+    let keep_distinct: bool = p.is_extern or (p.meta.len() > 0) or is_mangled_export(p.link_name) or ((entry.len > 0) and eq(p.name, entry));
+    if keep_distinct == false {
+      let h: u64 = hash_proc(p, pid);
+      let b: u64 = h & (nbuckets - 1);
+      let cur: i64 = buckets.get(b);
+      let found: i64 = -1 as i64;
+      while cur >= 0 {
+        let cand: u64 = cur as u64;
+        if procs_identical(m.procs.get_ref(cand), cand, p, pid) {
+          found = cur;
+          cur = -1 as i64;
+        } else {
+          cur = next.get(cand);
+        }
+      };
+      if found >= 0 {
+        proc_remap.set(pid, found as u64);
+        merged = merged + 1;
+      } else {
+        next.set(pid, buckets.get(b));
+        buckets.set(b, pid as i64);
+      }
+    }
+  };
+
+  if merged > 0 {
+    for k in 0..nprocs {
+      let kp: Mut(Proc) = m.procs.get_mut(k);
+      if kp.is_extern == false {
+        let ninst: u64 = kp.insts.len();
+        for pc in 0..ninst {
+          let ins: Mut(Inst) = kp.insts.get_mut(pc);
+          if ins.op == Op::Call {
+            if ins.a < nprocs { ins.a = proc_remap.get(ins.a); }
+          } else if (ins.op == Op::SymAddr) and (ins.aux == 1) {
+            if ins.a < nprocs { ins.a = proc_remap.get(ins.a); }
+          }
+        };
+      }
+    };
+  }
+
+  buckets.deinit();
+  next.deinit();
+  proc_remap.deinit();
+  return merged;
+};

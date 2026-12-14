@@ -1,6 +1,21 @@
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
-use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, op_uses_a, op_uses_b, replace_insts, relink_cf };
+
+let FieldSlot = struct {
+  base: u64,
+  off: u64,
+  bytes: u64,
+  ty: Ty,
+  store_cnt: u64,
+  store_pc: u64,
+  store_val: u64,
+  store_depth: u64,
+  min_load_pc: u64,
+  promoted_val: u64,
+  scalar_vid: u64,
+  next: i64,
+};
 
 let CacheEntry = struct {
   base: u64,
@@ -80,6 +95,50 @@ let is_block_sep = func(op: Op) -> bool {
   };
 };
 
+let find_or_add_field = func(
+  fields: Mut(Vec(FieldSlot)),
+  head_field: Mut(Vec(i64)),
+  escaped: Mut(Vec(bool)),
+  base: u64,
+  off: u64,
+  ty: Ty,
+  n_insts: u64
+) !{ OomErr } -> i64 {
+  let bytes: u64 = ty.bytes();
+  if bytes == 0 {
+    escaped.set(base, true);
+    return -1 as i64;
+  }
+  let cur: i64 = head_field.get(base);
+  while cur >= 0 {
+    let f: Ref(FieldSlot) = fields.get_ref(cur as u64);
+    if (f.off == off) and (f.ty == ty) {
+      return cur;
+    }
+    if (off < (f.off + f.bytes)) and (f.off < (off + bytes)) {
+      escaped.set(base, true);
+      return -1 as i64;
+    }
+    cur = f.next;
+  };
+  let idx: i64 = fields.len() as i64;
+  let old_head: i64 = head_field.get(base);
+  fields.push(FieldSlot {
+    base: base, off: off, bytes: bytes, ty: ty,
+    store_cnt: 0, store_pc: 0, store_val: 0, store_depth: 0,
+    min_load_pc: n_insts + 1, promoted_val: 0, scalar_vid: 0, next: old_head
+  });
+  head_field.set(base, idx);
+  return idx;
+};
+
+let mark_escaped = func(v: u64, vc: u64, lea_base: Ref(Vec(u64)), escaped: Mut(Vec(bool))) {
+  if (v > 0) and (v <= vc) {
+    let b: u64 = if lea_base.get(v) != 0 { lea_base.get(v) } else { v };
+    escaped.set(b, true);
+  }
+};
+
 pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
   let n: u64 = p.insts.len();
   if n == 0 { return 0; }
@@ -87,13 +146,13 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
 
   let is_alloca: Vec(bool) = Vec(bool)::filled(vc + 1, false);
   let escaped: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let has_lea: Vec(bool) = Vec(bool)::filled(vc + 1, false);
   let alloca_pc: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  let alloca_ty: Vec(Ty) = Vec(Ty)::filled(vc + 1, Ty::Void);
-  let store_cnt: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  let store_pc: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  let store_val: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  let store_depth: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  let min_load_pc: Vec(u64) = Vec(u64)::filled(vc + 1, n + 1);
+  let alloca_imm: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let lea_base: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let lea_off: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
+  let head_field: Vec(i64) = Vec(i64)::filled(vc + 1, -1 as i64);
+  let fields: Vec(FieldSlot) = Vec(FieldSlot)::new();
 
   let is_ro: Vec(bool) = Vec(bool)::filled(vc + 1, false);
   for axi in 0..p.axioms.len() {
@@ -102,9 +161,6 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
       _ => {},
     };
   };
-
-  let lea_base: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  let lea_off: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
 
   let depth: u64 = 0;
   for pc in 0..n {
@@ -116,86 +172,161 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
     }
 
     if op == Op::Alloca {
-      if (ins.dst > 0) and (ins.dst <= vc) and (ins.imm == 1) and (ins.ty != Ty::Void) {
+      if (ins.dst > 0) and (ins.dst <= vc) and (ins.imm >= 1) and (ins.ty != Ty::Void) {
         if is_alloca.get(ins.dst) {
           escaped.set(ins.dst, true);
         } else {
           is_alloca.set(ins.dst, true);
           alloca_pc.set(ins.dst, pc);
-          alloca_ty.set(ins.dst, ins.ty);
+          alloca_imm.set(ins.dst, ins.imm);
         }
+      } else if (ins.dst > 0) and (ins.dst <= vc) {
+        is_alloca.set(ins.dst, true);
+        escaped.set(ins.dst, true);
       }
     } else if op == Op::Lea {
       if (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and ((ins.b == 0) or (ins.c == 0)) {
-        if is_alloca.get(ins.a) {
-          escaped.set(ins.a, true);
+        let base: u64 = if lea_base.get(ins.a) != 0 { lea_base.get(ins.a) } else { ins.a };
+        let off: u64 = if lea_base.get(ins.a) != 0 { lea_off.get(ins.a) + ins.imm } else { ins.imm };
+        lea_base.set(ins.dst, base);
+        lea_off.set(ins.dst, off);
+        if is_alloca.get(base) {
+          has_lea.set(base, true);
         }
-        lea_base.set(ins.dst, ins.a);
-        lea_off.set(ins.dst, ins.imm);
       } else {
-        if (ins.a > 0) and (ins.a <= vc) { escaped.set(ins.a, true); }
-        if (ins.b > 0) and (ins.b <= vc) { escaped.set(ins.b, true); }
+        mark_escaped(ins.a, vc, ref_of(lea_base), mut_of(escaped));
+        mark_escaped(ins.b, vc, ref_of(lea_base), mut_of(escaped));
       }
     } else if op == Op::Load {
-      if (ins.a > 0) and (ins.a <= vc) and is_alloca.get(ins.a) {
-        if ins.ty != alloca_ty.get(ins.a) {
-          escaped.set(ins.a, true);
-        } else if pc < min_load_pc.get(ins.a) {
-          min_load_pc.set(ins.a, pc);
+      if (ins.a > 0) and (ins.a <= vc) {
+        let base: u64 = if lea_base.get(ins.a) != 0 { lea_base.get(ins.a) } else { ins.a };
+        let off: u64 = if lea_base.get(ins.a) != 0 { lea_off.get(ins.a) } else { 0 };
+        if is_alloca.get(base) and (escaped.get(base) == false) {
+          let fi: i64 = find_or_add_field(mut_of(fields), mut_of(head_field), mut_of(escaped), base, off, ins.ty, n)!;
+          if fi >= 0 {
+            let fp: Mut(FieldSlot) = fields.get_mut(fi as u64);
+            if pc < fp.min_load_pc { fp.min_load_pc = pc; }
+          }
         }
       }
     } else if op == Op::Store {
-      if (ins.a > 0) and (ins.a <= vc) { escaped.set(ins.a, true); }
-      if (ins.b > 0) and (ins.b <= vc) and is_alloca.get(ins.b) {
-        if ins.ty != alloca_ty.get(ins.b) {
-          escaped.set(ins.b, true);
-        } else {
-          store_cnt.set(ins.b, store_cnt.get(ins.b) + 1);
-          store_pc.set(ins.b, pc);
-          store_val.set(ins.b, ins.a);
-          store_depth.set(ins.b, depth);
+      mark_escaped(ins.a, vc, ref_of(lea_base), mut_of(escaped));
+      if (ins.b > 0) and (ins.b <= vc) {
+        let base: u64 = if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b };
+        let off: u64 = if lea_base.get(ins.b) != 0 { lea_off.get(ins.b) } else { 0 };
+        if is_alloca.get(base) and (escaped.get(base) == false) {
+          let fi: i64 = find_or_add_field(mut_of(fields), mut_of(head_field), mut_of(escaped), base, off, ins.ty, n)!;
+          if fi >= 0 {
+            let fp: Mut(FieldSlot) = fields.get_mut(fi as u64);
+            fp.store_cnt = fp.store_cnt + 1;
+            fp.store_pc = pc;
+            fp.store_val = ins.a;
+            fp.store_depth = depth;
+          }
         }
       }
     } else {
-      if (ins.a > 0) and (ins.a <= vc) { escaped.set(ins.a, true); }
-      if (ins.b > 0) and (ins.b <= vc) { escaped.set(ins.b, true); }
+      if op_uses_a(op) { mark_escaped(ins.a, vc, ref_of(lea_base), mut_of(escaped)); }
+      if op_uses_b(op) { mark_escaped(ins.b, vc, ref_of(lea_base), mut_of(escaped)); }
       if (op == Op::Call) or (op == Op::CallIndirect) {
         for ai in 0..ins.c {
           let av: u64 = p.call_args.get(ins.b + ai);
-          if (av > 0) and (av <= vc) { escaped.set(av, true); }
+          mark_escaped(av, vc, ref_of(lea_base), mut_of(escaped));
         };
       }
     }
   };
 
-  let changed: u64 = 0;
-  let promoted: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
-  for v in 1..(vc + 1) {
-    if is_alloca.get(v) and (escaped.get(v) == false) and (store_cnt.get(v) == 1) and (store_depth.get(v) == 0) {
-      let spc: u64 = store_pc.get(v);
-      let sval: u64 = store_val.get(v);
-      if (spc > alloca_pc.get(v)) and (min_load_pc.get(v) > spc) and (sval > 0) and (sval <= vc) and (sval != v) {
-        promoted.set(v, sval);
+  let need_split: bool = false;
+  for fi in 0..fields.len() {
+    let fp: Mut(FieldSlot) = fields.get_mut(fi);
+    let b: u64 = fp.base;
+    if escaped.get(b) == false {
+      let sval: u64 = fp.store_val;
+      if (fp.store_cnt == 1) and (fp.store_depth == 0) and (fp.store_pc > alloca_pc.get(b)) and (fp.min_load_pc > fp.store_pc) and (sval > 0) and (sval <= vc) and (sval != b) {
+        fp.promoted_val = sval;
+      } else if has_lea.get(b) or (alloca_imm.get(b) > 1) {
+        p.val_count = p.val_count + 1;
+        fp.scalar_vid = p.val_count;
+        need_split = true;
       }
     }
   };
 
+  let changed: u64 = 0;
   for pc in 0..n {
     let ins: Mut(Inst) = p.insts.get_mut(pc);
     if ins.op == Op::Load {
       if (ins.a > 0) and (ins.a <= vc) {
-        let pv: u64 = promoted.get(ins.a);
-        if pv != 0 {
-          ins.op = Op::Bitcast;
-          ins.a = pv;
-          ins.b = 0;
-          ins.c = 0;
-          ins.imm = 0;
-          changed = changed + 1;
+        let base: u64 = if lea_base.get(ins.a) != 0 { lea_base.get(ins.a) } else { ins.a };
+        let off: u64 = if lea_base.get(ins.a) != 0 { lea_off.get(ins.a) } else { 0 };
+        if is_alloca.get(base) and (escaped.get(base) == false) {
+          let cur: i64 = head_field.get(base);
+          while cur >= 0 {
+            let f: Ref(FieldSlot) = fields.get_ref(cur as u64);
+            if (f.off == off) and (f.ty == ins.ty) {
+              if f.promoted_val != 0 {
+                ins.op = Op::Bitcast;
+                ins.a = f.promoted_val;
+                ins.b = 0;
+                ins.c = 0;
+                ins.imm = 0;
+                changed = changed + 1;
+              } else if f.scalar_vid != 0 {
+                ins.a = f.scalar_vid;
+                changed = changed + 1;
+              }
+              cur = -1 as i64;
+            } else {
+              cur = f.next;
+            }
+          };
+        }
+      }
+    } else if ins.op == Op::Store {
+      if (ins.b > 0) and (ins.b <= vc) {
+        let base: u64 = if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b };
+        let off: u64 = if lea_base.get(ins.b) != 0 { lea_off.get(ins.b) } else { 0 };
+        if is_alloca.get(base) and (escaped.get(base) == false) {
+          let cur: i64 = head_field.get(base);
+          while cur >= 0 {
+            let f: Ref(FieldSlot) = fields.get_ref(cur as u64);
+            if (f.off == off) and (f.ty == ins.ty) {
+              if f.scalar_vid != 0 {
+                ins.b = f.scalar_vid;
+                changed = changed + 1;
+              }
+              cur = -1 as i64;
+            } else {
+              cur = f.next;
+            }
+          };
         }
       }
     }
   };
+
+  if need_split {
+    let next_insts: Vec(Inst) = Vec(Inst)::new();
+    for pc in 0..n {
+      let ins: Inst = p.insts.get(pc);
+      next_insts.push(ins);
+      if (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) and (escaped.get(ins.dst) == false) and (pc == alloca_pc.get(ins.dst)) {
+        let cur: i64 = head_field.get(ins.dst);
+        while cur >= 0 {
+          let f: Ref(FieldSlot) = fields.get_ref(cur as u64);
+          if f.scalar_vid != 0 {
+            next_insts.push(Inst { op: Op::Alloca, ty: f.ty, dst: f.scalar_vid, a: 0, b: 0, c: 0, imm: 1, aux: 0 });
+            changed = changed + 1;
+          }
+          cur = f.next;
+        };
+      }
+    };
+    replace_insts(p, reloc(next_insts));
+    relink_cf(p);
+    n = p.insts.len();
+  }
 
   let cache: Vec(CacheEntry) = Vec(CacheEntry)::new();
   for pc in 0..n {
@@ -213,7 +344,7 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
         base = lea_base.get(ptr);
         off = lea_off.get(ptr);
       }
-      if (base > 0) and (base <= vc) {
+      if (base > 0) and (base <= p.val_count) {
         let hit: u64 = cache_find(ref_of(cache), base, off, ins.ty);
         if hit != 0 {
           ins.op = Op::Bitcast;
@@ -222,9 +353,9 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
           ins.c = 0;
           ins.imm = 0;
           changed = changed + 1;
-        } else if (ins.dst > 0) and (ins.dst <= vc) {
-          let loc: bool = is_alloca.get(base) and (escaped.get(base) == false);
-          let ro: bool = is_ro.get(base);
+        } else if (ins.dst > 0) and (ins.dst <= p.val_count) {
+          let loc: bool = (base <= vc) and is_alloca.get(base) and (escaped.get(base) == false);
+          let ro: bool = (base <= vc) and is_ro.get(base);
           cache_set(mut_of(cache), base, off, ins.ty, ins.dst, loc, ro);
         }
       }
@@ -236,10 +367,10 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
         base = lea_base.get(ptr);
         off = lea_off.get(ptr);
       }
-      if (base > 0) and (base <= vc) {
-        let loc: bool = is_alloca.get(base) and (escaped.get(base) == false);
+      if (base > 0) and (base <= p.val_count) {
+        let loc: bool = (base <= vc) and is_alloca.get(base) and (escaped.get(base) == false);
         cache_invalidate_alias(mut_of(cache), base, loc);
-        if (ins.a > 0) and (ins.a <= vc) {
+        if (ins.a > 0) and (ins.a <= p.val_count) {
           cache_set(mut_of(cache), base, off, ins.ty, ins.a, loc, false);
         }
       } else {
@@ -251,16 +382,13 @@ pub let mem2reg_proc = func(p: Mut(Proc)) !{ OomErr } -> u64 {
   cache.deinit();
   is_alloca.deinit();
   escaped.deinit();
+  has_lea.deinit();
   alloca_pc.deinit();
-  alloca_ty.deinit();
-  store_cnt.deinit();
-  store_pc.deinit();
-  store_val.deinit();
-  store_depth.deinit();
-  min_load_pc.deinit();
+  alloca_imm.deinit();
   is_ro.deinit();
   lea_base.deinit();
   lea_off.deinit();
-  promoted.deinit();
+  head_field.deinit();
+  fields.deinit();
   return changed;
 };

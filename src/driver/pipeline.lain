@@ -16,7 +16,7 @@ use import("frontend::sema::hir")::{ HirModule, SemaFail, SemaErr, SemaErrKind }
 use import("kernel::target")::{ host_os, Os };
 use import("frontend::sema::checker")::{ check_module, check_module_with_target, check_module_with_target_alloc };
 use import("frontend::lower::emit")::{ lower_module, lower_module_with_prefix, LowerFail, lower_err_kind, lower_err_pos };
-use import("kernel::ir::model")::{ IrModule, Proc };
+use import("kernel::ir::model")::{ IrModule, Proc, Inst, Op, DataSeg };
 use import("kernel::ir::verify")::{ verify_module, VerifyErr, verify_err_kind };
 use import("kernel::ir::opt")::{
   OptPolicy, policy_fast, policy_vm, policy_full,
@@ -77,6 +77,40 @@ let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p:
     optimize_module_with_policy(ir, entry, pol);
   }
   trace::span_end("opt", "compiler", to0, 0);
+  if trace::trace_is_enabled() {
+    let n_insts: u64 = 0;
+    let n_const: u64 = 0;
+    let n_lea: u64 = 0;
+    let n_load: u64 = 0;
+    let n_store: u64 = 0;
+    let n_alloca: u64 = 0;
+    let n_data_bytes: u64 = 0;
+    for di in 0..ir.datas.len() {
+      let ds: Ref(DataSeg) = ir.datas.get_ref(di);
+      n_data_bytes = n_data_bytes + ds.bytes.len();
+    };
+    for pi in 0..ir.procs.len() {
+      let pr: Ref(Proc) = ir.procs.get_ref(pi);
+      for ii in 0..pr.insts.len() {
+        let ins: Ref(Inst) = pr.insts.get_ref(ii);
+        n_insts = n_insts + 1;
+        if ins.op == Op::Const { n_const = n_const + 1; }
+        else if ins.op == Op::Lea { n_lea = n_lea + 1; }
+        else if ins.op == Op::Load { n_load = n_load + 1; }
+        else if ins.op == Op::Store { n_store = n_store + 1; }
+        else if ins.op == Op::Alloca { n_alloca = n_alloca + 1; }
+      };
+    };
+    trace::counter("ir_procs", ir.procs.len());
+    trace::counter("ir_insts", n_insts);
+    trace::counter("ir_data_bytes", n_data_bytes);
+    trace::counter("ir_const", n_const);
+    trace::counter("ir_lea", n_lea);
+    trace::counter("ir_load", n_load);
+    trace::counter("ir_store", n_store);
+    trace::counter("ir_alloca", n_alloca);
+    trace::sample_resources();
+  }
   return 0;
 };
 
@@ -137,12 +171,14 @@ let run_after_lower = func(hir: Mut(HirModule), text: Slice(u8), entry: Slice(u8
       true },
     oom(_) => {
       trace::span_end("lower", "compiler", tl0, 0);
+  trace::sample_resources();
       diag::emit_msg("lower", "Out of memory during lowering");
       deref(res_out) = RunResult { ok: false, stage: 5, value: 1 };
       false
     },
     fail(e) => {
       trace::span_end("lower", "compiler", tl0, 0);
+  trace::sample_resources();
       diag::emit_span("lower", lower_err_kind(e), text, lower_err_pos(e));
       deref(res_out) = RunResult { ok: false, stage: 5, value: 2 };
       false
@@ -174,6 +210,7 @@ let run_sema_stage = func(ast: Mut(AstModule()), text: Slice(u8), target_os: Os,
   let ok: bool = handle check_module_with_target_alloc(ast, text, target_os, sema_al) with {
     return(hir) => {
       trace::span_end("sema", "compiler", sm0, 0);
+  trace::sample_resources();
       if hir.failed {
         HirModule::deinit(mut_of(hir));
         deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
@@ -183,12 +220,14 @@ let run_sema_stage = func(ast: Mut(AstModule()), text: Slice(u8), target_os: Os,
     },
     oom(_) => {
       trace::span_end("sema", "compiler", sm0, 0);
+  trace::sample_resources();
       diag::emit_msg("sema", "Out of memory during semantic analysis");
       deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
       false
     },
     fail(e) => {
       trace::span_end("sema", "compiler", sm0, 0);
+  trace::sample_resources();
       let code: u64 = sema_err_code(e);
       deref(res_out) = RunResult { ok: false, stage: 4, value: code };
       false
@@ -217,12 +256,14 @@ let run_parse_stage = func(expanded: Mut(RawAst()), text: Slice(u8), al: Allocat
       true },
     oom(_) => {
       trace::span_end("parse", "compiler", tp0, 0);
+  trace::sample_resources();
       diag::emit_msg("parse", "Out of memory during parsing");
       deref(res_out) = RunResult { ok: false, stage: 3, value: 1 };
       false
     },
     fail(e) => {
       trace::span_end("parse", "compiler", tp0, 0);
+  trace::sample_resources();
       deref(res_out) = RunResult { ok: false, stage: 3, value: parse_err_pos(e) };
       false
     }
@@ -244,12 +285,14 @@ let run_expand_stage = func(raw: Mut(RawAst()), text: Slice(u8), al: Allocator::
       true },
     oom(_) => {
       trace::span_end("expand", "compiler", te0, 0);
+  trace::sample_resources();
       diag::emit_msg("expand", "Out of memory during macro expansion");
       deref(res_out) = RunResult { ok: false, stage: 2, value: 1 };
       false
     },
     fail(_) => {
       trace::span_end("expand", "compiler", te0, 0);
+  trace::sample_resources();
       deref(res_out) = RunResult { ok: false, stage: 2, value: 2 };
       false
     }
@@ -348,6 +391,7 @@ pub let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: Os, i
     let tl: u64 = trace::span_begin();
     load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
     trace::span_end("loader", "compiler", tl, 0);
+    trace::sample_resources();
   }
   if load_ok == false {
     diag::emit_msg("loader", "Failed to load or bundle import");
@@ -430,14 +474,18 @@ pub {
       IrModule::deinit(mut_of(ir));
       return false;
     }
+    let t_lir: u64 = trace::span_begin();
     let buf: Vec(u8) = Vec(u8)::new();
     let ok: bool = handle {
       codec::encode_lir(ref_of(ir), entry, mut_of(buf));
+      trace::counter("lir_bytes", buf.len());
       fs::write_bytes(out_path, buf.as_slice())
     } with {
       return(v) => v,
       oom(_) => false
     };
+    trace::span_end("lir_emit", "compiler", t_lir, buf.len());
+    trace::sample_resources();
     buf.deinit();
     IrModule::deinit(mut_of(ir));
     return ok;
@@ -451,6 +499,7 @@ pub {
       return false;
     }
     let ok: bool = emit_c99_with_target(ref_of(ir), entry, out_path, target_os);
+    trace::sample_resources();
     if ok {
       if links_path.len > 0 {
         ok = handle write_link_libs(ref_of(ir), links_path) with { return(v) => v, oom(_) => false };
@@ -473,6 +522,7 @@ pub {
       if is_null(fp) {
         diag::emit_msg("x64", "Failed to open output object file");
       } else {
+        let t_x64: u64 = trace::span_begin();
         ok = @{ out_fp: fp } {
           handle x64::emit_coff_obj(ref_of(ir), entry) ?{ out: FileSink } with {
             return(v) => v,
@@ -482,6 +532,8 @@ pub {
             }
           }
         };
+        trace::span_end("x64_emit", "compiler", t_x64, 0);
+        trace::sample_resources();
         fs::close_handle(fp);
       }
     }

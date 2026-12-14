@@ -1,6 +1,6 @@
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
-use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, DerefBound, RangeBound, AlignBound, op_uses_a, op_uses_b, mask_bits, sign_extend, replace_insts };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, DerefBound, RangeBound, AlignBound, op_uses_a, op_uses_b, mask_bits, sign_extend, replace_insts, relink_cf };
 
 let is_pure_inst = func(op: Op) -> bool {
   return match op {
@@ -222,7 +222,7 @@ pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
   let uses: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
   let non_store_uses: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
   let is_alloca: Vec(bool) = Vec(bool)::filled(vc + 1, false);
-  let is_local_lea: Vec(bool) = Vec(bool)::filled(vc + 1, false);
+  let lea_base: Vec(u64) = Vec(u64)::filled(vc + 1, 0);
   let i: u64 = 0;
   let n: u64 = p.insts.len();
   while i < n {
@@ -230,16 +230,21 @@ pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
     if (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) {
       is_alloca.set(ins.dst, true);
     } else if (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and is_alloca.get(ins.a) and ((ins.b == 0) or (ins.c == 0)) {
-      is_local_lea.set(ins.dst, true);
+      lea_base.set(ins.dst, ins.a);
     }
     if (ins.a > 0) and (ins.a <= vc) and op_uses_a(ins.op) {
       uses.set(ins.a, uses.get(ins.a) + 1);
-      non_store_uses.set(ins.a, non_store_uses.get(ins.a) + 1);
+      if (ins.op == Op::Lea) and (lea_base.get(ins.dst) == ins.a) {
+      } else {
+        let base_a: u64 = if lea_base.get(ins.a) != 0 { lea_base.get(ins.a) } else { ins.a };
+        non_store_uses.set(base_a, non_store_uses.get(base_a) + 1);
+      }
     }
     if (ins.b > 0) and (ins.b <= vc) and op_uses_b(ins.op) {
       uses.set(ins.b, uses.get(ins.b) + 1);
       if ins.op != Op::Store {
-        non_store_uses.set(ins.b, non_store_uses.get(ins.b) + 1);
+        let base_b: u64 = if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b };
+        non_store_uses.set(base_b, non_store_uses.get(base_b) + 1);
       }
     }
     if (ins.op == Op::Call) or (ins.op == Op::CallIndirect) {
@@ -247,32 +252,41 @@ pub let dce_proc = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } -> u64 {
         let av: u64 = p.call_args.get(ins.b + ai);
         if (av > 0) and (av <= vc) {
           uses.set(av, uses.get(av) + 1);
-          non_store_uses.set(av, non_store_uses.get(av) + 1);
+          let base_av: u64 = if lea_base.get(av) != 0 { lea_base.get(av) } else { av };
+          non_store_uses.set(base_av, non_store_uses.get(base_av) + 1);
         }
       };
     }
     i = i + 1;
   };
   let removed: u64 = 0;
+  let kept: Vec(Inst) = Vec(Inst)::new();
   for j in 0..n {
-    let ins: Mut(Inst) = p.insts.get_mut(j);
-    let dead_store: bool = (ins.op == Op::Store) and (ins.b > 0) and (ins.b <= vc) and is_alloca.get(ins.b) and (non_store_uses.get(ins.b) == 0);
+    let ins: Inst = p.insts.get(j);
+    let store_base: u64 = if (ins.op == Op::Store) and (ins.b > 0) and (ins.b <= vc) {
+      if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b }
+    } else { 0 };
+    let dead_store: bool = (store_base != 0) and is_alloca.get(store_base) and (non_store_uses.get(store_base) == 0);
     let dead_alloca: bool = (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) and (non_store_uses.get(ins.dst) == 0);
+    let dead_local_lea: bool = (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (lea_base.get(ins.dst) != 0) and (non_store_uses.get(lea_base.get(ins.dst)) == 0);
     let dead_pure: bool = is_pure_inst(ins.op) and (ins.dst > 0) and (ins.dst <= vc) and (uses.get(ins.dst) == 0);
     let dead_assume: bool = strip_assume and (ins.op == Op::Assume);
-    if dead_store or dead_alloca or dead_pure or dead_assume {
-      ins.op = Op::Const;
-      ins.dst = 0;
-      ins.a = 0;
-      ins.b = 0;
-      ins.imm = 0;
+    if dead_store or dead_alloca or dead_local_lea or dead_pure or dead_assume {
       removed = removed + 1;
+    } else {
+      kept.push(ins);
     }
   };
+  if removed > 0 {
+    replace_insts(p, reloc(kept));
+    relink_cf(p);
+  } else {
+    kept.deinit();
+  }
   uses.deinit();
   non_store_uses.deinit();
   is_alloca.deinit();
-  is_local_lea.deinit();
+  lea_base.deinit();
   return removed;
 };
 
