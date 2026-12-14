@@ -229,7 +229,7 @@ let generic_call_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx)
   let atbase: u64 = c.tid_buf.len();
   for pu in 0..ptypes.len() { c.tid_buf.push(ptypes.get(pu)) };
   let atcount: u64 = ptypes.len();
-  ptypes.deinit();
+  ptypes.drop();
   let fid: HirFnId = HirFnId { idx: 0 };
   let need_build: bool = true;
   if (gfe.witnesses.len == 0) and (call.witnesses.len == 0) and ((c.const_ctxs.len() == 0) or (gfe.contexts.len == 0)) { let gfn_h: u64 = hash_inst_key(gidx, ref_of(c.tid_buf), tbase, tcount);
@@ -591,7 +591,7 @@ let check_stmt_one = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), s
     Expr(ee) => Option(HirStmtId)::some(stmt_expr_id(c, check_expr_as(ast, text, c, ee, Option(TypeId)::none()))),
     Return(oe) => {
       let ores: Option(HirExprId) = ret_value_opt(ast, text, c, oe);
-      check_scope_linear_consumed(c, 0 as u32, ssp);
+      check_scope_linear_consumed(c, c.cur_lstart, ssp);
       Option(HirStmtId)::some(HirModule::add_stmt(mut_of(c.hir), HirStmt::Return { ores: ores }))
     },
     While(w) => check_while_stmt(ast, text, c, w.cond, w.body),
@@ -782,6 +782,25 @@ let unescape_str = func(c: Mut(Ctx), raw: Slice(u8), sp: Span) !{ OomErr, SemaFa
   return buf;
 };
 
+let decode_char_lit = func(c: Mut(Ctx), raw: Slice(u8), sp: Span) !{ SemaFail } -> u8 {
+  let n: u64 = raw.len;
+  if (n < 3) or (raw[0] != 39) or (raw[n - 1] != 39) {
+    return fail_sema(c, SemaErrKind::Unsupported, sp);
+  }
+  if (n == 3) and (raw[1] != 92) {
+    return raw[1];
+  }
+  if (n == 4) and (raw[1] == 92) {
+    let esc: u8 = raw[2];
+    if esc == 110 { return 10 as u8; }
+    if esc == 114 { return 13 as u8; }
+    if esc == 116 { return 9 as u8; }
+    if esc == 48 { return 0 as u8; }
+    if (esc == 92) or (esc == 39) or (esc == 34) { return esc; }
+  }
+  return fail_sema(c, SemaErrKind::Unsupported, sp);
+};
+
 let check_lit = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), lk: LitKind, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
   let tid: TypeId = want.unwrap_or(c.i64_tid);
   match lk {
@@ -790,12 +809,17 @@ let check_lit = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), lk: Li
       };
       return mk(c, HirExprKind::IntConst(v), tid, sp);
     },
+    Char => {
+      let ch: u8 = decode_char_lit(c, Span::slice(sp, text), sp);
+      let ctid: TypeId = want.unwrap_or(c.u8_tid);
+      return mk(c, HirExprKind::IntConst(ch as i64), ctid, sp);
+    },
     Bool(b) => { return mk(c, HirExprKind::BoolConst { b }, c.bool_tid, sp);
     },
     Str => {
       let buf: Vec(u8) = unescape_str(c, Span::slice(sp, text), sp);
       let h: HirExprId = str_lit_hir(c, want, buf.as_slice(), sp);
-      buf.deinit();
+      buf.drop();
       return h;
     },
     _ => fail_note(c, SemaErrKind::Unsupported, "LitUnsupported", sp),
@@ -1399,9 +1423,11 @@ let check_fn_body_into = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
 {
   let saved: Scope = Scope::swap(mut_of(c.locals), Scope::new());
   let saved_ret: TypeId = c.cur_ret;
+  let saved_lstart: u32 = c.cur_lstart;
   let f: HirFn = HirModule::fn_at(ref_of(c.hir), fid);
   Scope::push_scope(mut_of(c.locals));
   let lstart: u32 = c.hir.locals.len() as u32;
+  c.cur_lstart = lstart;
   for pi in (0 as u32)..f.params.len {
     let pidx: u32 = f.params.start + pi;
     let p: HirParam = HirModule::param_at(ref_of(c.hir), pidx);
@@ -1433,6 +1459,7 @@ let check_fn_body_into = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx
   let _spent: Scope = Scope::swap(mut_of(c.locals), reloc(saved));
   Scope::deinit(mut_of(_spent));
   c.cur_ret = saved_ret;
+  c.cur_lstart = saved_lstart;
 };
 
 let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), gidx: u32, tbase: u64, tcount: u64, atbase: u64, atcount: u64, cargs: IdRange, cwit: IdRange)
@@ -1556,16 +1583,16 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
   for ei_chk in 0..er_names.len() {
     if er_bound.get(ei_chk) == false {
       let fail_sp: Span = er_span.get(ei_chk);
-      er_names.deinit();
-      er_bound.deinit();
-      er_span.deinit();
+      er_names.drop();
+      er_bound.drop();
+      er_span.drop();
       sema_note(c, "EffectRowUnbound");
       fail_sema(c, SemaErrKind::MissingWitness, fail_sp);
     }
   };
-  er_names.deinit();
-  er_bound.deinit();
-  er_span.deinit();
+  er_names.drop();
+  er_bound.drop();
+  er_span.drop();
   for di in 0..tp_names.len() {
     if tp_bound.get(di) == false { sema_note(c, "TypeParamUnbound");
       fail_sema(c, SemaErrKind::MissingWitness, tp_span.get(di));
@@ -1593,7 +1620,7 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
   for wi in 0..(gfe.witnesses.len as u64) {
     bind_witness_param(ast, text, c, ast.witnesses.get((gfe.witnesses.start as u64) + wi), gf.def_mod, ref_of(cands), true, mut_of(wits));
   };
-  cands.deinit();
+  cands.drop();
   let total_key_len: u64 = tcount + tp_tids.len() + wits.len();
   let kbase_g: u64 = c.tid_buf.len();
   for ki_g in 0..tcount { c.tid_buf.push(c.tid_buf.get(tbase + ki_g));
@@ -1610,11 +1637,11 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
       c.active_mods.truncate(ambase);
       c.cur_mod = saved_cm_gf;
       Scope::pop_scope(mut_of(c.type_params));
-      tp_names.deinit();
-      TypeIdVec::deinit(mut_of(tp_tids));
-      tp_bound.deinit();
-      tp_span.deinit();
-      wits.deinit();
+      tp_names.drop();
+      TypeIdVec::drop(mut_of(tp_tids));
+      tp_bound.drop();
+      tp_span.drop();
+      wits.drop();
       return HirFnId { idx: cached_fn };
     }
   }
@@ -1643,11 +1670,11 @@ let build_generic_fn = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
   c.active_mods.truncate(ambase);
   c.cur_mod = saved_cm_gf;
   Scope::pop_scope(mut_of(c.type_params));
-  tp_names.deinit();
-  TypeIdVec::deinit(mut_of(tp_tids));
-  tp_bound.deinit();
-  tp_span.deinit();
-  wits.deinit();
+  tp_names.drop();
+  TypeIdVec::drop(mut_of(tp_tids));
+  tp_bound.drop();
+  tp_span.drop();
+  wits.drop();
   return fid;
 };
 

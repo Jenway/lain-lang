@@ -1,58 +1,156 @@
 let mem = import("std::mem");
 let sync = import("std::sync");
+use import("std::option")::{ Option };
 use mem::{ OomErr, HeaderBuffer, allocator };
 
-pub let ThinVecHdr = struct { len: u64, cap: u64 };
+pub let ThinVecHdr = struct { len: u64, cap: u64, alloc: mem::Allocator::Self };
 
 pub let ThinVec = func(T: Type) -> Module {
   let Buf = HeaderBuffer(ThinVecHdr, T);
   return module {
     pub let Self = struct { ptr: Mut(T) };
 
-    pub let with_cap = func(cap: u64) @{ allocator } !{ OomErr } -> Self {
-      let c: u64 = if cap == 0 { 4 } else { cap };
-      let hb: Buf::Self = Buf::alloc(ThinVecHdr { len: 0, cap: c }, c)!;
+    let empty_ptr = func() -> Mut(T) {
+      return ptr_cast(Mut(T), align_of(T) as u64);
+    };
+
+    let is_sentinel = func(p: Mut(T)) -> bool {
+      let addr: u64 = p as u64;
+      return (addr == 0) or (addr == (align_of(T) as u64));
+    };
+
+    let hdr_mut = func(p: Mut(T)) -> Mut(ThinVecHdr) {
+      return ptr_cast(Mut(ThinVecHdr), (p as u64) - Buf::data_offset());
+    };
+
+    let hdr_ref = func(p: Mut(T)) -> Ref(ThinVecHdr) {
+      return ptr_cast(Ref(ThinVecHdr), (p as u64) - Buf::data_offset());
+    };
+
+    pub let new = func() -> Self {
+      return Self { ptr: empty_ptr() };
+    };
+
+    pub let with_alloc_cap = func(a: mem::Allocator::Self, cap: u64) !{ OomErr } -> Self {
+      if cap == 0 {
+        return new();
+      }
+      let hb: Buf::Self = Buf::alloc_with(a, ThinVecHdr { len: 0, cap: cap, alloc: a }, cap)!;
       return Self { ptr: Buf::into_raw(reloc(hb)) };
     };
 
+    pub let with_cap = func(cap: u64) @{ allocator } !{ OomErr } -> Self {
+      return with_alloc_cap(allocator, cap)!;
+    };
+
     pub let len = func(v: Ref(Self)) -> u64 {
-      let hp: Ref(ThinVecHdr) = ptr_cast(Ref(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+      if is_sentinel(v.ptr) { return 0; }
+      let hp: Ref(ThinVecHdr) = hdr_ref(v.ptr);
       return hp.len;
     };
 
     pub let cap = func(v: Ref(Self)) -> u64 {
-      let hp: Ref(ThinVecHdr) = ptr_cast(Ref(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+      if is_sentinel(v.ptr) { return 0; }
+      let hp: Ref(ThinVecHdr) = hdr_ref(v.ptr);
       return hp.cap;
     };
 
-    pub let push = func(v: Mut(Self), elem: T) @{ allocator } !{ OomErr } {
-      let hp: Mut(ThinVecHdr) = ptr_cast(Mut(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
-      if hp.len >= hp.cap {
-        let ncap: u64 = hp.cap * 2;
-        let nhb: Buf::Self = Buf::alloc(ThinVecHdr { len: hp.len, cap: ncap }, ncap)!;
-        let np: Mut(T) = Buf::into_raw(reloc(nhb));
-        for i in 0..hp.len { deref(ptr_offset(np, i)) = deref(ptr_offset(v.ptr, i)); };
-        let _f = mem::Allocator::free(allocator, (v.ptr as u64) - Buf::data_offset());
-        v.ptr = np;
-        hp = ptr_cast(Mut(ThinVecHdr), (v.ptr as u64) - Buf::data_offset());
+    pub let is_empty = func(v: Ref(Self)) -> bool {
+      return len(v) == 0;
+    };
+
+    pub let reserve = func(v: Mut(Self), need: u64) @{ allocator } !{ OomErr } {
+      if is_sentinel(v.ptr) {
+        if need == 0 { return; }
+        let wanted: u64 = if need < 4 { 4 } else { need };
+        let hb: Buf::Self = Buf::alloc(ThinVecHdr { len: 0, cap: wanted, alloc: allocator }, wanted)!;
+        v.ptr = Buf::into_raw(reloc(hb));
+        return;
       }
-      deref(ptr_offset(v.ptr, hp.len)) = reloc(elem);
-      hp.len = hp.len + 1;
+      let hp: Mut(ThinVecHdr) = hdr_mut(v.ptr);
+      if hp.cap >= need { return; }
+      let wanted: u64 = hp.cap * 2;
+      if wanted < need { wanted = need; }
+      let old_alloc: mem::Allocator::Self = hp.alloc;
+      let nhb: Buf::Self = Buf::alloc_with(old_alloc, ThinVecHdr { len: hp.len, cap: wanted, alloc: old_alloc }, wanted)!;
+      let np: Mut(T) = Buf::into_raw(reloc(nhb));
+      if hp.len > 0 {
+        mem::copy_bytes(ptr_cast(Mut(u8), np as u64), ptr_cast(Ref(u8), v.ptr as u64), hp.len * (size_of(T) as u64));
+      }
+      let _f = mem::Allocator::free(old_alloc, (v.ptr as u64) - Buf::data_offset());
+      v.ptr = np;
+    };
+
+    pub let push = func(v: Mut(Self), elem: T) @{ allocator } !{ OomErr } {
+      let n: u64 = len(ref_of(deref(v)));
+      reserve(v, n + 1)!;
+      let slot: Uninit(T) = ptr_cast(Uninit(T), (v.ptr as u64) + n * (size_of(T) as u64));
+      init_at(slot, reloc(elem));
+      let hp: Mut(ThinVecHdr) = hdr_mut(v.ptr);
+      hp.len = n + 1;
+    };
+
+    pub let pop = func(v: Mut(Self)) -> Option(T) {
+      if is_sentinel(v.ptr) { return Option(T)::none(); }
+      let hp: Mut(ThinVecHdr) = hdr_mut(v.ptr);
+      if hp.len == 0 { return Option(T)::none(); }
+      hp.len = hp.len - 1;
+      let slot: Mut(T) = ptr_offset(v.ptr, hp.len);
+      return Option(T)::some(deref(slot));
     };
 
     pub let get = func(v: Ref(Self), idx: u64) -> T {
       return deref(ptr_offset(v.ptr, idx));
     };
 
-    pub let as_slice = func(v: Ref(Self)) -> Slice(T) {
-      return make_slice(Slice(T), ptr_cast(Ref(T), v.ptr), len(v));
+    pub let get_ref = func(v: Ref(Self), idx: u64) -> Ref(T) {
+      return ptr_cast(Ref(T), ptr_offset(v.ptr, idx));
     };
 
-    pub let deinit = func(v: Mut(Self)) @{ allocator } {
-      if (v.ptr as u64) != 0 {
-        let _f = mem::Allocator::free(allocator, (v.ptr as u64) - Buf::data_offset());
-        v.ptr = ptr_cast(Mut(T), 0 as u64);
+    pub let get_mut = func(v: Mut(Self), idx: u64) -> Mut(T) {
+      return ptr_offset(v.ptr, idx);
+    };
+
+    pub let as_slice = func(v: Ref(Self)) -> Slice(T) {
+      if is_sentinel(v.ptr) {
+        return make_slice(Slice(T), ptr_cast(Ref(T), align_of(T) as u64), 0);
       }
+      let hp: Ref(ThinVecHdr) = hdr_ref(v.ptr);
+      return make_slice(Slice(T), ptr_cast(Ref(T), v.ptr), hp.len);
+    };
+
+    pub let as_mut_slice = func(v: Mut(Self)) -> MutSlice(T) {
+      if is_sentinel(v.ptr) {
+        return make_slice(MutSlice(T), empty_ptr(), 0);
+      }
+      let hp: Ref(ThinVecHdr) = hdr_ref(v.ptr);
+      return make_slice(MutSlice(T), v.ptr, hp.len);
+    };
+
+    pub let truncate = func(v: Mut(Self), new_len: u64) {
+      if is_sentinel(v.ptr) { return; }
+      let hp: Mut(ThinVecHdr) = hdr_mut(v.ptr);
+      if new_len >= hp.len { return; }
+      let base: u64 = v.ptr as u64;
+      let esz: u64 = size_of(T) as u64;
+      let i: u64 = new_len;
+      while i < hp.len {
+        let _gone: Uninit(T) = drop_at(ptr_cast(Mut(T), base + i * esz));
+        i = i + 1;
+      };
+      hp.len = new_len;
+    };
+
+    pub let clear = func(v: Mut(Self)) {
+      truncate(v, 0);
+    };
+
+    pub let drop = func(v: Mut(Self)) {
+      if is_sentinel(v.ptr) { return; }
+      truncate(v, 0);
+      let hp: Ref(ThinVecHdr) = hdr_ref(v.ptr);
+      let _f = mem::Allocator::free(hp.alloc, (v.ptr as u64) - Buf::data_offset());
+      v.ptr = empty_ptr();
     };
   };
 };

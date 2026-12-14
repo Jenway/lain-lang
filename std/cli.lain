@@ -9,10 +9,7 @@ use str::{ String, StringView };
 use import("std::option")::{ Option };
 let reflect = import("std::meta::reflect");
 let conv = import("std::parse");
-
-let CH_DASH: u8 = 45;
-let CH_EQ: u8 = 61;
-let CH_UNDERSCORE: u8 = 95;
+use io::{ stdout, stderr, stdin };
 
 pub let ParseErr = effect {
   op help() -> Never;
@@ -68,21 +65,6 @@ pub let CliEnv = module {
 };
 
 pub context cli_env: CliEnv = CliEnv::empty();
-pub context stdout: io::StreamSink = io::StdoutStream();
-pub context stderr: io::StreamSink = io::StderrStream();
-pub context stdin: io::StreamSource = io::StdinStream();
-
-pub let write_out = func(s: Slice(u8)) @{ stdout } {
-  (stdout.write_fn)(s);
-};
-
-pub let write_err = func(s: Slice(u8)) @{ stderr } {
-  (stderr.write_fn)(s);
-};
-
-pub let read_in = func(buf: MutSlice(u8)) @{ stdin } -> u64 {
-  return (stdin.read_fn)(buf);
-};
 
 pub let run_with = func(
   env: CliEnv,
@@ -102,15 +84,11 @@ pub let run_with = func(
       exit(code) => code,
       help() => 0,
       bad_arg(flag, reason) => {
-        write_err("error: ");
-        write_err(flag);
-        write_err(": ");
-        write_err(reason);
-        write_err("\n");
+        io::eprintln(f"error: {flag}: {reason}");
         2
       },
       oom(_) => {
-        write_err("error: out of memory\n");
+        io::eprintln("error: out of memory");
         1
       },
     }
@@ -147,79 +125,61 @@ pub let opt = func(flag: Slice(u8)) @{ cli_env } -> Option(Slice(u8)) {
   return Option(Slice(u8))::none();
 };
 
-let flag_name_eq = func(arg_part: Slice(u8), field_name: Slice(u8)) -> bool {
-  if arg_part.len != field_name.len { return false; }
-  for i in 0..field_name.len {
-    let fc: u8 = if field_name[i] == CH_UNDERSCORE { CH_DASH } else { field_name[i] };
-    if arg_part[i] != fc { return false; }
-  };
-  return true;
-};
-
-let make_kebab_name = func(field_name: Slice(u8)) -> String {
-  let out: String = String::new();
-  for i in 0..field_name.len {
-    let ch: u8 = field_name[i];
-    String::push_byte(mut_of(out), if ch == CH_UNDERSCORE { CH_DASH } else { ch });
-  };
-  return reloc(out);
-};
-
 let parse_field_at = func(fname: Slice(u8), dst: Mut(V), arg_s: Slice(u8), next_s: Slice(u8), has_next: bool, step_out: Mut(u64), already: bool)
   ?{ V: Type } !{ ParseErr } -> bool
 {
   if already { return true; }
-  if (arg_s.len < 3) or (arg_s[0] != CH_DASH) or (arg_s[1] != CH_DASH) { return false; }
+  if (arg_s.len < 3) or (arg_s[0] != '-') or (arg_s[1] != '-') { return false; }
   let body: Slice(u8) = bytes::sub(arg_s, 2, arg_s.len);
-  let eq_pos: i64 = bytes::find_byte(body, CH_EQ);
-  if eq_pos < 0 {
-    if flag_name_eq(body, fname) {
-      comptime if type_kind(V) == reflect::KIND_BOOL {
-        let _ok: bool = conv::into("true", dst);
-        deref(step_out) = 1;
-        return true;
-      } else {
-        if has_next == false {
-          perform ParseErr::bad_arg(arg_s, "missing value");
-        }
-        if conv::into(next_s, dst) == false {
-          perform ParseErr::bad_arg(arg_s, f"invalid {type_name(V)} value");
-        }
-        deref(step_out) = 2;
-        return true;
-      }
-    }
-    comptime if type_kind(V) == reflect::KIND_BOOL {
-      if bytes::starts_with(body, "no-") and (body.len > 3) {
-        let neg_body: Slice(u8) = bytes::sub(body, 3, body.len);
-        if flag_name_eq(neg_body, fname) {
-          let _ok2: bool = conv::into("false", dst);
+  return match bytes::split_once(body, '=') {
+    None => {
+      if bytes::eq_map_byte(body, fname, '_', '-') {
+        comptime if type_kind(V) == reflect::KIND_BOOL {
+          let _ok: bool = conv::into("true", dst);
           deref(step_out) = 1;
           return true;
+        } else {
+          if has_next == false {
+            perform ParseErr::bad_arg(arg_s, "missing value");
+          }
+          if conv::into(next_s, dst) == false {
+            perform ParseErr::bad_arg(arg_s, f"invalid {type_name(V)} value");
+          }
+          deref(step_out) = 2;
+          return true;
         }
-      };
-    }
-    return false;
-  }
-  let name_part: Slice(u8) = bytes::sub(body, 0, eq_pos as u64);
-  if flag_name_eq(name_part, fname) == false { return false; }
-  let vsub: Slice(u8) = bytes::sub(body, (eq_pos as u64) + 1, body.len);
-  if conv::into(vsub, dst) == false {
-    perform ParseErr::bad_arg(arg_s, f"invalid {type_name(V)} value");
-  }
-  deref(step_out) = 1;
-  return true;
+      }
+      comptime if type_kind(V) == reflect::KIND_BOOL {
+        if bytes::starts_with(body, "no-") and (body.len > 3) {
+          let neg_body: Slice(u8) = bytes::sub(body, 3, body.len);
+          if bytes::eq_map_byte(neg_body, fname, '_', '-') {
+            let _ok2: bool = conv::into("false", dst);
+            deref(step_out) = 1;
+            return true;
+          }
+        };
+      }
+      false
+    },
+    Some(pair) => {
+      if bytes::eq_map_byte(pair.0, fname, '_', '-') == false { return false; }
+      if conv::into(pair.1, dst) == false {
+        perform ParseErr::bad_arg(arg_s, f"invalid {type_name(V)} value");
+      }
+      deref(step_out) = 1;
+      true
+    },
+  };
 };
 
 let print_field_help = func(fname: Slice(u8), _v: Ref(V)) ?{ V: Type } {
-  let kbuf: String = make_kebab_name(fname);
+  let kbuf: String = String::replace_byte(fname, '_', '-');
   let kname: Slice(u8) = String::as_bytes(ref_of(kbuf));
   comptime if type_kind(V) == reflect::KIND_BOOL {
     io::println(f"  --{kname} / --no-{kname}");
   } else {
     io::println(f"  --{kname} <{type_name(V)}>");
   }
-  String::deinit(mut_of(kbuf));
 };
 
 let parse_one_arg = func(out: Mut(T), arg_s: Slice(u8), next_s: Slice(u8), has_next: bool, step_out: Mut(u64))
@@ -260,7 +220,7 @@ pub let parse_with_pos = func(defaults: T, pos_out: Mut(Vec(Slice(u8)))) ?{ T: T
     } else if str::eq(arg_s, "--") {
       only_pos = true;
       i = i + 1;
-    } else if (arg_s.len > 0) and (arg_s[0] == CH_DASH) and (str::eq(arg_s, "-") == false) {
+    } else if (arg_s.len > 0) and (arg_s[0] == '-') and (str::eq(arg_s, "-") == false) {
       let has_next: bool = (i + 1) < av.len;
       let next_s: Slice(u8) = if has_next { av[i + 1] } else { "" };
       let step: u64 = 1;
@@ -279,9 +239,7 @@ pub let parse = func(defaults: T) ?{ T: Type } @{ cli_env } !{ ParseErr } -> T {
   let res: T = parse_with_pos(defaults, mut_of(pos));
   if pos.len() > 0 {
     let first: Slice(u8) = pos.get(0);
-    pos.deinit();
     perform ParseErr::bad_arg(first, "unexpected argument");
   }
-  pos.deinit();
   return res;
 };
