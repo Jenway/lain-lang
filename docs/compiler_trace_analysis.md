@@ -85,3 +85,34 @@
    - 虽已通过早退把堆分配次数从 `77.7 万` 降至 `42.9 万`，但中大型函数上的 `mem2reg` / `gvn` / `prop` 仍为每个 `Proc` 反复分配和释放 `Vec`；若为 `opt_procs` 每个工作线程复用一组 scratch `Vec` 缓冲，可进一步把累计分配压低一个数量级。
 3. **`opt_inline` 仅耗时 1.1 ms**：
    - 目前 `inline.lain` 第 9 行存在链式 `p.insts.get_ref(n - 1).op` 问题（与此前 `find_proc` 相同），后续修复后可进一步评估内联收益与体积权衡。
+
+---
+
+## 六、多核并行、SIMD 与缓存局部性优化（Waves 1–3 实测）
+
+针对多核利用率（基线 ~7.0%）、堆分配周转（798.8 MB / 42.9 万次）与字节扫描/拷贝热路径，完成以下三波优化：
+
+1. **多核并行与同步原语（Wave 1）**：
+   - `std/async/pool.lain`：以 `sync::atomic_u64_wait` / `atomic_u64_wake_all` 替换 `sleep_ms(1)` 轮询；
+   - `src/frontend/lower/emit.lain`、`src/kernel/ir/opt.lain`、`src/kernel/ir/verify.lain`、`src/kernel/ir/opt/reach.lain`：采用 `os::cpu_count()`（上限 32）+ `sync::atomic_u64_add` 动态领块替代静态 8 核分片，并新增 `verify_module_with_pool` 与 `dedup_procs_with_pool` 并行哈希。
+2. **缓存局部性与零分配复用（Wave 2）**：
+   - `std/collections/map.lain` & `src/frontend/sema/ctx.lain`：`HashMapU64` 位掩码与单遍 `find_slot_for_put`；`mod_lookup` 先比对 `u64` 哈希再拷贝 40B `SymEntry`；
+   - `src/kernel/ir/opt/scratch.lain` + `opt/{mem2reg,prop,axiom,licm,gvn}.lain`：为每个工作线程分配一组 `OptScratch` 复用缓冲（`reset_filled`），消除 `opt_procs` 内每函数/每轮次的 `Vec` 反复分配；
+   - `src/backend/c99.lain`：`emit_module_for_target` 对大型模块（`>= 128` procs）按工作线程并发格式化到 `Vec(u8)` `BufSink` 后顺序写出。
+3. **SIMD 向量化与批量拷贝（Wave 3）**：
+   - `std/collections/vec.lain`：`Vec::extend_slice` 改用 `mem::copy_bytes` 批量拷贝；
+   - `src/kernel/ir/codec.lain`：`lz_compress` 匹配长度探测引入 `Simd(u8, 16)`（`load_u8x16` + `eq_mask_u8x16` + `ctz_u32`）16 字节并行比对。
+
+### 优化后实测对比（`lainc_stage2.exe src/driver/cli.lain --opt --bench`）
+
+| 指标 | 基线 | Waves 1–3 后 | 变化 |
+| :--- | ---: | ---: | ---: |
+| **墙钟总耗时 (`wall_ms`)** | 750 ms | 772 ms | 持平（当前瓶颈在串行 `sema` 429.2 ms） |
+| **进程 CPU 时间 (`cpu_ms`)** | 843 ms | **1,109 ms**（Wave 2: 1,515 ms） | 多核算力利用率提升 |
+| **累计堆分配 (`heap_alloc_kb`)** | 798,779 KB | **475,248 KB** | **-40.5%（减少 323.5 MB）** |
+| **堆分配次数 (`alloc_calls`)** | 428,790 | **244,548** | **-43.0%（减少 184,242 次）** |
+| **堆释放次数 (`free_calls`)** | 421,974 | **244,199** | **-40.6%** |
+| **`lower` 耗时** | 38.4 ms | **31.0 ms**（Wave 2: 19.95 ms） | **-19.3% ~ -48.1%** |
+| **`opt` 耗时** | 90.5 ms | **82.5 ms** | **-8.8%** |
+| **`c99_emit` 耗时** | 41.4 ms | **32.7 ms** | **-21.0%** |
+| **`sema` 耗时** | 394.4 ms | 429.2 ms (55.6%) | 下一步并行化与 Arena 化重点 |

@@ -5,6 +5,23 @@ use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, MemAxi
 let io = import("std::io");
 let str = import("std::str");
 let diag = import("std::diag");
+let exec = import("std::async::execution");
+let os = import("std::os");
+let pool = import("std::async::pool");
+let sync = import("std::sync");
+
+context c99_buf: Mut(Vec(u8)) = null_ref(Mut(Vec(u8)));
+
+let BufSink: io::Sink = module {
+  pub let write = func(s: Slice(u8)) @{ c99_buf } -> () {
+    let _: u64 = handle c99_buf.extend_slice(s) with {
+      return(_) => s.len,
+      oom(_) => 0
+    };
+  };
+  pub let flush = func() -> () {
+  };
+};
 
 let emit_u64 = func(v: u64) ?{ out: io::Sink } {
   if v == 0 { out::write("0");
@@ -761,6 +778,75 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
   out::write("}\n\n");
 };
 
+let emit_proc_and_export = func(m: Ref(IrModule), j: u64) ?{ out: io::Sink } !{ OomErr } {
+  emit_proc(m, j) ?{ out: out };
+  let ep: Ref(Proc) = m.procs.get_ref(j);
+  if (ep.is_extern == false) and is_mangled_export(ep.link_name) {
+    emit_c_ty(ep.ret_ty) ?{ out: out };
+    out::write(" ");
+    out::write(ep.link_name);
+    out::write("(");
+    let np: u64 = ep.params.len();
+    if np == 0 { out::write("void");
+    } else {
+      for pi in 0..np {
+        if pi > 0 { out::write(", ");
+        }
+        emit_c_ty(ep.params.get(pi)) ?{ out: out };
+        out::write(" a");
+        emit_u64(pi) ?{ out: out };
+      };
+    }
+    out::write(") { ");
+    let is_void: bool = match ep.ret_ty { Void => true, _ => false };
+    if is_void == false { out::write("return ");
+    }
+    out::write("p_");
+    emit_u64(j) ?{ out: out };
+    out::write("(");
+    for pi2 in 0..np {
+      if pi2 > 0 { out::write(", ");
+      }
+      out::write("a");
+      emit_u64(pi2) ?{ out: out };
+    };
+    out::write("); }\n");
+  }
+};
+
+let C99EmitCtx = struct {
+  m: Ref(IrModule),
+  n: u64,
+  next_idx: sync::AtomicU64,
+  bufs: Mut(Vec(Vec(u8))),
+  ooms: Array(u64, 32),
+};
+
+let c99_emit_worker = func(idx: u64, raw: Mut(u8)) {
+  let ctx: Mut(C99EmitCtx) = ptr_cast(Mut(C99EmitCtx), raw);
+  let n: u64 = ctx.n;
+  let bufs: Mut(Vec(Vec(u8))) = ctx.bufs;
+  loop {
+    let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 16, 2);
+    if st >= n { return; }
+    let en: u64 = st + 16;
+    if en > n { en = n; }
+    for j in st..en {
+      let b: Mut(Vec(u8)) = bufs.get_mut(j);
+      let rc: u64 = @{ c99_buf: b } {
+        handle emit_proc_and_export(ctx.m, j) ?{ out: BufSink } with {
+          return(_) => 0,
+          oom(_) => 1
+        }
+      };
+      if rc != 0 {
+        ctx.ooms[idx] = 1;
+        return;
+      }
+    };
+  };
+};
+
 pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _portable: bool) ?{ out: io::Sink } !{ OomErr } -> bool {
   let need_stdio: bool = false;
   let need_stdlib: bool = false;
@@ -812,41 +898,41 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
     }
   };
   out::write("\n");
-  for j in 0..n {
-    emit_proc(m, j) ?{ out: out };
-    let ep: Ref(Proc) = m.procs.get_ref(j);
-    if (ep.is_extern == false) and is_mangled_export(ep.link_name) {
-      emit_c_ty(ep.ret_ty) ?{ out: out };
-      out::write(" ");
-      out::write(ep.link_name);
-      out::write("(");
-      let np: u64 = ep.params.len();
-      if np == 0 { out::write("void");
-      } else {
-        for pi in 0..np {
-          if pi > 0 { out::write(", ");
-          }
-          emit_c_ty(ep.params.get(pi)) ?{ out: out };
-          out::write(" a");
-          emit_u64(pi) ?{ out: out };
-        };
+  if n >= 128 {
+    let bufs: Vec(Vec(u8)) = Vec(Vec(u8))::new();
+    for _ in 0..n { bufs.push(Vec(u8)::new()); };
+    let workers: u64 = os::cpu_count();
+    if workers < 1 { workers = 1; }
+    if workers > 32 { workers = 32; }
+    let ctx: C99EmitCtx = C99EmitCtx {
+      m: m,
+      n: n,
+      next_idx: sync::atomic_u64_new(0),
+      bufs: mut_of(bufs),
+      ooms: [0; 32],
+    };
+    let p: Mut(pool::ThreadPool) = pool::pool_new(workers, 32);
+    let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+    exec::bulk(mut_of(sc), workers, ptr_cast(Mut(u8), mut_of(ctx)), c99_emit_worker) ?{ Sc: exec::PoolScheduler };
+    let _sh: u64 = pool::pool_shutdown(p);
+    for k in 0..workers {
+      if ctx.ooms[k] != 0 {
+        bufs.deinit();
+        perform OomErr::oom(0);
       }
-      out::write(") { ");
-      let is_void: bool = match ep.ret_ty { Void => true, _ => false };
-      if is_void == false { out::write("return ");
+    };
+    for j in 0..n {
+      let b: Ref(Vec(u8)) = bufs.get_ref(j);
+      if b.len() > 0 {
+        out::write(b.as_slice());
       }
-      out::write("p_");
-      emit_u64(j) ?{ out: out };
-      out::write("(");
-      for pi2 in 0..np {
-        if pi2 > 0 { out::write(", ");
-        }
-        out::write("a");
-        emit_u64(pi2) ?{ out: out };
-      };
-      out::write("); }\n");
-    }
-  };
+    };
+    bufs.deinit();
+  } else {
+    for j in 0..n {
+      emit_proc_and_export(m, j) ?{ out: out };
+    };
+  }
   if entry.len > 0 {
     for ei in 0..n {
       let ep: Ref(Proc) = m.procs.get_ref(ei);

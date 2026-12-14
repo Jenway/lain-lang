@@ -4,6 +4,7 @@ use mem::{ OomErr };
 let exec = import("std::async::execution");
 let pool = import("std::async::pool");
 let os = import("std::os");
+let sync = import("std::sync");
 let str = import("std::str");
 use import("std::option")::{ Option };
 use import("std::err")::{ Fail };
@@ -977,24 +978,29 @@ let declare_fn_procs = func(hir: Ref(HirModule), ib: Mut(IrBuilder), with_sret: 
     if f.is_extern { ib.declare_extern(f.name, f.link_name, param_tys(hir, f, ex_sret), if ex_sret { Ty::Void } else { ty_of(hir, f.ret_ty) }) } else { ib.add_proc(empty) }
   } };
 
-let LowerCtx = struct { hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), n: u32, chunk: u32, rcs: Array(u64, 8), err_vals: Vec(LowerErr) };
+let LowerCtx = struct { hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), n: u32, next_idx: sync::AtomicU64, rcs: Array(u64, 32), err_vals: Vec(LowerErr) };
 
 let lower_chunk_work = func(idx: u64, raw: Mut(u8)) { let ctx: Mut(LowerCtx) = ptr_cast(Mut(LowerCtx), raw);
-  let st: u32 = (idx as u32) * ctx.chunk;
-  let en: u32 = st + ctx.chunk;
-  if en > ctx.n { en = ctx.n }
-  for i in st..en { let f: HirFn = ctx.hir.fn_at(HirFnId { idx: i });
-    if f.is_extern == false {
-      let rc: u64 = handle lower_fn(ctx.hir, f, ctx.eff_data, ctx.resume_pids, ctx.coro_procs) with {
-        return(p) => { let ir_m: Mut(IrModule) = ctx.ir;
-          ir_m.procs.set(i as u64, reloc(p));
-          0 },
-        oom(_) => 1,
-        fail(e) => { ctx.err_vals.set(idx, e);
-          2 }
-      };
-      if rc != 0 { ctx.rcs[idx] = rc;
-        return }
+  let n: u64 = ctx.n as u64;
+  loop () {
+    let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 8, 2);
+    if st >= n { break }
+    let en: u64 = st + 8;
+    if en > n { en = n }
+    for i in st..en {
+      let f: HirFn = ctx.hir.fn_at(HirFnId { idx: i as u32 });
+      if f.is_extern == false {
+        let rc: u64 = handle lower_fn(ctx.hir, f, ctx.eff_data, ctx.resume_pids, ctx.coro_procs) with {
+          return(p) => { let ir_m: Mut(IrModule) = ctx.ir;
+            ir_m.procs.set(i, reloc(p));
+            0 },
+          oom(_) => 1,
+          fail(e) => { ctx.err_vals.set(idx, e);
+            2 }
+        };
+        if rc != 0 { ctx.rcs[idx] = rc;
+          return }
+      }
     }
   } };
 
@@ -1002,11 +1008,17 @@ let lower_procs_with = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: Da
 ?{ Sc: exec::Scheduler } !{ OomErr, LowerFail, Sc::Effects }
 { let n: u32 = hir.fn_count();
   if n == (0 as u32) { return }
-  let workers: u32 = 8 as u32;
-  let err_vals: Vec(LowerErr) = Vec(LowerErr)::filled(workers as u64, LowerErr::UnsupportedExpr(Span { src: SourceId { idx: 0 }, start: 0, end: 0 }));
-  let ctx: LowerCtx = LowerCtx { hir: hir, ir: ir, eff_data: eff_data, resume_pids: resume_pids, coro_procs: coro_procs, n: n, chunk: (n + workers - (1 as u32)) / workers, rcs: [0; 8], err_vals: reloc(err_vals) };
-  exec::bulk(sched, workers as u64, ptr_cast(Mut(u8), mut_of(ctx)), lower_chunk_work);
-  for ci in 0..(workers as u64) {
+  let workers: u64 = os::cpu_count();
+  if workers < 1 { workers = 1 };
+  if workers > 32 { workers = 32 };
+  if (n as u64) < (workers * 8) {
+    workers = ((n as u64) + 7) / 8;
+    if workers < 1 { workers = 1 };
+  };
+  let err_vals: Vec(LowerErr) = Vec(LowerErr)::filled(workers, LowerErr::UnsupportedExpr(Span { src: SourceId { idx: 0 }, start: 0, end: 0 }));
+  let ctx: LowerCtx = LowerCtx { hir: hir, ir: ir, eff_data: eff_data, resume_pids: resume_pids, coro_procs: coro_procs, n: n, next_idx: sync::atomic_u64_new(0), rcs: [0; 32], err_vals: reloc(err_vals) };
+  exec::bulk(sched, workers, ptr_cast(Mut(u8), mut_of(ctx)), lower_chunk_work);
+  for ci in 0..workers {
     if ctx.rcs[ci] == 1 { ctx.err_vals.deinit();
       perform OomErr::oom(0) }
     if ctx.rcs[ci] == 2 { let ev_out: LowerErr = ctx.err_vals.get(ci);
@@ -1021,7 +1033,7 @@ let lower_procs_inline = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: 
 let lower_procs_dispatch = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), use_pool: bool, p: Mut(pool::ThreadPool)) !{ OomErr, LowerFail } {
   if hir.fn_count() < (128 as u32) { lower_procs_inline(hir, ir, eff_data, resume_pids, coro_procs) }
   else {
-    let np: Mut(pool::ThreadPool) = if use_pool { p } else { pool::pool_new(8, 16) };
+    let np: Mut(pool::ThreadPool) = if use_pool { p } else { pool::pool_new(os::cpu_count(), 32) };
     let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(np);
     lower_procs_with(hir, ir, eff_data, resume_pids, coro_procs, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
     let _sh: u64 = if use_pool { 0 } else { pool::pool_shutdown(np) };

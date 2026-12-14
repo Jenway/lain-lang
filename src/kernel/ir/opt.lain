@@ -1,16 +1,18 @@
 use import("std::mem")::{ OomErr };
 let exec = import("std::async::execution");
 let os = import("std::os");
+let sync = import("std::sync");
 let pool = import("std::async::pool");
 let trace = import("std::diag::trace");
 use import("kernel::ir::model")::{ Proc, IrModule };
-use import("kernel::ir::opt::prop")::{ propagate_proc, dce_proc, renumber_proc };
-use import("kernel::ir::opt::mem2reg")::{ mem2reg_proc };
-use import("kernel::ir::opt::axiom")::{ axiom_proc };
-use import("kernel::ir::opt::gvn")::{ gvn_proc };
-use import("kernel::ir::opt::licm")::{ licm_proc };
+use import("kernel::ir::opt::scratch")::{ OptScratch, scratch_new, scratch_deinit };
+use import("kernel::ir::opt::prop")::{ propagate_proc, propagate_proc_with_scratch, dce_proc, dce_proc_with_scratch, renumber_proc, renumber_proc_with_scratch };
+use import("kernel::ir::opt::mem2reg")::{ mem2reg_proc, mem2reg_proc_with_scratch };
+use import("kernel::ir::opt::axiom")::{ axiom_proc, axiom_proc_with_scratch };
+use import("kernel::ir::opt::gvn")::{ gvn_proc, gvn_proc_with_scratch };
+use import("kernel::ir::opt::licm")::{ licm_proc, licm_proc_with_scratch };
 use import("kernel::ir::opt::inline")::{ inline_module };
-use import("kernel::ir::opt::reach")::{ prune_unreachable, dedup_procs };
+use import("kernel::ir::opt::reach")::{ prune_unreachable, dedup_procs_with_pool };
 
 pub {
   let OptPolicy = struct {
@@ -44,7 +46,7 @@ pub {
     };
   };
 
-  let optimize_proc_with_policy = func(p: Mut(Proc), pol: OptPolicy) !{ OomErr } {
+  let optimize_proc_with_scratch = func(p: Mut(Proc), pol: OptPolicy, sc: Mut(OptScratch)) !{ OomErr } {
     if p.is_extern { return;
     }
     for round in (0 as u64)..pol.rounds {
@@ -52,17 +54,23 @@ pub {
       let c1: u64 = 0;
       let c3: u64 = 0;
       let c4: u64 = 0;
-      if pol.run_mem2reg { c0 = mem2reg_proc(p); }
-      if pol.run_gvn { c1 = gvn_proc(p); }
-      let c2: u64 = propagate_proc(p);
-      if pol.run_axiom { c3 = axiom_proc(p); }
-      if pol.run_licm { c4 = licm_proc(p); }
-      let c5: u64 = dce_proc(p, pol.strip_assume);
-      if (c0 + c1 + c2 + c3 + c4 + c5) == 0 { renumber_proc(p);
+      if pol.run_mem2reg { c0 = mem2reg_proc_with_scratch(p, sc); }
+      if pol.run_gvn { c1 = gvn_proc_with_scratch(p, sc); }
+      let c2: u64 = propagate_proc_with_scratch(p, sc);
+      if pol.run_axiom { c3 = axiom_proc_with_scratch(p, sc); }
+      if pol.run_licm { c4 = licm_proc_with_scratch(p, sc); }
+      let c5: u64 = dce_proc_with_scratch(p, pol.strip_assume, sc);
+      if (c0 + c1 + c2 + c3 + c4 + c5) == 0 { renumber_proc_with_scratch(p, sc);
         return;
       }
     };
-    renumber_proc(p);
+    renumber_proc_with_scratch(p, sc);
+  };
+
+  let optimize_proc_with_policy = func(p: Mut(Proc), pol: OptPolicy) !{ OomErr } {
+    let sc: OptScratch = scratch_new();
+    optimize_proc_with_scratch(p, pol, mut_of(sc));
+    scratch_deinit(mut_of(sc));
   };
 
   let optimize_proc_with_opts = func(p: Mut(Proc), strip_assume: bool) !{ OomErr } {
@@ -73,22 +81,32 @@ pub {
     optimize_proc_with_policy(p, policy_vm(false));
   };
 
-  let OptCtx = struct { m: Mut(IrModule), n: u64, chunk: u64, pol: OptPolicy, ooms: Array(u64, 8) };
+  let OptCtx = struct { m: Mut(IrModule), n: u64, next_idx: sync::AtomicU64, pol: OptPolicy, ooms: Array(u64, 32) };
 
   let opt_chunk_work = func(idx: u64, raw: Mut(u8)) {
     let ctx: Mut(OptCtx) = ptr_cast(Mut(OptCtx), raw);
     let m: Mut(IrModule) = ctx.m;
-    let st: u64 = idx * ctx.chunk;
-    let en: u64 = st + ctx.chunk;
-    if en > ctx.n { en = ctx.n;
-    }
-    let i: u64 = st;
-    while i < en {
-      let rc: u64 = handle optimize_proc_with_policy(m.procs.get_mut(i), ctx.pol) with { return(_) => 0, oom(_) => 1 };
-      if rc == 1 { ctx.ooms[idx] = 1;
+    let n: u64 = ctx.n;
+    let pol: OptPolicy = ctx.pol;
+    let sc: OptScratch = scratch_new();
+    loop {
+      let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 8, sync::MemOrder.Relaxed as u64);
+      if st >= n {
+        scratch_deinit(mut_of(sc));
         return;
       }
-      i = i + 1;
+      let en: u64 = st + 8;
+      if en > n { en = n; }
+      let i: u64 = st;
+      while i < en {
+        let rc: u64 = handle optimize_proc_with_scratch(m.procs.get_mut(i), pol, mut_of(sc)) with { return(_) => 0, oom(_) => 1 };
+        if rc == 1 {
+          ctx.ooms[idx] = 1;
+          scratch_deinit(mut_of(sc));
+          return;
+        }
+        i = i + 1;
+      };
     };
   };
 
@@ -97,15 +115,14 @@ pub {
   !{ OomErr, Sc::Effects }
   {
     let n: u64 = m.procs.len();
-    if n == 0 { return;
-    }
-    let workers: u64 = 8;
-    let chunk: u64 = (n + workers - 1) / workers;
-    let ctx: OptCtx = OptCtx { m: m, n: n, chunk: chunk, pol: pol, ooms: [0; 8] };
+    if n == 0 { return; }
+    let workers: u64 = os::cpu_count();
+    if workers < 1 { workers = 1; }
+    if workers > 32 { workers = 32; }
+    let ctx: OptCtx = OptCtx { m: m, n: n, next_idx: sync::atomic_u64_new(0), pol: pol, ooms: [0; 32] };
     exec::bulk(sched, workers, ptr_cast(Mut(u8), mut_of(ctx)), opt_chunk_work);
     for k in 0..workers {
-      if ctx.ooms[k] != 0 { perform OomErr::oom(0);
-      }
+      if ctx.ooms[k] != 0 { perform OomErr::oom(0); }
     };
   };
 
@@ -148,9 +165,10 @@ pub {
       }
     }
     let td: u64 = trace::span_begin();
-    let merged: u64 = dedup_procs(m, entry);
+    let null_p: Mut(pool::ThreadPool) = ptr_cast(Mut(pool::ThreadPool), 0);
+    let merged: u64 = dedup_procs_with_pool(m, entry, false, null_p);
     if merged > 0 {
-      let _ = dedup_procs(m, entry);
+      let _ = dedup_procs_with_pool(m, entry, false, null_p);
     }
     trace::span_end("opt_icf", "compiler", td, merged);
     let t3: u64 = trace::span_begin();
@@ -176,9 +194,9 @@ pub {
       }
     }
     let td: u64 = trace::span_begin();
-    let merged: u64 = dedup_procs(m, entry);
+    let merged: u64 = dedup_procs_with_pool(m, entry, true, p);
     if merged > 0 {
-      let _ = dedup_procs(m, entry);
+      let _ = dedup_procs_with_pool(m, entry, true, p);
     }
     trace::span_end("opt_icf", "compiler", td, merged);
     let t3: u64 = trace::span_begin();

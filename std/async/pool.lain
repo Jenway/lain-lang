@@ -17,6 +17,7 @@ pub let ThreadPool = struct {
   lock: Mut(sync.SpinLock),
   pending: Mut(sync.AtomicU64),
   stop: Mut(sync.AtomicU64),
+  notify: Mut(sync.AtomicU64),
   threads: Mut(thread.Thread),
   num_threads: u64,
 };
@@ -91,8 +92,12 @@ let pool_worker = func(arg: Mut(u8)) -> c_uint {
     if has == 1 {
       idle_spins = 0;
       work(ptr_cast(Mut(u8), warg));
-      pending_dec(p);
+      let prev_p: u64 = pending_dec(p);
+      if prev_p == 1 {
+        sync.atomic_u64_wake_all(p.pending);
+      }
     } else {
+      let seq: u64 = sync.atomic_u64_load(p.notify, sync.MemOrder.Acquire as u64);
       let stopping: u64 = sync.atomic_u64_load(p.stop, sync.MemOrder.Acquire as u64);
       if stopping == 1 {
         sync.spin_lock(p.lock);
@@ -108,7 +113,13 @@ let pool_worker = func(arg: Mut(u8)) -> c_uint {
           idle_spins = idle_spins + 1;
           thread.sleep_ms(0);
         } else {
-          thread.sleep_ms(1);
+          sync.spin_lock(p.lock);
+          let c_now: u64 = p.count;
+          sync.spin_unlock(p.lock);
+          let stop_now: u64 = sync.atomic_u64_load(p.stop, sync.MemOrder.Acquire as u64);
+          if (c_now == 0) and (stop_now == 0) {
+            sync.atomic_u64_wait(p.notify, seq);
+          }
         }
       }
     }
@@ -125,6 +136,7 @@ pub let pool_new = func(num_threads: u64, queue_cap: u64) -> Mut(ThreadPool) {
   let lock_word: Mut(u64) = new_word_cell();
   let pending_word: Mut(u64) = new_word_cell();
   let stop_word: Mut(u64) = new_word_cell();
+  let notify_word: Mut(u64) = new_word_cell();
   let p: Mut(ThreadPool) = ptr_cast(Mut(ThreadPool), raw_pool);
   p.tasks = ptr_cast(Mut(Task), raw_tasks);
   p.cap = cap;
@@ -134,6 +146,7 @@ pub let pool_new = func(num_threads: u64, queue_cap: u64) -> Mut(ThreadPool) {
   p.lock = ptr_cast(Mut(sync.SpinLock), lock_word);
   p.pending = ptr_cast(Mut(sync.AtomicU64), pending_word);
   p.stop = ptr_cast(Mut(sync.AtomicU64), stop_word);
+  p.notify = ptr_cast(Mut(sync.AtomicU64), notify_word);
   p.threads = ptr_cast(Mut(thread.Thread), raw_threads);
   p.num_threads = tn;
   let boot: Mut(u8) = ptr_cast(Mut(u8), p);
@@ -159,6 +172,10 @@ pub let pool_submit = func(p: Mut(ThreadPool), work: Fn((Mut(u8)) -> u64), arg: 
     ok = 1;
   }
   sync.spin_unlock(p.lock);
+  if ok == 1 {
+    sync.atomic_u64_add(p.notify, 1, sync.MemOrder.Release as u64);
+    sync.atomic_u64_wake_all(p.notify);
+  }
   return ok == 1;
 };
 
@@ -174,7 +191,7 @@ pub let pool_wait_all = func(p: Mut(ThreadPool)) -> u64 {
         spins = spins + 1;
         thread.sleep_ms(0);
       } else {
-        thread.sleep_ms(1);
+        sync.atomic_u64_wait(p.pending, n);
       }
     }
   };
@@ -184,6 +201,8 @@ pub let pool_wait_all = func(p: Mut(ThreadPool)) -> u64 {
 pub let pool_shutdown = func(p: Mut(ThreadPool)) -> u64 {
   pool_wait_all(p);
   sync.atomic_u64_store(p.stop, 1, sync.MemOrder.Release as u64);
+  sync.atomic_u64_add(p.notify, 1, sync.MemOrder.Release as u64);
+  sync.atomic_u64_wake_all(p.notify);
   for i in 0..p.num_threads {
     let slot: Mut(thread.Thread) = thread_at(p, i);
     let t: thread.Thread = deref(slot);
@@ -192,6 +211,7 @@ pub let pool_shutdown = func(p: Mut(ThreadPool)) -> u64 {
   mem.free_bytes(p.lock as u64);
   mem.free_bytes(p.pending as u64);
   mem.free_bytes(p.stop as u64);
+  mem.free_bytes(p.notify as u64);
   mem.free_bytes(p.threads as u64);
   mem.free_bytes(p.tasks as u64);
   mem.free_bytes(p as u64);

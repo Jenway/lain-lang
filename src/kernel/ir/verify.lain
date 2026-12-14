@@ -1,4 +1,8 @@
 let diag = import("std::diag");
+let exec = import("std::async::execution");
+let os = import("std::os");
+let pool = import("std::async::pool");
+let sync = import("std::sync");
 use import("std::collections")::{ Vec };
 use import("std::err")::{ Fail };
 use import("std::mem")::{ OomErr, is_pow2 };
@@ -272,5 +276,69 @@ pub {
     while i < n { verify_proc(m, i);
       i = i + 1;
     };
+  };
+
+  let VerifyCtx = struct {
+    m: Ref(IrModule),
+    n: u64,
+    next_idx: sync::AtomicU64,
+    rcs: Array(u64, 32),
+    err_vals: Vec(VerifyFault),
+  };
+
+  let verify_chunk_work = func(idx: u64, raw: Mut(u8)) {
+    let ctx: Mut(VerifyCtx) = ptr_cast(Mut(VerifyCtx), raw);
+    let n: u64 = ctx.n;
+    loop () {
+      let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 16, 2);
+      if st >= n { break }
+      let en: u64 = st + 16;
+      if en > n { en = n }
+      for i in st..en {
+        let rc: u64 = handle verify_proc(ctx.m, i) with {
+          return(_) => 0,
+          oom(_) => 1,
+          fail(e) => { ctx.err_vals.set(idx, e); 2 }
+        };
+        if rc != 0 { ctx.rcs[idx] = rc; return }
+      }
+    }
+  };
+
+  let verify_module_with_pool = func(m: Ref(IrModule), use_pool: bool, p: Mut(pool::ThreadPool)) !{ VerifyErr, OomErr } {
+    let n: u64 = m.procs.len();
+    if (use_pool == false) or (n < 128) {
+      verify_module(m);
+      return;
+    };
+    let workers: u64 = os::cpu_count();
+    if workers < 1 { workers = 1 };
+    if workers > 32 { workers = 32 };
+    if n < (workers * 16) {
+      workers = (n + 15) / 16;
+      if workers < 1 { workers = 1 };
+    };
+    let err_vals: Vec(VerifyFault) = Vec(VerifyFault)::filled(workers, VerifyFault { err: VerifyError::BadType, proc_id: 0, pc: 0 });
+    let ctx: VerifyCtx = VerifyCtx {
+      m: m,
+      n: n,
+      next_idx: sync::atomic_u64_new(0),
+      rcs: [0; 32],
+      err_vals: reloc(err_vals),
+    };
+    let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
+    exec::bulk(mut_of(sc), workers, ptr_cast(Mut(u8), mut_of(ctx)), verify_chunk_work) ?{ Sc: exec::PoolScheduler };
+    for ci in 0..workers {
+      if ctx.rcs[ci] == 1 {
+        ctx.err_vals.deinit();
+        perform OomErr::oom(0);
+      };
+      if ctx.rcs[ci] == 2 {
+        let ev_out: VerifyFault = ctx.err_vals.get(ci);
+        ctx.err_vals.deinit();
+        perform VerifyErr::fail(ev_out);
+      };
+    };
+    ctx.err_vals.deinit();
   };
 };
