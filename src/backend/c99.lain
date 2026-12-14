@@ -10,14 +10,22 @@ let os = import("std::os");
 let pool = import("std::async::pool");
 let sync = import("std::sync");
 
-context c99_buf: Mut(Vec(u8)) = null_ref(Mut(Vec(u8)));
+let C99BufState = struct {
+  buf: Mut(Vec(u8)),
+  oom: bool,
+};
+
+context c99_buf: Mut(C99BufState) = null_ref(Mut(C99BufState));
 
 let BufSink: io::Sink = module {
   pub let write = func(s: Slice(u8)) @{ c99_buf } -> () {
-    let _: u64 = handle c99_buf.extend_slice(s) with {
-      return(_) => s.len,
-      oom(_) => 0
+    let st: Mut(C99BufState) = c99_buf;
+    if st.oom { return; }
+    let ok: bool = handle st.buf.extend_slice(s) with {
+      return(_) => true,
+      oom(_) => false
     };
+    if ok == false { st.oom = true; }
   };
   pub let flush = func() -> () {
   };
@@ -833,13 +841,14 @@ let c99_emit_worker = func(idx: u64, raw: Mut(u8)) {
     if en > n { en = n; }
     for j in st..en {
       let b: Mut(Vec(u8)) = bufs.get_mut(j);
-      let rc: u64 = @{ c99_buf: b } {
+      let st_buf: C99BufState = C99BufState { buf: b, oom: false };
+      let rc: u64 = @{ c99_buf: mut_of(st_buf) } {
         handle emit_proc_and_export(ctx.m, j) ?{ out: BufSink } with {
           return(_) => 0,
           oom(_) => 1
         }
       };
-      if rc != 0 {
+      if (rc != 0) or st_buf.oom {
         ctx.ooms[idx] = 1;
         return;
       }
@@ -901,9 +910,7 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
   if n >= 128 {
     let bufs: Vec(Vec(u8)) = Vec(Vec(u8))::new();
     for _ in 0..n { bufs.push(Vec(u8)::new()); };
-    let workers: u64 = os::cpu_count();
-    if workers < 1 { workers = 1; }
-    if workers > 32 { workers = 32; }
+    let workers: u64 = pool::clamp_workers(n, 16);
     let ctx: C99EmitCtx = C99EmitCtx {
       m: m,
       n: n,
