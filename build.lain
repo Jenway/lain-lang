@@ -4,100 +4,116 @@ let os = import("std::os");
 let fs = import("std::fs");
 let log = import("std::log");
 let cc = import("std::build::cc");
-use import("std::path")::{ Path, PathBuf, exe_path };
-use import("std::mem")::{ OomErr };
+let proc = import("std::process");
+use proc::{ Command };
+use import("std::str")::{ StringView };
+use import("std::path")::{ Path, PathBuf };
 
-let build_exe = func(name: Slice(u8)) !{ OomErr } -> PathBuf::Self {
-  return exe_path(Path::new("build"), name)!;
+let Stage = enum { Stage2, Stage3 };
+
+let build_exe = func(name: StringView) -> PathBuf {
+  return PathBuf::from_bytes("build")
+    .join(name.as_bytes())
+    .with_extension(os::exe_ext());
 };
 
-let run_stage = func(stage: Slice(u8), compiler: Path::Self, out_c: Path::Self) -> bool {
-  let cs: Slice(u8) = compiler.as_bytes();
-  let os_c: Slice(u8) = out_c.as_bytes();
-  log.info("build", f"building {stage} via {cs}");
-  return handle os.exec_or_err(f"{cs} src/driver/cli.lain --opt --out {os_c}") with {
+let run_stage = func(stage: Stage, compiler: Path, out_c: Path) -> bool {
+  log::info("build", f"building {stage} via {compiler}");
+  let cmd: Command = Command::new(compiler)
+    .arg("src/driver/cli.lain")
+    .arg("--opt")
+    .arg("--out")
+    .arg_path(out_c);
+  return handle proc::run_checked(reloc(cmd)) with {
     return(_) => true,
     fail(code) => {
-      log.fail("build/compile", f"exit={code}");
+      log::fail("build/compile", f"exit={code}");
       false
     },
   };
 };
 
-let emit_lir = func(compiler: Path::Self, out_lir: Path::Self) -> bool {
-  let cs: Slice(u8) = compiler.as_bytes();
-  let ol: Slice(u8) = out_lir.as_bytes();
-  log.info("build", f"emitting {ol} via {cs}");
-  return handle os.exec_or_err(f"{cs} src/driver/cli.lain --target lainvm --opt --emit-lir {ol}") with {
+let emit_lir = func(compiler: Path, out_lir: Path) -> bool {
+  log::info("build", f"emitting {out_lir} via {compiler}");
+  let cmd: Command = Command::new(compiler)
+    .arg("src/driver/cli.lain")
+    .arg("--target")
+    .arg("lainvm")
+    .arg("--opt")
+    .arg("--emit-lir")
+    .arg_path(out_lir);
+  return handle proc::run_checked(reloc(cmd)) with {
     return(_) => true,
     fail(code) => {
-      log.fail("build/lir", f"exit={code}");
+      log::fail("build/lir", f"exit={code}");
       false
     },
   };
 };
 
-let run_tests = func(compiler: Path::Self) !{ OomErr } -> bool {
-  let cs: Slice(u8) = compiler.as_bytes();
-  let tr_c: Path::Self = Path::new("build/_test_runner.c");
-  let tr_exe_buf: PathBuf::Self = build_exe("_test_runner")!;
-  let tr_exe: Path::Self = tr_exe_buf.as_path();
-  let c_ok: bool = handle os.exec_or_err(f"{cs} tests/runner.lain --entry main --out build/_test_runner.c") with {
+let run_tests = func(compiler: Path) -> bool {
+  let tr_c: Path = Path::new("build/_test_runner.c");
+  let tr_exe: PathBuf = build_exe(StringView::from_bytes("_test_runner"));
+  let compile_cmd: Command = Command::new(compiler)
+    .arg("tests/runner.lain")
+    .arg("--entry")
+    .arg("main")
+    .arg("--out")
+    .arg_path(tr_c);
+  let c_ok: bool = handle proc::run_checked(reloc(compile_cmd)) with {
     return(_) => true,
     fail(code) => {
-      log.fail("test/compile", f"tests/runner.lain exit={code}");
+      log::fail("test/compile", f"tests/runner.lain exit={code}");
       false
     },
   };
   if c_ok == false { return false; }
-  if cc.compile_c99(tr_c, tr_exe) != 0 {
-    log.fail("test/cc", "tests/runner.lain");
+  if cc::compile_c99(tr_c, tr_exe.as_path()) != 0 {
+    log::fail("test/cc", "tests/runner.lain");
     return false;
   }
-  let rc: u64 = os.exec(tr_exe.as_bytes());
-  let _rm1: bool = fs.remove("build/_test_runner.c");
-  let _rm2: bool = fs.remove(tr_exe.as_bytes());
+  let rc: u64 = proc::run(Command::new(tr_exe.as_path()));
+  let _rm1: bool = fs::remove(tr_c);
+  let _rm2: bool = fs::remove(tr_exe.as_path());
   if rc != 0 {
-    log.fail("test/runner", f"exit={rc}");
+    log::fail("test/runner", f"exit={rc}");
     return false;
   }
   return true;
 };
 
-let run = func(lir: bool, verify: bool, test: bool) !{ OomErr } -> i64 {
-  let host_buf: PathBuf::Self = build_exe("lainc")!;
-  let host: Path::Self = host_buf.as_path();
-  if fs.exists_path(host) == false {
-    log.fail("build", "build/lainc not found; cold-start via bootstrap/lainvm.c + bootstrap/lainc.lir first");
+let run = func(lir: bool, verify: bool, test: bool) -> i64 {
+  let host: PathBuf = build_exe(StringView::from_bytes("lainc"));
+  if fs::exists(host.as_path()) == false {
+    log::fail("build", "build/lainc not found; cold-start via bootstrap/lainvm.c + bootstrap/lainc.lir first");
     return 1;
   }
 
-  let stage2_c: Path::Self = Path::new("build/stage2.c");
-  if run_stage("stage2", host, stage2_c) == false { return 1; }
+  let stage2_c: Path = Path::new("build/stage2.c");
+  if run_stage(Stage::Stage2, host.as_path(), stage2_c) == false { return 1; }
 
-  let s2_buf: PathBuf::Self = build_exe("lainc_stage2")!;
-  let s2: Path::Self = s2_buf.as_path();
-  if cc.compile_c99(stage2_c, s2) != 0 { return 1; }
+  let s2: PathBuf = build_exe(StringView::from_bytes("lainc_stage2"));
+  if cc::compile_c99(stage2_c, s2.as_path()) != 0 { return 1; }
 
   if verify {
-    let stage3_c: Path::Self = Path::new("build/stage3.c");
-    if run_stage("stage3", s2, stage3_c) == false { return 1; }
-    if fs.same_content(stage2_c, stage3_c) == false {
-      log.fail("build/verify", "stage2.c != stage3.c");
+    let stage3_c: Path = Path::new("build/stage3.c");
+    if run_stage(Stage::Stage3, s2.as_path(), stage3_c) == false { return 1; }
+    if fs::same_content(stage2_c, stage3_c) == false {
+      log::fail("build/verify", "stage2.c != stage3.c");
       return 1;
     }
-    log.info("build", "fixed point OK (stage2.c == stage3.c)");
+    log::info("build", "fixed point OK (stage2.c == stage3.c)");
   }
 
   if lir {
-    if emit_lir(s2, Path::new("bootstrap/lainc.lir")) == false { return 1; }
+    if emit_lir(s2.as_path(), Path::new("bootstrap/lainc.lir")) == false { return 1; }
   }
 
   if test {
-    if run_tests(s2)! == false { return 1; }
+    if run_tests(s2.as_path()) == false { return 1; }
   }
 
-  log.info("build", "DONE");
+  log::info("build", "DONE");
   return 0;
 };
 
@@ -117,13 +133,19 @@ let main = func() -> i64 {
       return(a) => { parsed_ok = true; a },
       help() => { res = 0; def_args },
       bad_arg(flag, reason) => {
-        log.fail("cli", reason);
+        log::fail("cli", reason);
         res = 2;
         def_args
       },
       oom(_) => { res = 1; def_args },
     };
     if parsed_ok == false { return res; }
-    handle run(args.lir, args.verify, args.test) with { return(v) => v, oom(_) => 1 }
+    handle run(args.lir, args.verify, args.test) with {
+      return(rc) => rc,
+      oom(_) => {
+        log::fail("build", "out of memory");
+        1
+      },
+    }
   };
 };

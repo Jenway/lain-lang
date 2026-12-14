@@ -1,0 +1,338 @@
+use import("std::target")::{ is_windows, is_vm };
+use import("std::collections")::{ Vec };
+use import("std::str")::{ String, StringView };
+use import("std::path")::{ Path };
+let mem = import("std::mem");
+let exec = import("std::async::execution");
+
+pub let ProcessErr = effect {
+  op fail(code: u64) -> Never;
+};
+
+comptime if is_vm() {
+  @extern(abi = "lainvm", link = "lain_vm_exec")
+  let vm_exec = func(cmd: Ref(u8)) -> c_int;
+} else if is_windows() {
+  @extern(abi = "C", link = "CreateProcessA")
+  let w_create_process = func(
+    app: Ref(u8), cmdline: Mut(u8), proc_attr: Mut(u8), thr_attr: Mut(u8),
+    inherit: c_int, flags: c_uint, env: Mut(u8), cwd: Ref(u8),
+    si: Mut(u8), pi: Mut(u8)
+  ) -> c_int;
+
+  @extern(abi = "C", link = "WaitForSingleObject")
+  let w_wait_single = func(h: Mut(u8), ms: c_uint) -> c_uint;
+
+  @extern(abi = "C", link = "GetExitCodeProcess")
+  let w_get_exit_code = func(h: Mut(u8), code: Mut(c_uint)) -> c_int;
+
+  @extern(abi = "C", link = "CloseHandle")
+  let w_close_handle = func(h: Mut(u8)) -> c_int;
+
+  @extern(abi = "C", link = "CreateFileA")
+  let w_create_file = func(
+    path: Ref(u8), access: c_uint, share: c_uint, sec: Mut(u8),
+    disp: c_uint, flags: c_uint, tmpl: Mut(u8)
+  ) -> Mut(u8);
+
+  @extern(abi = "C", link = "GetStdHandle")
+  let w_get_std_handle = func(n: c_int) -> Mut(u8);
+} else {
+  @extern(abi = "C", link = "fork")
+  let p_fork = func() -> c_int;
+
+  @extern(abi = "C", link = "execvp")
+  let p_execvp = func(file: Ref(u8), argv: Mut(u64)) -> c_int;
+
+  @extern(abi = "C", link = "waitpid")
+  let p_waitpid = func(pid: c_int, status: Mut(c_int), options: c_int) -> c_int;
+
+  @extern(abi = "C", link = "_exit")
+  let p_exit = func(code: c_int);
+
+  @extern(abi = "C", link = "open")
+  let p_open = func(path: Ref(u8), flags: c_int, mode: c_int) -> c_int;
+
+  @extern(abi = "C", link = "dup2")
+  let p_dup2 = func(oldfd: c_int, newfd: c_int) -> c_int;
+
+  @extern(abi = "C", link = "close")
+  let p_close = func(fd: c_int) -> c_int;
+}
+
+let needs_quote = func(s: Slice(u8)) -> bool {
+  if s.len == 0 { return true; }
+  for i in 0..s.len {
+    let c: u8 = s[i];
+    if (c == 32) or (c == 9) or (c == 34) { return true; }
+  };
+  return false;
+};
+
+let push_win_arg = func(out: Mut(String), s: Slice(u8)) {
+  if needs_quote(s) == false {
+    String::push_slice(out, s);
+    return;
+  }
+  String::push_byte(out, 34);
+  for i in 0..s.len {
+    let c: u8 = s[i];
+    if c == 34 {
+      String::push_byte(out, 92);
+    }
+    String::push_byte(out, c);
+  };
+  String::push_byte(out, 34);
+};
+
+let build_cmdline = func(prog: Slice(u8), args: Ref(Vec(String))) -> String {
+  let out: String = String::new();
+  push_win_arg(mut_of(out), prog);
+  for i in 0..args.len() {
+    String::push_byte(mut_of(out), 32);
+    let a: Ref(String) = args.get_ref(i);
+    push_win_arg(mut_of(out), String::as_bytes(a));
+  };
+  String::push_byte(mut_of(out), 0);
+  return reloc(out);
+};
+
+let alloc_cstr = func(s: Slice(u8)) -> Mut(u8) {
+  let p: Mut(u8) = ptr_cast(Mut(u8), mem::alloc_bytes(s.len + 1));
+  if is_null(p) { return p; }
+  if s.len > 0 {
+    mem::copy_bytes(p, s.ptr, s.len);
+  }
+  deref(p + s.len) = 0;
+  return p;
+};
+
+pub let Command = module {
+  pub let Self = struct {
+    prog: String,
+    args: Vec(String),
+    stdout_path: String,
+    stderr_path: String,
+    merge_stderr: bool,
+  };
+
+  pub let drop = func(c: Mut(Self)) {
+    String::drop(mut_of(c.prog));
+    c.args.deinit();
+    String::drop(mut_of(c.stdout_path));
+    String::drop(mut_of(c.stderr_path));
+  };
+
+  pub let new = func(prog: Path) -> Self {
+    return Self {
+      prog: String::from_slice(prog.as_bytes()),
+      args: Vec(String)::new(),
+      stdout_path: String::new(),
+      stderr_path: String::new(),
+      merge_stderr: false,
+    };
+  };
+
+  pub let arg = func(c_in: Self, a: StringView) -> Self {
+    let c: Self = reloc(c_in);
+    c.args.push(String::from_slice(a.as_bytes()));
+    return reloc(c);
+  };
+
+  pub let arg_bytes = func(c_in: Self, a: Slice(u8)) -> Self {
+    let c: Self = reloc(c_in);
+    c.args.push(String::from_slice(a));
+    return reloc(c);
+  };
+
+  pub let arg_path = func(c_in: Self, p: Path) -> Self {
+    let c: Self = reloc(c_in);
+    c.args.push(String::from_slice(p.as_bytes()));
+    return reloc(c);
+  };
+
+  pub let args = func(c_in: Self, items: Slice(Slice(u8))) -> Self {
+    let c: Self = reloc(c_in);
+    for i in 0..items.len {
+      c.args.push(String::from_slice(items[i]));
+    };
+    return reloc(c);
+  };
+
+  pub let stdout_file = func(c_in: Self, p: Path) -> Self {
+    let c: Self = reloc(c_in);
+    String::clear(mut_of(c.stdout_path));
+    String::push_slice(mut_of(c.stdout_path), p.as_bytes());
+    return reloc(c);
+  };
+
+  pub let stderr_file = func(c_in: Self, p: Path) -> Self {
+    let c: Self = reloc(c_in);
+    String::clear(mut_of(c.stderr_path));
+    String::push_slice(mut_of(c.stderr_path), p.as_bytes());
+    return reloc(c);
+  };
+
+  pub let merge_stderr = func(c_in: Self) -> Self {
+    let c: Self = reloc(c_in);
+    c.merge_stderr = true;
+    return reloc(c);
+  };
+};
+
+let spawn_and_wait_raw = func(c: Ref(Command)) -> u64 {
+  let prog_s: Slice(u8) = String::as_bytes(ref_of(c.prog));
+  let out_s: Slice(u8) = String::as_bytes(ref_of(c.stdout_path));
+  let err_s: Slice(u8) = String::as_bytes(ref_of(c.stderr_path));
+  comptime if is_vm() {
+    let cmd: String = build_cmdline(prog_s, ref_of(c.args));
+    let raw_p: Slice(u8) = String::as_bytes(ref_of(cmd));
+    let rc: c_int = vm_exec(raw_p.ptr);
+    String::deinit(mut_of(cmd));
+    if rc < 0 { return 127; }
+    return rc as u64;
+  } else if is_windows() {
+    let cmd: String = build_cmdline(prog_s, ref_of(c.args));
+    let cmd_ptr: Mut(u8) = ptr_cast(Mut(u8), String::as_bytes(ref_of(cmd)).ptr);
+    let si: Array(u8, 104) = [0; 104];
+    let si_p: Mut(u8) = ptr_cast(Mut(u8), ptr_of(si));
+    deref(ptr_cast(Mut(c_uint), si_p)) = 104 as c_uint;
+    let pi: Array(u8, 24) = [0; 24];
+    let pi_p: Mut(u8) = ptr_cast(Mut(u8), ptr_of(pi));
+
+    let inherit: c_int = 0 as c_int;
+    let h_out: Mut(u8) = null_ref(Mut(u8));
+    let h_err: Mut(u8) = null_ref(Mut(u8));
+    if (out_s.len > 0) or (err_s.len > 0) or c.merge_stderr {
+      inherit = 1 as c_int;
+      let sa: Array(u8, 24) = [0; 24];
+      let sa_p: Mut(u8) = ptr_cast(Mut(u8), ptr_of(sa));
+      deref(ptr_cast(Mut(c_uint), sa_p)) = 24 as c_uint;
+      deref(ptr_cast(Mut(c_int), sa_p + 16)) = 1 as c_int;
+      if out_s.len > 0 {
+        let co: Mut(u8) = alloc_cstr(out_s);
+        h_out = w_create_file(co, 0x40000000 as c_uint, 7 as c_uint, sa_p, 2 as c_uint, 128 as c_uint, null_ref(Mut(u8)));
+        mem::free_bytes(co as u64);
+      } else {
+        h_out = w_get_std_handle(-11 as c_int);
+      }
+      if c.merge_stderr {
+        h_err = h_out;
+      } else if err_s.len > 0 {
+        let ce: Mut(u8) = alloc_cstr(err_s);
+        h_err = w_create_file(ce, 0x40000000 as c_uint, 7 as c_uint, sa_p, 2 as c_uint, 128 as c_uint, null_ref(Mut(u8)));
+        mem::free_bytes(ce as u64);
+      } else {
+        h_err = w_get_std_handle(-12 as c_int);
+      }
+      deref(ptr_cast(Mut(c_uint), si_p + 60)) = 0x100 as c_uint;
+      deref(ptr_cast(Mut(Mut(u8)), si_p + 80)) = w_get_std_handle(-10 as c_int);
+      deref(ptr_cast(Mut(Mut(u8)), si_p + 88)) = h_out;
+      deref(ptr_cast(Mut(Mut(u8)), si_p + 96)) = h_err;
+    }
+
+    let ok: c_int = w_create_process(
+      null_ref(Ref(u8)), cmd_ptr, null_ref(Mut(u8)), null_ref(Mut(u8)),
+      inherit, 0 as c_uint, null_ref(Mut(u8)), null_ref(Ref(u8)),
+      si_p, pi_p
+    );
+    String::deinit(mut_of(cmd));
+    if (out_s.len > 0) and (is_null(h_out) == false) and ((h_out as u64) != 0xffffffffffffffff) {
+      let _c1: c_int = w_close_handle(h_out);
+    }
+    if (c.merge_stderr == false) and (err_s.len > 0) and (is_null(h_err) == false) and ((h_err as u64) != 0xffffffffffffffff) {
+      let _c2: c_int = w_close_handle(h_err);
+    }
+    if ok == (0 as c_int) { return 127; }
+    let h_proc: Mut(u8) = deref(ptr_cast(Mut(Mut(u8)), pi_p));
+    let h_thr: Mut(u8) = deref(ptr_cast(Mut(Mut(u8)), pi_p + 8));
+    let _w1: c_uint = w_wait_single(h_proc, 0xffffffff as c_uint);
+    let code: c_uint = 127 as c_uint;
+    let _g1: c_int = w_get_exit_code(h_proc, mut_of(code));
+    let _c3: c_int = w_close_handle(h_proc);
+    let _c4: c_int = w_close_handle(h_thr);
+    return code as u64;
+  } else {
+    let n: u64 = c.args.len();
+    let argv: Vec(u64) = Vec(u64)::new();
+    let cp: Mut(u8) = alloc_cstr(prog_s);
+    argv.push(cp as u64);
+    for i in 0..n {
+      let a: Ref(String) = c.args.get_ref(i);
+      argv.push(alloc_cstr(String::as_bytes(a)) as u64);
+    };
+    argv.push(0);
+    let pid: c_int = p_fork();
+    if pid == (0 as c_int) {
+      if out_s.len > 0 {
+        let co: Mut(u8) = alloc_cstr(out_s);
+        let fd: c_int = p_open(co, 577 as c_int, 420 as c_int);
+        if fd >= (0 as c_int) {
+          let _: c_int = p_dup2(fd, 1 as c_int);
+          let _: c_int = p_close(fd);
+        }
+      }
+      if c.merge_stderr {
+        let _: c_int = p_dup2(1 as c_int, 2 as c_int);
+      } else if err_s.len > 0 {
+        let ce: Mut(u8) = alloc_cstr(err_s);
+        let fde: c_int = p_open(ce, 577 as c_int, 420 as c_int);
+        if fde >= (0 as c_int) {
+          let _: c_int = p_dup2(fde, 2 as c_int);
+          let _: c_int = p_close(fde);
+        }
+      }
+      let _: c_int = p_execvp(cp, argv.as_mut_slice().ptr as Mut(u64));
+      p_exit(127 as c_int);
+    }
+    for j in 0..(n + 1) {
+      mem::free_bytes(argv.get(j));
+    };
+    argv.deinit();
+    if pid < (0 as c_int) { return 127; }
+    let status: c_int = 0 as c_int;
+    let _: c_int = p_waitpid(pid, mut_of(status), 0 as c_int);
+    let raw: u64 = status as u64;
+    if (raw & 0x7f) == 0 {
+      return (raw >> 8) & 0xff;
+    }
+    return 128 + (raw & 0x7f);
+  }
+};
+
+pub let ProcessSender = module {
+  pub let Self = struct {
+    cmd: Command,
+  };
+  pub let Effects = !{};
+
+  pub let make = func(cmd: Command) -> Self {
+    return Self { cmd: reloc(cmd) };
+  };
+
+  pub let start = func(
+    s: Mut(Self),
+    ctx: Mut(u8),
+    on_val: Fn((Mut(u8), u64) -> ()),
+    on_err: Fn((Mut(u8), u64) -> ())
+  ) !{ Effects } {
+    let rc: u64 = spawn_and_wait_raw(ref_of(s.cmd));
+    if rc == 127 {
+      on_err(ctx, rc);
+    } else {
+      on_val(ctx, rc);
+    }
+  };
+};
+
+pub let run = func(cmd: Command) -> u64 {
+  let snd: ProcessSender = ProcessSender::make(reloc(cmd));
+  return exec::sync_wait(u64, mut_of(snd), 127) ?{ S: ProcessSender };
+};
+
+pub let run_checked = func(cmd: Command) !{ ProcessErr } {
+  let rc: u64 = run(reloc(cmd));
+  if rc != 0 {
+    perform ProcessErr::fail(rc);
+  }
+};
