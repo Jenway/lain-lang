@@ -104,24 +104,39 @@ let is_atomic_extern = func(name: Slice(u8)) -> bool {
   str::eq(name, "lain_atomic_fence");
 };
 
-let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: bool, need_memset: bool, need_atomic: bool, need_simd: bool, portable: bool) ?{ out: io::Sink } {
+let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: bool, need_memset: bool, need_atomic: bool, need_simd: bool, is_wasm: bool) ?{ out: io::Sink } {
   out::write("#include <stdint.h>\n");
   if need_stdio { out::write("#include <stdio.h>\n");
   }
   if need_stdlib { out::write("#include <stdlib.h>\n");
   }
-  out::write("\nextern void abort(void);\n");
-  if portable {
-    out::write("static inline void lain_memcpy(void *d, const void *s, uint64_t n) { uint8_t *dp = (uint8_t *)d; const uint8_t *sp = (const uint8_t *)s; uint64_t i = 0; while (i < n) { dp[i] = sp[i]; i++; } }\n");
+  if is_wasm {
+    out::write("\nstatic inline void abort(void) { __builtin_trap(); }\n");
+    out::write("void *memcpy(void *d, const void *s, __SIZE_TYPE__ n) { uint8_t *dp = (uint8_t *)d; const uint8_t *sp = (const uint8_t *)s; for (__SIZE_TYPE__ i = 0; i < n; i++) dp[i] = sp[i]; return d; }\n");
+    out::write("void *memset(void *d, int v, __SIZE_TYPE__ n) { uint8_t *dp = (uint8_t *)d; for (__SIZE_TYPE__ i = 0; i < n; i++) dp[i] = (uint8_t)v; return d; }\n");
+    out::write("static inline uint64_t lain_wasm_memcpy(uint64_t d, uint64_t s, uint64_t n) { memcpy((void*)(uintptr_t)d, (const void*)(uintptr_t)s, (__SIZE_TYPE__)n); return d; }\n");
+    out::write("extern unsigned char __heap_base;\nstatic uint64_t g_wasm_heap = 0;\n");
+    out::write("static inline uint64_t lain_wasm_alloc(uint64_t bytes) {\n");
+    out::write("  if (g_wasm_heap == 0) g_wasm_heap = (uint64_t)(uintptr_t)&__heap_base;\n");
+    out::write("  uint64_t aligned = (g_wasm_heap + 15ULL) & ~15ULL;\n");
+    out::write("  uint64_t n = (bytes == 0 ? 1ULL : bytes);\n");
+    out::write("  uint64_t next = aligned + n;\n");
+    out::write("  uint64_t cur_bytes = (uint64_t)__builtin_wasm_memory_size(0) * 65536ULL;\n");
+    out::write("  if (next > cur_bytes) {\n");
+    out::write("    uint64_t need_pages = ((next - cur_bytes) + 65535ULL) / 65536ULL;\n");
+    out::write("    if (__builtin_wasm_memory_grow(0, (int)need_pages) < 0) __builtin_trap();\n");
+    out::write("  }\n");
+    out::write("  g_wasm_heap = next;\n");
+    out::write("  __builtin_memset((void*)(uintptr_t)aligned, 0, (__SIZE_TYPE__)n);\n");
+    out::write("  return aligned;\n");
+    out::write("}\n");
+    out::write("static inline void lain_wasm_free(uint64_t ptr) { (void)ptr; }\n");
   } else {
-    out::write("static inline void lain_memcpy(void *d, const void *s, uint64_t n) { __builtin_memcpy(d, s, (__SIZE_TYPE__)n); }\n");
+    out::write("\nextern void abort(void);\n");
   }
+  out::write("static inline void lain_memcpy(void *d, const void *s, uint64_t n) { __builtin_memcpy(d, s, (__SIZE_TYPE__)n); }\n");
   if need_memset {
-    if portable {
-      out::write("static inline void lain_memset(void *d, uint8_t v, uint64_t n) { uint8_t *dp = (uint8_t *)d; uint64_t i = 0; while (i < n) { dp[i] = v; i++; } }\n");
-    } else {
-      out::write("static inline void lain_memset(void *d, uint8_t v, uint64_t n) { __builtin_memset(d, v, (__SIZE_TYPE__)n); }\n");
-    }
+    out::write("static inline void lain_memset(void *d, uint8_t v, uint64_t n) { __builtin_memset(d, v, (__SIZE_TYPE__)n); }\n");
   }
   if need_argv {
     out::write("static inline uint64_t lain_strlen(const char *s) { uint64_t n = 0; while (s[n]) n++; return n; }\n");
@@ -158,17 +173,6 @@ let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: boo
   out::write("static inline uint64_t lain_load(uint64_t addr, uint64_t n) { uint64_t v = 0; lain_memcpy(&v, (const void*)(uintptr_t)addr, n); return v; }\n");
   out::write("static inline void lain_store(uint64_t addr, uint64_t v, uint64_t n) { lain_memcpy((void*)(uintptr_t)addr, &v, n); }\n");
   if need_simd {
-    if portable {
-      out::write("typedef struct { uint64_t lo; uint64_t hi; } lain_v128_t;\n");
-      out::write("static inline lain_v128_t lain_v128_zero(void) { lain_v128_t r = {0, 0}; return r; }\n");
-      out::write("static inline lain_v128_t lain_v128_splat_u8(uint8_t v) { uint64_t w = (uint64_t)v * 0x0101010101010101ULL; lain_v128_t r = {w, w}; return r; }\n");
-      out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { lain_v128_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 16); return r; }\n");
-      out::write("static inline uint32_t lain_v128_eq_mask_u8(lain_v128_t a, lain_v128_t b) { uint32_t m = 0; uint8_t ba[16], bb[16]; lain_memcpy(ba, &a, 16); lain_memcpy(bb, &b, 16); uint32_t i = 0; while (i < 16) { if (ba[i] == bb[i]) m |= (1u << i); i++; } return m; }\n");
-      out::write("static inline lain_v128_t lain_v128_and(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo & b.lo, a.hi & b.hi}; return r; }\n");
-      out::write("static inline lain_v128_t lain_v128_or(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo | b.lo, a.hi | b.hi}; return r; }\n");
-      out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo ^ b.lo, a.hi ^ b.hi}; return r; }\n");
-      out::write("static inline uint32_t lain_ctz32(uint32_t x) { if (!x) return 32u; uint32_t n = 0; while ((x & 1u) == 0u) { x >>= 1; n++; } return n; }\n");
-    } else {
       out::write("#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)\n");
       out::write("#include <emmintrin.h>\n");
       out::write("typedef __m128i lain_v128_t;\n");
@@ -190,7 +194,6 @@ let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: boo
       out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo ^ b.lo, a.hi ^ b.hi}; return r; }\n");
       out::write("#endif\n");
       out::write("static inline uint32_t lain_ctz32(uint32_t x) { return x ? (uint32_t)__builtin_ctz(x) : 32u; }\n");
-    }
   }
   if need_atomic {
     out::write("static inline int lain_memorder(uint64_t o) { if (o == 0) return __ATOMIC_RELAXED; if (o == 1) return __ATOMIC_ACQUIRE; if (o == 2) return __ATOMIC_RELEASE; if (o == 3) return __ATOMIC_ACQ_REL; return __ATOMIC_SEQ_CST; }\n");
@@ -203,18 +206,18 @@ let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: boo
   out::write("\n");
 };
 
-let emit_data = func(m: Ref(IrModule), portable: bool) ?{ out: io::Sink } {
+let emit_data = func(m: Ref(IrModule), is_wasm: bool) ?{ out: io::Sink } {
   let i: u64 = 0;
   let n: u64 = m.datas.len();
   while i < n {
     let seg: Ref(DataSeg) = m.datas.get_ref(i);
-    if (portable == false) and (seg.section.len > 0) {
+    if (is_wasm == false) and (seg.section.len > 0) {
       out::write("__attribute__((section(\"");
       out::write(seg.section);
       out::write("\"))) ");
     }
     if seg.mutable {
-      if (portable == false) and (str::eq(seg.name, "_eff_state") or str::starts_with(seg.name, "_tls_")) { out::write("static _Thread_local uint8_t d_");
+      if (is_wasm == false) and (str::eq(seg.name, "_eff_state") or str::starts_with(seg.name, "_tls_")) { out::write("static _Thread_local uint8_t d_");
       } else { out::write("static uint8_t d_");
       }
     } else { out::write("static const uint8_t d_");
@@ -242,7 +245,10 @@ let emit_data = func(m: Ref(IrModule), portable: bool) ?{ out: io::Sink } {
 let is_c_wrapped_extern = func(name: Slice(u8)) -> bool { return is_stdio_wrapped_extern(name) or is_stdlib_wrapped_extern(name);
 };
 
-let is_preamble_extern = func(name: Slice(u8)) -> bool { return is_stdio_extern(name) or is_stdlib_wrapped_extern(name) or is_argv_extern(name) or is_atomic_extern(name);
+let is_wasm_alloc_extern = func(name: Slice(u8)) -> bool { return str::eq(name, "lain_wasm_alloc") or str::eq(name, "lain_wasm_free") or str::eq(name, "lain_wasm_memcpy");
+};
+
+let is_preamble_extern = func(name: Slice(u8)) -> bool { return is_stdio_extern(name) or is_stdlib_wrapped_extern(name) or is_argv_extern(name) or is_atomic_extern(name) or is_wasm_alloc_extern(name);
 };
 
 let emit_proc_sig = func(p: Ref(Proc), id: u64) ?{ out: io::Sink } {
@@ -786,13 +792,23 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
   out::write("}\n\n");
 };
 
-let emit_proc_and_export = func(m: Ref(IrModule), j: u64) ?{ out: io::Sink } !{ OomErr } {
+let emit_proc_and_export = func(m: Ref(IrModule), j: u64, is_wasm: bool) ?{ out: io::Sink } !{ OomErr } {
   emit_proc(m, j) ?{ out: out };
   let ep: Ref(Proc) = m.procs.get_ref(j);
-  if (ep.is_extern == false) and is_mangled_export(ep.link_name) {
+  if (ep.is_extern == false) and (is_mangled_export(ep.link_name) or (is_wasm and (ep.link_name.len > 0))) {
+    if is_wasm {
+      out::write("__attribute__((export_name(\"");
+      out::write(ep.link_name);
+      out::write("\"))) ");
+    }
     emit_c_ty(ep.ret_ty) ?{ out: out };
     out::write(" ");
-    out::write(ep.link_name);
+    if is_wasm {
+      out::write("lain_exp_");
+      emit_u64(j) ?{ out: out };
+    } else {
+      out::write(ep.link_name);
+    }
     out::write("(");
     let np: u64 = ep.params.len();
     if np == 0 { out::write("void");
@@ -828,12 +844,14 @@ let C99EmitCtx = struct {
   next_idx: sync::AtomicU64,
   bufs: Mut(Vec(Vec(u8))),
   ooms: Array(u64, 32),
+  is_wasm: bool,
 };
 
 let c99_emit_worker = func(idx: u64, raw: Mut(u8)) {
   let ctx: Mut(C99EmitCtx) = ptr_cast(Mut(C99EmitCtx), raw);
   let n: u64 = ctx.n;
   let bufs: Mut(Vec(Vec(u8))) = ctx.bufs;
+  let is_wasm: bool = ctx.is_wasm;
   loop {
     let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 16, 2);
     if st >= n { return; }
@@ -843,7 +861,7 @@ let c99_emit_worker = func(idx: u64, raw: Mut(u8)) {
       let b: Mut(Vec(u8)) = bufs.get_mut(j);
       let st_buf: C99BufState = C99BufState { buf: b, oom: false };
       let rc: u64 = @{ c99_buf: mut_of(st_buf) } {
-        handle emit_proc_and_export(ctx.m, j) ?{ out: BufSink } with {
+        handle emit_proc_and_export(ctx.m, j, is_wasm) ?{ out: BufSink } with {
           return(_) => 0,
           oom(_) => 1
         }
@@ -856,7 +874,7 @@ let c99_emit_worker = func(idx: u64, raw: Mut(u8)) {
   };
 };
 
-pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _portable: bool) ?{ out: io::Sink } !{ OomErr } -> bool {
+pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), is_wasm: bool) ?{ out: io::Sink } !{ OomErr } -> bool {
   let need_stdio: bool = false;
   let need_stdlib: bool = false;
   let need_argv: bool = false;
@@ -897,8 +915,8 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
     }
     si = si + 1;
   };
-  emit_preamble_for(need_stdio, need_stdlib, need_argv, need_memset, need_atomic, need_simd, _portable) ?{ out: out };
-  emit_data(m, _portable) ?{ out: out };
+  emit_preamble_for(need_stdio, need_stdlib, need_argv, need_memset, need_atomic, need_simd, is_wasm) ?{ out: out };
+  emit_data(m, is_wasm) ?{ out: out };
   for i in 0..n {
     let sp: Ref(Proc) = m.procs.get_ref(i);
     if (sp.is_extern == false) or (is_preamble_extern(sp.link_name) == false) {
@@ -917,6 +935,7 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
       next_idx: sync::atomic_u64_new(0),
       bufs: mut_of(bufs),
       ooms: [0; 32],
+      is_wasm: is_wasm,
     };
     let p: Mut(pool::ThreadPool) = pool::pool_new(workers, 32);
     let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
@@ -937,7 +956,7 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), _porta
     bufs.drop();
   } else {
     for j in 0..n {
-      emit_proc_and_export(m, j) ?{ out: out };
+      emit_proc_and_export(m, j, is_wasm) ?{ out: out };
     };
   }
   if entry.len > 0 {

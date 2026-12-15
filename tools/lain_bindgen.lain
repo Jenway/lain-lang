@@ -1,0 +1,576 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let mem = import("std::mem");
+let str = import("std::str");
+let bytes = import("std::bytes");
+let os = import("std::os");
+let json = import("std::json");
+let proc = import("std::process");
+use proc::{ Command };
+use str::{ String };
+use import("std::collections")::{ Vec };
+use import("std::path")::{ Path };
+use import("std::option")::{ Option };
+use import("std::mem")::{ OomErr };
+use json::{ JsonVal };
+
+let KIND_TRUE: u64 = 1;
+let KIND_STR: u64 = 4;
+let KIND_ARR: u64 = 5;
+let KIND_OBJ: u64 = 6;
+
+let new_root = func() -> JsonVal {
+  return JsonVal {
+    kind: 0,
+    num: 0,
+    str_val: "",
+    key: "",
+    child: 0,
+    next: 0,
+    tail: 0,
+    count: 0,
+  };
+};
+
+let ptr_to_val = func(p: u64) -> Ref(JsonVal) {
+  return ptr_cast(Ref(JsonVal), p);
+};
+
+let obj_get = func(v: Ref(JsonVal), key: Slice(u8)) -> Option(Ref(JsonVal)) {
+  if v.kind != KIND_OBJ { return Option(Ref(JsonVal))::none(); }
+  let cur: u64 = v.child;
+  while cur != 0 {
+    let ch: Ref(JsonVal) = ptr_to_val(cur);
+    if bytes::eq(ch.key, key) {
+      return Option(Ref(JsonVal))::some(ch);
+    }
+    cur = ch.next;
+  };
+  return Option(Ref(JsonVal))::none();
+};
+
+let obj_str = func(v: Ref(JsonVal), key: Slice(u8)) -> Slice(u8) {
+  let Some(ch) = obj_get(v, key) else { return ""; };
+  if ch.kind != KIND_STR { return ""; }
+  return ch.str_val;
+};
+
+let obj_bool = func(v: Ref(JsonVal), key: Slice(u8)) -> bool {
+  let Some(ch) = obj_get(v, key) else { return false; };
+  return ch.kind == KIND_TRUE;
+};
+
+let trim_ws = func(s: Slice(u8)) -> Slice(u8) {
+  let lo: u64 = 0;
+  let hi: u64 = s.len;
+  while (lo < hi) and ((s[lo] == ' ') or (s[lo] == '\t') or (s[lo] == '\n') or (s[lo] == '\r')) {
+    lo = lo + 1;
+  };
+  while (hi > lo) and ((s[hi - 1] == ' ') or (s[hi - 1] == '\t') or (s[hi - 1] == '\n') or (s[hi - 1] == '\r')) {
+    hi = hi - 1;
+  };
+  return bytes::sub(s, lo, hi);
+};
+
+let strip_prefix = func(s: Slice(u8), pfx: Slice(u8)) -> Slice(u8) {
+  if bytes::starts_with(s, pfx) {
+    return trim_ws(bytes::sub(s, pfx.len, s.len));
+  }
+  return s;
+};
+
+let strip_suffix = func(s: Slice(u8), sfx: Slice(u8)) -> Slice(u8) {
+  if bytes::ends_with(s, sfx) {
+    return trim_ws(bytes::sub(s, 0, s.len - sfx.len));
+  }
+  return s;
+};
+
+let is_known_name = func(known: Ref(Vec(Slice(u8))), name: Slice(u8)) -> bool {
+  for i in (0 as u64)..known.len() {
+    if bytes::eq(known.get(i), name) { return true; }
+  };
+  return false;
+};
+
+let sanitize_ident = func(s: Slice(u8)) -> Slice(u8) {
+  if bytes::eq(s, "type") { return "_type"; }
+  if bytes::eq(s, "in") { return "_in"; }
+  if bytes::eq(s, "out") { return "_out"; }
+  if bytes::eq(s, "len") { return "_len"; }
+  if bytes::eq(s, "self") { return "_self"; }
+  if bytes::eq(s, "mod") { return "_mod"; }
+  if bytes::eq(s, "match") { return "_match"; }
+  if bytes::eq(s, "loop") { return "_loop"; }
+  if bytes::eq(s, "func") { return "_func"; }
+  if bytes::eq(s, "struct") { return "_struct"; }
+  if bytes::eq(s, "enum") { return "_enum"; }
+  if bytes::eq(s, "ref") { return "_ref"; }
+  if bytes::eq(s, "mut") { return "_mut"; }
+  if bytes::eq(s, "context") { return "_ctx"; }
+  if bytes::eq(s, "effect") { return "_eff"; }
+  if bytes::eq(s, "handle") { return "_hdl"; }
+  if bytes::eq(s, "perform") { return "_perf"; }
+  if bytes::eq(s, "resume") { return "_res"; }
+  return s;
+};
+
+let parse_decimal = func(s: Slice(u8)) -> Option(u64) {
+  if s.len == 0 { return Option(u64)::none(); }
+  let acc: u64 = 0;
+  for i in (0 as u64)..s.len {
+    let ch: u8 = s[i];
+    if (ch < '0') or (ch > '9') { return Option(u64)::none(); }
+    acc = (acc * 10) + ((ch - '0') as u64);
+  };
+  return Option(u64)::some(acc);
+};
+
+let lookup_alias = func(names: Ref(Vec(Slice(u8))), targets: Ref(Vec(String::Self)), name: Slice(u8)) -> Option(Slice(u8)) {
+  for i in (0 as u64)..names.len() {
+    if bytes::eq(names.get(i), name) {
+      return Option(Slice(u8))::some(String::as_bytes(targets.get_ref(i)));
+    }
+  };
+  return Option(Slice(u8))::none();
+};
+
+let map_base_c_type = func(
+  raw: Slice(u8),
+  known: Ref(Vec(Slice(u8))),
+  anames: Ref(Vec(Slice(u8))),
+  atargets: Ref(Vec(String::Self))
+) -> Option(Slice(u8)) {
+  let t: Slice(u8) = trim_ws(raw);
+  t = strip_prefix(t, "const ");
+  t = strip_prefix(t, "volatile ");
+  t = strip_prefix(t, "struct ");
+  t = strip_prefix(t, "enum ");
+  t = strip_suffix(t, " const");
+  if bytes::eq(t, "void") { return Option(Slice(u8))::some("()"); }
+  if bytes::eq(t, "bool") or bytes::eq(t, "_Bool") { return Option(Slice(u8))::some("bool"); }
+  if bytes::eq(t, "float") { return Option(Slice(u8))::some("f32"); }
+  if bytes::eq(t, "double") { return Option(Slice(u8))::some("f64"); }
+  if bytes::eq(t, "char") or bytes::eq(t, "signed char") { return Option(Slice(u8))::some("i8"); }
+  if bytes::eq(t, "unsigned char") or bytes::eq(t, "uint8_t") or bytes::eq(t, "byte") or bytes::eq(t, "Uint8") { return Option(Slice(u8))::some("u8"); }
+  if bytes::eq(t, "int8_t") or bytes::eq(t, "Sint8") { return Option(Slice(u8))::some("i8"); }
+  if bytes::eq(t, "uint16_t") or bytes::eq(t, "unsigned short") or bytes::eq(t, "Uint16") { return Option(Slice(u8))::some("u16"); }
+  if bytes::eq(t, "int16_t") or bytes::eq(t, "short") or bytes::eq(t, "Sint16") { return Option(Slice(u8))::some("i16"); }
+  if bytes::eq(t, "uint32_t") or bytes::eq(t, "Uint32") { return Option(Slice(u8))::some("u32"); }
+  if bytes::eq(t, "int32_t") or bytes::eq(t, "Sint32") { return Option(Slice(u8))::some("i32"); }
+  if bytes::eq(t, "uint64_t") or bytes::eq(t, "unsigned long long") or bytes::eq(t, "limb_t") or bytes::eq(t, "Uint64") { return Option(Slice(u8))::some("u64"); }
+  if bytes::eq(t, "int64_t") or bytes::eq(t, "long long") or bytes::eq(t, "Sint64") { return Option(Slice(u8))::some("i64"); }
+  if bytes::eq(t, "int") or bytes::eq(t, "signed int") { return Option(Slice(u8))::some("c_int"); }
+  if bytes::eq(t, "unsigned int") or bytes::eq(t, "unsigned") { return Option(Slice(u8))::some("c_uint"); }
+  if bytes::eq(t, "long") or bytes::eq(t, "long int") { return Option(Slice(u8))::some("c_long"); }
+  if bytes::eq(t, "unsigned long") or bytes::eq(t, "unsigned long int") { return Option(Slice(u8))::some("u64"); }
+  if bytes::eq(t, "size_t") { return Option(Slice(u8))::some("c_size"); }
+  if let Some(ali) = lookup_alias(anames, atargets, t) { return Option(Slice(u8))::some(ali); }
+  if is_known_name(known, t) { return Option(Slice(u8))::some(t); }
+  return Option(Slice(u8))::none();
+};
+
+let map_c_type = func(
+  raw: Slice(u8),
+  known: Ref(Vec(Slice(u8))),
+  anames: Ref(Vec(Slice(u8))),
+  atargets: Ref(Vec(String::Self)),
+  out: Mut(String::Self)
+) !{ OomErr } -> bool {
+  let t: Slice(u8) = trim_ws(raw);
+  if t.len == 0 { return false; }
+
+  // Function pointer: not directly mapped, treat as Mut(u8)
+  if bytes::find_byte(t, '(') >= 0 {
+    String::push_slice(out, "Mut(u8)");
+    return true;
+  }
+
+  // Array syntax: T[N]
+  let lb: i64 = bytes::find_byte(t, '[');
+  if lb >= 0 {
+    let rb: i64 = bytes::find_byte(t, ']');
+    if rb <= lb { return false; }
+    let elem_raw: Slice(u8) = trim_ws(bytes::sub(t, 0, lb as u64));
+    let count_raw: Slice(u8) = trim_ws(bytes::sub(t, (lb as u64) + 1, rb as u64));
+    if count_raw.len == 0 {
+      // Unsized array parameter T[] -> pointer
+      let is_c: bool = bytes::starts_with(elem_raw, "const ");
+      let Some(base_ty) = map_base_c_type(elem_raw, known, anames, atargets) else {
+        String::push_slice(out, if is_c { "Ref(u8)" } else { "Mut(u8)" });
+        return true;
+      };
+      let inner: Slice(u8) = if bytes::eq(base_ty, "()") or bytes::eq(base_ty, "i8") { "u8" } else { base_ty };
+      String::push_slice(out, if is_c { "Ref(" } else { "Mut(" });
+      String::push_slice(out, inner);
+      String::push_slice(out, ")");
+      return true;
+    }
+    let Some(n) = parse_decimal(count_raw) else { return false; };
+    let Some(eb) = map_base_c_type(elem_raw, known, anames, atargets) else { return false; };
+    String::push_slice(out, "Array(");
+    String::push_slice(out, eb);
+    String::push_slice(out, ", ");
+    String::push_u64(out, n);
+    String::push_slice(out, ")");
+    return true;
+  }
+
+  // Pointer syntax: ends with '*' (or '* const')
+  let t2: Slice(u8) = strip_suffix(t, " const");
+  if (t2.len > 0) and (t2[t2.len - 1] == '*') {
+    let inner_raw: Slice(u8) = trim_ws(bytes::sub(t2, 0, t2.len - 1));
+    if (inner_raw.len > 0) and (inner_raw[inner_raw.len - 1] == '*') {
+      // Double pointer T** -> Mut(Mut(u8)) or Mut(u64)
+      String::push_slice(out, "Mut(Mut(u8))");
+      return true;
+    }
+    let is_const: bool = bytes::starts_with(inner_raw, "const ");
+    let Some(base_ty) = map_base_c_type(inner_raw, known, anames, atargets) else {
+      String::push_slice(out, if is_const { "Ref(u8)" } else { "Mut(u8)" });
+      return true;
+    };
+    let elem: Slice(u8) = if bytes::eq(base_ty, "()") or bytes::eq(base_ty, "i8") { "u8" } else { base_ty };
+    String::push_slice(out, if is_const { "Ref(" } else { "Mut(" });
+    String::push_slice(out, elem);
+    String::push_slice(out, ")");
+    return true;
+  }
+
+  let Some(base) = map_base_c_type(t, known, anames, atargets) else { return false; };
+  String::push_slice(out, base);
+  return true;
+};
+
+let extract_ret_type = func(qual: Slice(u8)) -> Slice(u8) {
+  let lp: i64 = bytes::find_byte(qual, '(');
+  if lp < 0 { return qual; }
+  return trim_ws(bytes::sub(qual, 0, lp as u64));
+};
+
+let to_lower_ascii = func(ch: u8) -> u8 {
+  if (ch >= 'A') and (ch <= 'Z') { return ch + 32; }
+  return ch;
+};
+
+let starts_with_ci = func(s: Slice(u8), pfx: Slice(u8)) -> bool {
+  if pfx.len > s.len { return false; }
+  for i in (0 as u64)..pfx.len {
+    if to_lower_ascii(s[i]) != to_lower_ascii(pfx[i]) { return false; }
+  };
+  return true;
+};
+
+let should_emit = func(name: Slice(u8), pfx: Slice(u8)) -> bool {
+  if name.len == 0 { return false; }
+  if bytes::starts_with(name, "__") { return false; }
+  if pfx.len == 0 { return true; }
+  return starts_with_ci(name, pfx);
+};
+
+let emit_record = func(
+  node: Ref(JsonVal),
+  name: Slice(u8),
+  known: Ref(Vec(Slice(u8))),
+  anames: Ref(Vec(Slice(u8))),
+  atargets: Ref(Vec(String::Self)),
+  out: Mut(String::Self)
+) !{ OomErr } -> bool {
+  let Some(inner) = obj_get(node, "inner") else { return false; };
+  if inner.kind != KIND_ARR { return false; }
+  let fields_buf: String::Self = String::new();
+  let field_cnt: u64 = 0;
+  let cur: u64 = inner.child;
+  while cur != 0 {
+    let ch: Ref(JsonVal) = ptr_to_val(cur);
+    let kind_s: Slice(u8) = obj_str(ch, "kind");
+    if bytes::eq(kind_s, "FieldDecl") {
+      let fname: Slice(u8) = obj_str(ch, "name");
+      let Some(ty_obj) = obj_get(ch, "type") else { return false; };
+      let qtype: Slice(u8) = obj_str(ty_obj, "qualType");
+      let fty: String::Self = String::new();
+      if map_c_type(qtype, known, anames, atargets, mut_of(fty)) == false { return false; }
+      if fname.len == 0 {
+        String::push_slice(mut_of(fields_buf), f"  _f{field_cnt}: {String::as_bytes(ref_of(fty))},\n");
+      } else {
+        String::push_slice(mut_of(fields_buf), f"  {sanitize_ident(fname)}: {String::as_bytes(ref_of(fty))},\n");
+      }
+      field_cnt = field_cnt + 1;
+    }
+    cur = ch.next;
+  };
+  if field_cnt == 0 { return false; }
+  String::push_slice(out, f"pub let {name} = struct {{\n");
+  String::push_slice(out, String::as_bytes(ref_of(fields_buf)));
+  String::push_slice(out, "};\n\n");
+  return true;
+};
+
+let emit_enum = func(node: Ref(JsonVal), pfx: Slice(u8), out: Mut(String::Self)) !{ OomErr } {
+  let Some(inner) = obj_get(node, "inner") else { return; };
+  if inner.kind != KIND_ARR { return; };
+  let cur: u64 = inner.child;
+  let next_val: i64 = 0;
+  while cur != 0 {
+    let ch: Ref(JsonVal) = ptr_to_val(cur);
+    if bytes::eq(obj_str(ch, "kind"), "EnumConstantDecl") {
+      let cname: Slice(u8) = obj_str(ch, "name");
+      if should_emit(cname, pfx) {
+        let val: i64 = next_val;
+        let Some(c_in) = obj_get(ch, "inner") else {
+          String::push_slice(out, f"pub let {cname}: c_int = {val} as c_int;\n");
+          next_val = val + 1;
+          cur = ch.next;
+          continue;
+        };
+        if (c_in.kind == KIND_ARR) and (c_in.child != 0) {
+          let e0: Ref(JsonVal) = ptr_to_val(c_in.child);
+          let Some(iv) = obj_get(e0, "value") else {
+            if let Some(e0_in) = obj_get(e0, "inner") {
+              if (e0_in.kind == KIND_ARR) and (e0_in.child != 0) {
+                let e1: Ref(JsonVal) = ptr_to_val(e0_in.child);
+                let vs: Slice(u8) = obj_str(e1, "value");
+                if let Some(parsed) = parse_decimal(vs) { val = parsed as i64; }
+              }
+            }
+            String::push_slice(out, f"pub let {cname}: c_int = {val} as c_int;\n");
+            next_val = val + 1;
+            cur = ch.next;
+            continue;
+          };
+          if iv.kind == KIND_STR {
+            if let Some(parsed2) = parse_decimal(iv.str_val) { val = parsed2 as i64; }
+          }
+        }
+        String::push_slice(out, f"pub let {cname}: c_int = {val} as c_int;\n");
+        next_val = val + 1;
+      }
+    }
+    cur = ch.next;
+  };
+};
+
+let emit_func = func(
+  node: Ref(JsonVal),
+  known: Ref(Vec(Slice(u8))),
+  anames: Ref(Vec(Slice(u8))),
+  atargets: Ref(Vec(String::Self)),
+  out: Mut(String::Self)
+) !{ OomErr } -> bool {
+  let fname: Slice(u8) = obj_str(node, "name");
+  let Some(ty_obj) = obj_get(node, "type") else { return false; };
+  let qtype: Slice(u8) = obj_str(ty_obj, "qualType");
+  let ret_raw: Slice(u8) = extract_ret_type(qtype);
+  let ret_s: String::Self = String::new();
+  if map_c_type(ret_raw, known, anames, atargets, mut_of(ret_s)) == false { return false; }
+
+  let params_s: String::Self = String::new();
+  let p_idx: u64 = 0;
+  if let Some(inner) = obj_get(node, "inner") {
+    if inner.kind == KIND_ARR {
+      let cur: u64 = inner.child;
+      while cur != 0 {
+        let ch: Ref(JsonVal) = ptr_to_val(cur);
+        if bytes::eq(obj_str(ch, "kind"), "ParmVarDecl") {
+          let pname: Slice(u8) = obj_str(ch, "name");
+          let Some(pty_obj) = obj_get(ch, "type") else { return false; };
+          let pq: Slice(u8) = obj_str(pty_obj, "qualType");
+          let pty_s: String::Self = String::new();
+          if map_c_type(pq, known, anames, atargets, mut_of(pty_s)) == false { return false; }
+          if p_idx > 0 { String::push_slice(mut_of(params_s), ", "); }
+          if pname.len == 0 {
+            String::push_slice(mut_of(params_s), f"a{p_idx}: {String::as_bytes(ref_of(pty_s))}");
+          } else {
+            String::push_slice(mut_of(params_s), f"{sanitize_ident(pname)}: {String::as_bytes(ref_of(pty_s))}");
+          }
+          p_idx = p_idx + 1;
+        }
+        cur = ch.next;
+      };
+    }
+  }
+
+  String::push_slice(out, f"@extern(abi = \"C\", link = \"{fname}\")\n");
+  let rs: Slice(u8) = String::as_bytes(ref_of(ret_s));
+  if bytes::eq(rs, "()") {
+    String::push_slice(out, f"pub let {fname} = func({String::as_bytes(ref_of(params_s))});\n\n");
+  } else {
+    String::push_slice(out, f"pub let {fname} = func({String::as_bytes(ref_of(params_s))}) -> {rs};\n\n");
+  }
+  return true;
+};
+
+@root
+let main = func() -> i64 {
+  let argc: u64 = os::argc();
+  if argc < 3 {
+    io::eprintln("usage: lain_bindgen <header.h> <out.lain> [--prefix <pfx>] [-I <dir>]");
+    return 1;
+  }
+
+  let header_buf: Array(u8, 512) = [0 as u8; 512];
+  let out_buf: Array(u8, 512) = [0 as u8; 512];
+  let hlen: u64 = os::argv_copy(1, make_slice(MutSlice(u8), mut_of(header_buf[0]), 511));
+  let olen: u64 = os::argv_copy(2, make_slice(MutSlice(u8), mut_of(out_buf[0]), 511));
+  let header_path: Slice(u8) = make_slice(Slice(u8), ref_of(header_buf[0]), hlen);
+  let out_path: Slice(u8) = make_slice(Slice(u8), ref_of(out_buf[0]), olen);
+
+  let pfx: Slice(u8) = "";
+  let pfx_buf: Array(u8, 128) = [0 as u8; 128];
+  let inc_dirs: Vec(String::Self) = Vec(String::Self)::new();
+
+  let ai: u64 = 3;
+  while ai < argc {
+    let abuf: Array(u8, 512) = [0 as u8; 512];
+    let alen: u64 = os::argv_copy(ai, make_slice(MutSlice(u8), mut_of(abuf[0]), 511));
+    let arg: Slice(u8) = make_slice(Slice(u8), ref_of(abuf[0]), alen);
+    if bytes::eq(arg, "--prefix") and ((ai + 1) < argc) {
+      let plen: u64 = os::argv_copy(ai + 1, make_slice(MutSlice(u8), mut_of(pfx_buf[0]), 127));
+      pfx = make_slice(Slice(u8), ref_of(pfx_buf[0]), plen);
+      ai = ai + 2;
+    } else if bytes::eq(arg, "-I") and ((ai + 1) < argc) {
+      let ibuf: Array(u8, 512) = [0 as u8; 512];
+      let ilen: u64 = os::argv_copy(ai + 1, make_slice(MutSlice(u8), mut_of(ibuf[0]), 511));
+      let s: String::Self = String::from_slice(make_slice(Slice(u8), ref_of(ibuf[0]), ilen));
+      inc_dirs.push(reloc(s));
+      ai = ai + 2;
+    } else {
+      ai = ai + 1;
+    }
+  };
+
+  let ast_json_path: Slice(u8) = f"{out_path}.ast.json";
+  let ok: bool = handle {
+    let cmd: Command = Command::new(Path::new("clang"));
+    Command::push_arg(mut_of(cmd), "-Xclang");
+    Command::push_arg(mut_of(cmd), "-ast-dump=json");
+    Command::push_arg(mut_of(cmd), "-fsyntax-only");
+    for ii in (0 as u64)..inc_dirs.len() {
+      Command::push_arg(mut_of(cmd), "-I");
+      Command::push_arg(mut_of(cmd), String::as_bytes(inc_dirs.get_ref(ii)));
+    };
+    Command::push_arg(mut_of(cmd), header_path);
+    cmd = Command::stdout_file(reloc(cmd), Path::new(ast_json_path));
+    let rc: u64 = proc::run(reloc(cmd));
+    if rc != 0 {
+      io::eprintln("lain_bindgen: clang -ast-dump=json failed");
+      return 1;
+    }
+
+    let raw_json: Vec(u8) = Vec(u8)::new();
+    let _rf: bool = fs::read_all_file(ast_json_path, mut_of(raw_json));
+    let _rm: bool = fs::remove(Path::new(ast_json_path));
+    if raw_json.len() == 0 {
+      io::eprintln("lain_bindgen: empty ast json");
+      return 1;
+    }
+
+    let est: u64 = raw_json.len() * 10;
+    let min_cap: u64 = 32 * 1024 * 1024;
+    let arena_cap: u64 = if est > min_cap { est } else { min_cap };
+    let arena_mem: u64 = mem::alloc_bytes(arena_cap);
+    let arena: mem::BumpArena::Arena = mem::BumpArena::over(arena_mem, arena_cap);
+    let root: JsonVal = new_root();
+    if json::parse(mut_of(arena), raw_json.as_slice(), mut_of(root)) == false {
+      mem::free_bytes(arena_mem);
+      io::eprintln("lain_bindgen: json parse failed");
+      return 1;
+    }
+
+    let Some(tu_inner) = obj_get(ref_of(root), "inner") else {
+      mem::free_bytes(arena_mem);
+      return 1;
+    };
+
+    let out: String::Self = String::new();
+    String::push_slice(mut_of(out), "// Auto-generated by lain_bindgen from ");
+    String::push_slice(mut_of(out), header_path);
+    String::push_slice(mut_of(out), "\n\n");
+
+    let known: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let anames: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let atargets: Vec(String::Self) = Vec(String::Self)::new();
+    let emitted_fn: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+
+    // Pass 1: collect typedef/struct/enum names & emit types
+    let cur: u64 = tu_inner.child;
+    let last_anon_record: Option(Ref(JsonVal)) = Option(Ref(JsonVal))::none();
+    while cur != 0 {
+      let node: Ref(JsonVal) = ptr_to_val(cur);
+      let kind_s: Slice(u8) = obj_str(node, "kind");
+      if bytes::eq(kind_s, "RecordDecl") {
+        let rname: Slice(u8) = obj_str(node, "name");
+        if obj_bool(node, "completeDefinition") {
+          if rname.len == 0 {
+            last_anon_record = Option(Ref(JsonVal))::some(node);
+          } else if should_emit(rname, pfx) and (is_known_name(ref_of(known), rname) == false) {
+            if emit_record(node, rname, ref_of(known), ref_of(anames), ref_of(atargets), mut_of(out)) {
+              known.push(rname);
+            }
+          }
+        }
+      } else if bytes::eq(kind_s, "TypedefDecl") {
+        let tname: Slice(u8) = obj_str(node, "name");
+        if should_emit(tname, pfx) and (is_known_name(ref_of(known), tname) == false) {
+          let emitted_td: bool = false;
+          if let Some(ty_obj) = obj_get(node, "type") {
+            let qt: Slice(u8) = obj_str(ty_obj, "qualType");
+            if bytes::starts_with(qt, "enum ") {
+              String::push_slice(mut_of(out), f"pub let {tname} = c_int;\n");
+              anames.push(tname);
+              atargets.push(String::from_slice("c_int"));
+              emitted_td = true;
+            } else if bytes::starts_with(qt, "struct ") {
+              if let Some(ar) = last_anon_record {
+                if emit_record(ar, tname, ref_of(known), ref_of(anames), ref_of(atargets), mut_of(out)) {
+                  known.push(tname);
+                  emitted_td = true;
+                }
+              }
+            } else {
+              let clean_qt: Slice(u8) = strip_prefix(qt, "struct ");
+              if bytes::eq(clean_qt, tname) == false {
+                let mapped: String::Self = String::new();
+                if map_c_type(clean_qt, ref_of(known), ref_of(anames), ref_of(atargets), mut_of(mapped)) {
+                  String::push_slice(mut_of(out), f"pub let {tname} = {String::as_bytes(ref_of(mapped))};\n");
+                  anames.push(tname);
+                  atargets.push(reloc(mapped));
+                  emitted_td = true;
+                }
+              }
+            }
+          }
+          last_anon_record = Option(Ref(JsonVal))::none();
+        }
+      } else if bytes::eq(kind_s, "EnumDecl") {
+        let ename: Slice(u8) = obj_str(node, "name");
+        emit_enum(node, pfx, mut_of(out));
+        if should_emit(ename, pfx) and (is_known_name(ref_of(anames), ename) == false) {
+          String::push_slice(mut_of(out), f"pub let {ename} = c_int;\n");
+          anames.push(ename);
+          atargets.push(String::from_slice("c_int"));
+        }
+      } else if bytes::eq(kind_s, "FunctionDecl") {
+        let fn_name: Slice(u8) = obj_str(node, "name");
+        if should_emit(fn_name, pfx) and (is_known_name(ref_of(emitted_fn), fn_name) == false) {
+          if emit_func(node, ref_of(known), ref_of(anames), ref_of(atargets), mut_of(out)) {
+            emitted_fn.push(fn_name);
+          }
+        }
+      }
+      cur = node.next;
+    };
+
+    let wok: bool = fs::write(Path::new(out_path), String::as_bytes(ref_of(out)));
+    mem::free_bytes(arena_mem);
+    if wok {
+      io::println(f"lain_bindgen: wrote {out_path} ({known.len()} types, {emitted_fn.len()} funcs)");
+    }
+    wok
+  } with {
+    return(v) => v,
+    oom(_) => false,
+  };
+
+  return if ok { 0 } else { 1 };
+};

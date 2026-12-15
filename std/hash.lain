@@ -1,0 +1,277 @@
+use import("std::mem")::{ copy_bytes };
+
+// ---------------------------------------------------------------------------
+// 1. Non-cryptographic Hasher / Hash (for HashMap, HashSet, fingerprints)
+// ---------------------------------------------------------------------------
+
+pub let Hasher = sig {
+  pub let Self: Type;
+  pub let write: Fn((Mut(Self), Slice(u8)) -> ());
+  pub let finish: Fn((Ref(Self)) -> u64);
+};
+
+pub let Hash = func(H: Hasher) -> Sig {
+  return sig {
+    pub let Self: Type;
+    pub let hash: Fn((Ref(Self), Mut(H::Self)) -> ());
+  };
+};
+
+pub let Fnv1a: Hasher = module {
+  pub let Self = struct { state: u64 };
+
+  pub let new = func() -> Self {
+    return Self { state: 0xcbf29ce484222325 };
+  };
+
+  pub let write = func(h: Mut(Self), data: Slice(u8)) {
+    let s: u64 = h.state;
+    for i in 0..data.len {
+      s = (s ^ (data[i] as u64)) * 0x100000001b3;
+    };
+    h.state = s;
+  };
+
+  pub let finish = func(h: Ref(Self)) -> u64 {
+    return h.state;
+  };
+};
+
+pub let fnv1a_64 = func(data: Slice(u8)) -> u64 {
+  let h: Fnv1a::Self = Fnv1a::new();
+  Fnv1a::write(mut_of(h), data);
+  return Fnv1a::finish(ref_of(h));
+};
+
+// ---------------------------------------------------------------------------
+// 2. Cryptographic 256-bit Digest abstraction (swappable with OpenSSL FFI)
+// ---------------------------------------------------------------------------
+
+pub let Hash256 = struct {
+  bytes: Array(u8, 32),
+};
+
+pub let hash256_zero = func() -> Hash256 {
+  return Hash256 { bytes: [0 as u8; 32] };
+};
+
+pub let hash256_eq = func(a: Hash256, b: Hash256) -> bool {
+  for i in 0..32 {
+    if a.bytes[i] != b.bytes[i] { return false; }
+  };
+  return true;
+};
+
+pub let Digest256 = sig {
+  pub let Self: Type;
+  pub let init: Fn(() -> Self);
+  pub let update: Fn((Mut(Self), Slice(u8)) -> ());
+  pub let finish: Fn((Mut(Self)) -> Hash256);
+  pub let hash: Fn((Slice(u8)) -> Hash256);
+};
+
+// ---------------------------------------------------------------------------
+// 3. Pure-Lain FIPS 180-4 SHA-256 (zero external dependencies)
+// ---------------------------------------------------------------------------
+
+let rotr32 = func(x: u32, n: u32) -> u32 {
+  return (x >> n) | (x << ((32 as u32) - n));
+};
+
+let not32 = func(x: u32) -> u32 {
+  return x ^ (0xffffffff as u32);
+};
+
+let sha256_k = func(idx: u64) -> u32 {
+  let k: Array(u32, 64) = [
+    0x428a2f98 as u32, 0x71374491 as u32, 0xb5c0fbcf as u32, 0xe9b5dba5 as u32,
+    0x3956c25b as u32, 0x59f111f1 as u32, 0x923f82a4 as u32, 0xab1c5ed5 as u32,
+    0xd807aa98 as u32, 0x12835b01 as u32, 0x243185be as u32, 0x550c7dc3 as u32,
+    0x72be5d74 as u32, 0x80deb1fe as u32, 0x9bdc06a7 as u32, 0xc19bf174 as u32,
+    0xe49b69c1 as u32, 0xefbe4786 as u32, 0x0fc19dc6 as u32, 0x240ca1cc as u32,
+    0x2de92c6f as u32, 0x4a7484aa as u32, 0x5cb0a9dc as u32, 0x76f988da as u32,
+    0x983e5152 as u32, 0xa831c66d as u32, 0xb00327c8 as u32, 0xbf597fc7 as u32,
+    0xc6e00bf3 as u32, 0xd5a79147 as u32, 0x06ca6351 as u32, 0x14292967 as u32,
+    0x27b70a85 as u32, 0x2e1b2138 as u32, 0x4d2c6dfc as u32, 0x53380d13 as u32,
+    0x650a7354 as u32, 0x766a0abb as u32, 0x81c2c92e as u32, 0x92722c85 as u32,
+    0xa2bfe8a1 as u32, 0xa81a664b as u32, 0xc24b8b70 as u32, 0xc76c51a3 as u32,
+    0xd192e819 as u32, 0xd6990624 as u32, 0xf40e3585 as u32, 0x106aa070 as u32,
+    0x19a4c116 as u32, 0x1e376c08 as u32, 0x2748774c as u32, 0x34b0bcb5 as u32,
+    0x391c0cb3 as u32, 0x4ed8aa4a as u32, 0x5b9cca4f as u32, 0x682e6ff3 as u32,
+    0x748f82ee as u32, 0x78a5636f as u32, 0x84c87814 as u32, 0x8cc70208 as u32,
+    0x90befffa as u32, 0xa4506ceb as u32, 0xbef9a3f7 as u32, 0xc67178f2 as u32
+  ];
+  return k[idx];
+};
+
+pub let SoftSha256: Digest256 = module {
+  pub let Self = struct {
+    state: Array(u32, 8),
+    buf: Array(u8, 64),
+    buf_len: u64,
+    total_len: u64,
+  };
+
+  pub let init = func() -> Self {
+    let st: Array(u32, 8) = [
+      0x6a09e667 as u32, 0xbb67ae85 as u32, 0x3c6ef372 as u32, 0xa54ff53a as u32,
+      0x510e527f as u32, 0x9b05688c as u32, 0x1f83d9ab as u32, 0x5be0cd19 as u32
+    ];
+    return Self {
+      state: st,
+      buf: [0 as u8; 64],
+      buf_len: 0,
+      total_len: 0,
+    };
+  };
+
+  let compress = func(st: Mut(u32), blk: Ref(u8)) {
+    let w: Array(u32, 64) = [0 as u32; 64];
+    for i in 0..16 {
+      let base: u64 = (i as u64) * 4;
+      let b0: u32 = deref(ptr_offset(blk, base)) as u32;
+      let b1: u32 = deref(ptr_offset(blk, base + 1)) as u32;
+      let b2: u32 = deref(ptr_offset(blk, base + 2)) as u32;
+      let b3: u32 = deref(ptr_offset(blk, base + 3)) as u32;
+      w[i] = (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
+    };
+    for i in 16..64 {
+      let s0: u32 = rotr32(w[i - 15], 7 as u32) ^ rotr32(w[i - 15], 18 as u32) ^ (w[i - 15] >> (3 as u32));
+      let s1: u32 = rotr32(w[i - 2], 17 as u32) ^ rotr32(w[i - 2], 19 as u32) ^ (w[i - 2] >> (10 as u32));
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    };
+
+    let a: u32 = deref(ptr_offset(st, 0));
+    let b: u32 = deref(ptr_offset(st, 1));
+    let c: u32 = deref(ptr_offset(st, 2));
+    let d: u32 = deref(ptr_offset(st, 3));
+    let e: u32 = deref(ptr_offset(st, 4));
+    let f: u32 = deref(ptr_offset(st, 5));
+    let g: u32 = deref(ptr_offset(st, 6));
+    let h: u32 = deref(ptr_offset(st, 7));
+
+    for i in 0..64 {
+      let S1: u32 = rotr32(e, 6 as u32) ^ rotr32(e, 11 as u32) ^ rotr32(e, 25 as u32);
+      let ch: u32 = (e & f) ^ (not32(e) & g);
+      let temp1: u32 = h + S1 + ch + sha256_k(i as u64) + w[i];
+      let S0: u32 = rotr32(a, 2 as u32) ^ rotr32(a, 13 as u32) ^ rotr32(a, 22 as u32);
+      let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+      let temp2: u32 = S0 + maj;
+
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    };
+
+    deref(ptr_offset(st, 0)) = deref(ptr_offset(st, 0)) + a;
+    deref(ptr_offset(st, 1)) = deref(ptr_offset(st, 1)) + b;
+    deref(ptr_offset(st, 2)) = deref(ptr_offset(st, 2)) + c;
+    deref(ptr_offset(st, 3)) = deref(ptr_offset(st, 3)) + d;
+    deref(ptr_offset(st, 4)) = deref(ptr_offset(st, 4)) + e;
+    deref(ptr_offset(st, 5)) = deref(ptr_offset(st, 5)) + f;
+    deref(ptr_offset(st, 6)) = deref(ptr_offset(st, 6)) + g;
+    deref(ptr_offset(st, 7)) = deref(ptr_offset(st, 7)) + h;
+  };
+
+  pub let update = func(ctx: Mut(Self), data: Slice(u8)) {
+    if data.len == 0 { return; }
+    ctx.total_len = ctx.total_len + data.len;
+    let pos: u64 = 0;
+
+    if ctx.buf_len > 0 {
+      let need: u64 = 64 - ctx.buf_len;
+      let take: u64 = if data.len < need { data.len } else { need };
+      let dst_p: Mut(u8) = ptr_offset(ptr_cast(Mut(u8), mut_of(ctx.buf)), ctx.buf_len);
+      copy_bytes(dst_p, data.ptr, take);
+      ctx.buf_len = ctx.buf_len + take;
+      pos = pos + take;
+      if ctx.buf_len == 64 {
+        compress(ptr_cast(Mut(u32), mut_of(ctx.state)), ptr_cast(Ref(u8), ref_of(ctx.buf)));
+        ctx.buf_len = 0;
+      }
+    }
+
+    while (pos + 64) <= data.len {
+      compress(ptr_cast(Mut(u32), mut_of(ctx.state)), ptr_offset(data.ptr, pos));
+      pos = pos + 64;
+    };
+
+    if pos < data.len {
+      let rem: u64 = data.len - pos;
+      copy_bytes(ptr_cast(Mut(u8), mut_of(ctx.buf)), ptr_offset(data.ptr, pos), rem);
+      ctx.buf_len = rem;
+    }
+  };
+
+  pub let finish = func(ctx: Mut(Self)) -> Hash256 {
+    let total_bits: u64 = ctx.total_len * 8;
+    ctx.buf[ctx.buf_len] = 0x80 as u8;
+    ctx.buf_len = ctx.buf_len + 1;
+
+    if ctx.buf_len > 56 {
+      while ctx.buf_len < 64 {
+        ctx.buf[ctx.buf_len] = 0 as u8;
+        ctx.buf_len = ctx.buf_len + 1;
+      };
+      compress(ptr_cast(Mut(u32), mut_of(ctx.state)), ptr_cast(Ref(u8), ref_of(ctx.buf)));
+      ctx.buf_len = 0;
+    }
+
+    while ctx.buf_len < 56 {
+      ctx.buf[ctx.buf_len] = 0 as u8;
+      ctx.buf_len = ctx.buf_len + 1;
+    };
+
+    for i in (0 as u64)..8 {
+      ctx.buf[56 + i] = (total_bits >> ((7 - i) * 8)) as u8;
+    };
+    compress(ptr_cast(Mut(u32), mut_of(ctx.state)), ptr_cast(Ref(u8), ref_of(ctx.buf)));
+
+    let out: Hash256 = hash256_zero();
+    for i in 0..8 {
+      let v: u32 = ctx.state[i];
+      let base: u64 = (i as u64) * 4;
+      out.bytes[base] = (v >> (24 as u32)) as u8;
+      out.bytes[base + 1] = (v >> (16 as u32)) as u8;
+      out.bytes[base + 2] = (v >> (8 as u32)) as u8;
+      out.bytes[base + 3] = v as u8;
+    };
+    return out;
+  };
+
+  pub let hash = func(data: Slice(u8)) -> Hash256 {
+    let ctx: Self = init();
+    update(mut_of(ctx), data);
+    return finish(mut_of(ctx));
+  };
+};
+
+// ---------------------------------------------------------------------------
+// 4. Context-injectable SHA-256 provider (defaults to SoftSha256;
+//    override with `@{ sha256_provider: ... }` for OpenSSL / SHA-NI)
+// ---------------------------------------------------------------------------
+
+pub let Sha256Provider = struct {
+  hash_fn: Fn((Slice(u8), Mut(Hash256)) -> ()),
+};
+
+let soft_sha256_cb = func(data: Slice(u8), out: Mut(Hash256)) {
+  deref(out) = SoftSha256::hash(data);
+};
+
+pub let soft_sha256_provider = func() -> Sha256Provider {
+  return Sha256Provider { hash_fn: soft_sha256_cb };
+};
+
+pub context sha256_provider: Sha256Provider = soft_sha256_provider();
+
+pub let sha256 = func(data: Slice(u8)) @{ sha256_provider } -> Hash256 {
+  let out: Hash256 = hash256_zero();
+  (sha256_provider.hash_fn)(data, mut_of(out));
+  return out;
+};
