@@ -7,7 +7,7 @@ use mem::{ Allocator, OomErr };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq, String };
 use import("frontend::syntax::span")::{ SourceId, Span };
-use import("frontend::syntax::raw_ast")::{ SyntaxFail, Delim, TokKind, Tok, TokRange, RawAst };
+use import("frontend::syntax::raw_ast")::{ SyntaxFail, Delim, TokKind, Tok, TokRange, RawAst, OP_DOT2, OP_FAT_ARROW, OP_COLON2 };
 use import("std::err")::{ Fail };
 use import("frontend::syntax::reader")::{ read };
 use import("frontend::ast::model")::{ AstModule };
@@ -32,7 +32,7 @@ pub {
   let ExpandFail = Fail(ExpandErr);
 };
 
-let MacroDef = struct { name: Slice(u8), mod_name: Slice(u8), param_count: u64, ir_idx: u64, quote_start: u64, quote_len: u64 };
+let MacroDef = struct { name: Slice(u8), mod_name: Slice(u8), def_span: Span, param_count: u64, ir_idx: u64, quote_start: u64, quote_len: u64 };
 
 let is_ident_node = func(n: TokKind) -> bool { return match n { Ident => true, _ => false }; };
 let is_punct_ch = func(n: TokKind, ch: u8) -> bool { return match n { Punct(c) => c == ch, _ => false }; };
@@ -64,7 +64,10 @@ let MacroCtx = struct {
   synth_lens: Mut(Vec(u32)),
   synth_kinds: Mut(Vec(u8)),
   synth_toks: Mut(Vec(Tok)),
-  synth_tok_ranges: Mut(Vec(TokRange))
+  synth_tok_ranges: Mut(Vec(TokRange)),
+  lists: Mut(Vec(Vec(u64))),
+  match_binds: Mut(Vec(u64)),
+  expand_id: u64
 };
 
 let cap_q_begin = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
@@ -282,8 +285,339 @@ let cap_syn_concat = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u
   return ((((1 as u32) << 27) | (pos as u32)) as u64) << 32 | 2;
 };
 
+let tape_concat = func(mctx: Mut(MacroCtx), h1: u64, h2: u64) !{ OomErr } -> u64 {
+  let pos: u64 = mctx.tape.len();
+  mctx.tape.push(h1);
+  mctx.tape.push(h2);
+  return ((((1 as u32) << 27) | (pos as u32)) as u64) << 32 | 2;
+};
+
+let syn_join_inner = func(mctx: Mut(MacroCtx), vs: Mut(VSpace), ptr: u64, len: u64, sep_ptr: u64, sep_len: u64) !{ OomErr, VmTrap, SyntaxFail } -> u64 {
+  if len == 0 { return 0; }
+  let sep_h: u64 = if sep_len > 0 { push_synth_parse_inner(mctx, vs, sep_ptr, sep_len, false) } else { 0 };
+  let acc: u64 = 0;
+  for i in 0..len {
+    let base: u64 = ptr + (i * 8);
+    let st: u64 = vs.load(VmAddr { raw: base }, 4, 1);
+    let ln: u64 = vs.load(VmAddr { raw: base + 4 }, 4, 1);
+    let eh: u64 = (st << 32) | ln;
+    if i == 0 {
+      acc = eh;
+    } else {
+      if sep_len > 0 { acc = tape_concat(mctx, acc, sep_h); }
+      acc = tape_concat(mctx, acc, eh);
+    }
+  };
+  return acc;
+};
+
+let cap_syn_join = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  return handle syn_join_inner(mctx, vs, args[0], args[1], args[2], args[3]) with { return(v) => v, oom(_) => 0, fail(_) => 0 };
+};
+
+let cap_syn_list_new = func(ctx_raw: u64, _vs: Mut(VSpace), _args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  let id: u64 = mctx.lists.len();
+  let _ok: u64 = handle { mctx.lists.push(Vec(u64)::new()); 0 } with { return(v) => v, oom(_) => 1 };
+  return id;
+};
+
+let cap_syn_list_push = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  if args[0] < mctx.lists.len() {
+    let _ok: u64 = handle { mctx.lists.get_mut(args[0]).push(args[1]); 0 } with { return(v) => v, oom(_) => 1 };
+  }
+  return 0;
+};
+
+let cap_syn_list_len = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  if args[0] < mctx.lists.len() { return mctx.lists.get_ref(args[0]).len(); }
+  return 0;
+};
+
+let cap_syn_list_get = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  if args[0] < mctx.lists.len() {
+    let lv: Ref(Vec(u64)) = mctx.lists.get_ref(args[0]);
+    if args[1] < lv.len() { return lv.get(args[1]); }
+  }
+  return 0;
+};
+
+let syn_list_join_inner = func(mctx: Mut(MacroCtx), vs: Mut(VSpace), id: u64, sep_ptr: u64, sep_len: u64) !{ OomErr, VmTrap, SyntaxFail } -> u64 {
+  if id >= mctx.lists.len() { return 0; }
+  let n: u64 = mctx.lists.get_ref(id).len();
+  if n == 0 { return 0; }
+  let sep_h: u64 = if sep_len > 0 { push_synth_parse_inner(mctx, vs, sep_ptr, sep_len, false) } else { 0 };
+  let acc: u64 = 0;
+  for i in 0..n {
+    let eh: u64 = mctx.lists.get_ref(id).get(i);
+    if i == 0 { acc = eh; }
+    else {
+      if sep_len > 0 { acc = tape_concat(mctx, acc, sep_h); }
+      acc = tape_concat(mctx, acc, eh);
+    }
+  };
+  return acc;
+};
+
+let cap_syn_list_join = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  return handle syn_list_join_inner(mctx, vs, args[0], args[1], args[2]) with { return(v) => v, oom(_) => 0, fail(_) => 0 };
+};
+
+let push_fresh_ident_inner = func(mctx: Mut(MacroCtx), vs: Mut(VSpace), ptr: u64, len: u64) !{ OomErr, VmTrap } -> u64 {
+  let start: u32 = mctx.synth_buf.len() as u32;
+  for i in 0..len {
+    let b: u8 = vs.load(VmAddr { raw: ptr + i }, 1, 1) as u8;
+    mctx.synth_buf.push(b);
+  };
+  push_bytes(mctx.synth_buf, "__hyg_");
+  push_u64_dec(mctx.synth_buf, mctx.expand_id);
+  mctx.synth_buf.push('_');
+  push_u64_dec(mctx.synth_buf, mctx.synth_starts.len());
+  mctx.synth_starts.push(start);
+  mctx.synth_lens.push((mctx.synth_buf.len() as u32) - start);
+  mctx.synth_kinds.push(0);
+  return 0;
+};
+
+let syn_subst_range = func(
+mctx: Mut(MacroCtx), orig_h: u64, s: u32, e: u32, name_sl: Slice(u8), repl_h: u64
+) !{ OomErr } -> u64 {
+  let raw: Ref(RawAst()) = mctx.call_raw;
+  let seg_start: u32 = s;
+  let changed: bool = false;
+  let acc: u64 = 0;
+  let i: u32 = s;
+  while i < e {
+    let k: TokKind = raw.kind(i);
+    let do_sub: bool = false;
+    if is_ident_node(k) and eq(raw.text_of(mctx.text, i), name_sl) {
+      let is_member: bool = false;
+      if i > s {
+        let pk: TokKind = raw.kind(i - 1);
+        if is_punct_ch(pk, 46) or is_punct_ch(pk, OP_COLON2) {
+          is_member = true;
+        }
+        if is_ident_node(pk) and eq(raw.text_of(mctx.text, i - 1), "let") {
+          is_member = true;
+        }
+      }
+      if (is_member == false) and ((i + 1) < e) and is_punct_ch(raw.kind(i + 1), 58) {
+        if (i == s) or is_punct_ch(raw.kind(i - 1), 44) or is_open_delim(raw.kind(i - 1), Delim::Brace) {
+          is_member = true;
+        }
+      }
+      if is_member == false { do_sub = true; }
+    }
+    if do_sub {
+      if seg_start < i {
+        let pre_h: u64 = ((seg_start as u64) << 32) | ((i - seg_start) as u64);
+        acc = if changed { tape_concat(mctx, acc, pre_h) } else { pre_h };
+      }
+      acc = if changed or (seg_start < i) { tape_concat(mctx, acc, repl_h) } else { repl_h };
+      seg_start = i + 1;
+      changed = true;
+    }
+    i = i + 1;
+  };
+  if changed == false { return orig_h; }
+  if seg_start < e {
+    let tail_h: u64 = ((seg_start as u64) << 32) | ((e - seg_start) as u64);
+    acc = tape_concat(mctx, acc, tail_h);
+  }
+  return acc;
+};
+
+let syn_subst_rec = func(mctx: Mut(MacroCtx), h: u64, name_sl: Slice(u8), repl_h: u64) !{ OomErr } -> u64 {
+  if h == 0 { return 0; }
+  let sw: u32 = (h >> 32) as u32;
+  let lw: u32 = (h & 4294967295) as u32;
+  if (sw >> 31) != 0 { return h; }
+  if (sw >> 30) != 0 {
+    let tid: u32 = sw & 1073741823;
+    let e: u32 = match mctx.call_raw.kind(tid) { Open(_) => mctx.call_raw.pair(tid) + 1, _ => tid + 1 };
+    return syn_subst_range(mctx, h, tid, e, name_sl, repl_h);
+  }
+  if ((sw >> 29) != 0) or ((sw >> 28) != 0) { return h; }
+  if (sw >> 27) != 0 {
+    let pos: u64 = (sw & 134217727) as u64;
+    let items: Vec(u64) = Vec(u64)::new();
+    let any_chg: bool = false;
+    for k in 0..(lw as u64) {
+      let el: u64 = mctx.tape.get(pos + k);
+      let el2: u64 = syn_subst_rec(mctx, el, name_sl, repl_h);
+      if el2 != el { any_chg = true; }
+      items.push(el2);
+    };
+    if any_chg == false { items.drop(); return h; }
+    let acc: u64 = 0;
+    for k in 0..items.len() {
+      let it: u64 = items.get(k);
+      acc = if k == 0 { it } else { tape_concat(mctx, acc, it) };
+    };
+    items.drop();
+    return acc;
+  }
+  return syn_subst_range(mctx, h, sw, sw + lw, name_sl, repl_h);
+};
+
+let syn_subst_inner = func(
+mctx: Mut(MacroCtx), vs: Mut(VSpace), body_h: u64, np: u64, nl: u64, repl_h: u64
+) !{ OomErr, VmTrap } -> u64 {
+  let nb: Vec(u8) = Vec(u8)::new();
+  for i in 0..nl { nb.push(vs.load(VmAddr { raw: np + i }, 1, 1) as u8); };
+  let res: u64 = syn_subst_rec(mctx, body_h, nb.as_slice(), repl_h);
+  nb.drop();
+  return res;
+};
+
+let cap_syn_subst = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  return handle syn_subst_inner(mctx, vs, args[0], args[1], args[2], args[3]) with {
+    return(v) => v, oom(_) => 0, fail(_) => 0
+  };
+};
+
+let cap_syn_fresh = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  let idx: u64 = mctx.synth_starts.len();
+  let _ok: u64 = handle push_fresh_ident_inner(mctx, vs, args[0], args[1]) with { return(v) => v, oom(_) => 1, fail(_) => 2 };
+  return ((((1 as u32) << 29) | (idx as u32)) as u64) << 32 | 1;
+};
+
+let syn_unwrap_range = func(raw: Ref(RawAst()), h: u64, s_out: Mut(u32), e_out: Mut(u32)) {
+  let sw: u32 = (h >> 32) as u32;
+  let lw: u32 = (h & 4294967295) as u32;
+  if (sw >> 30) != 0 {
+    let tid: u32 = sw & 1073741823;
+    match raw.kind(tid) {
+      Open(_) => { deref(s_out) = tid + 1; deref(e_out) = raw.pair(tid); },
+      _ => { deref(s_out) = tid; deref(e_out) = tid + 1; },
+    };
+  } else {
+    deref(s_out) = sw;
+    deref(e_out) = sw + lw;
+  }
+};
+
+let match_pat_at = func(mctx: Ref(MacroCtx), cur: u32, e: u32, kind_ch: u8, lit_sl: Slice(u8)) -> i64 {
+  if cur >= e { return -1; }
+  let k: TokKind = mctx.call_raw.kind(cur);
+  if kind_ch == 'I' {
+    return if is_ident_node(k) { (cur + 1) as i64 } else { -1 };
+  } else if kind_ch == 'L' {
+    let ok_l: bool = match k { IntLit | FloatLit | StrLit | CharLit => true, _ => false };
+    return if ok_l { (cur + 1) as i64 } else { -1 };
+  } else if kind_ch == 'B' {
+    return if is_open_delim(k, Delim::Brace) { mctx.call_raw.next_after(cur) as i64 } else { -1 };
+  } else if kind_ch == 'T' {
+    return mctx.call_raw.next_after(cur) as i64;
+  } else {
+    if match k { Open(_) | Close(_) => true, _ => false } { return -1; }
+    return if eq(mctx.call_raw.text_of(mctx.text, cur), lit_sl) { (cur + 1) as i64 } else { -1 };
+  }
+};
+
+let syn_match_inner = func(mctx: Mut(MacroCtx), vs: Mut(VSpace), in_h: u64, pat_ptr: u64, pat_len: u64) !{ OomErr, VmTrap } -> u64 {
+  let pat_buf: Vec(u8) = Vec(u8)::new();
+  for i in 0..pat_len {
+    pat_buf.push(vs.load(VmAddr { raw: pat_ptr + i }, 1, 1) as u8);
+  };
+  let p_sl: Slice(u8) = pat_buf.as_slice();
+  let ops_k: Vec(u8) = Vec(u8)::new();
+  let ops_s: Vec(u64) = Vec(u64)::new();
+  let ops_l: Vec(u64) = Vec(u64)::new();
+  let pos: u64 = 0;
+  while pos < p_sl.len {
+    let eol: u64 = pos;
+    while (eol < p_sl.len) and (p_sl[eol] != '\n') { eol = eol + 1; };
+    if (eol - pos) >= 2 and (p_sl[pos] == '$') {
+      ops_k.push(p_sl[pos + 1]);
+      ops_s.push(0); ops_l.push(0);
+    } else if (eol - pos) >= 1 and (p_sl[pos] == '=') {
+      ops_k.push('=');
+      ops_s.push(pos + 1); ops_l.push(eol - (pos + 1));
+    }
+    pos = eol + 1;
+  };
+
+  let s: u32 = 0;
+  let e: u32 = 0;
+  syn_unwrap_range(mctx.call_raw, in_h, mut_of(s), mut_of(e));
+  let cur: u32 = s;
+  let binds: Vec(u64) = Vec(u64)::new();
+  let ok: bool = true;
+  let oi: u64 = 0;
+  while oi < ops_k.len() {
+    let kc: u8 = ops_k.get(oi);
+    if kc == 'E' {
+      if cur >= e { ok = false; break; }
+      let expr_s: u32 = cur;
+      if (oi + 1) >= ops_k.len() {
+        cur = e;
+        binds.push(((expr_s as u64) << 32) | ((e - expr_s) as u64));
+      } else {
+        let nxt_kc: u8 = ops_k.get(oi + 1);
+        let nxt_sl: Slice(u8) = if ops_l.get(oi + 1) > 0 { make_slice(Slice(u8), ptr_offset(p_sl.ptr, ops_s.get(oi + 1)), ops_l.get(oi + 1)) } else { "" };
+        let scan: u32 = mctx.call_raw.next_after(cur);
+        let found: bool = false;
+        while scan < e {
+          if match_pat_at(mctx, scan, e, nxt_kc, nxt_sl) >= 0 { found = true; break; }
+          scan = mctx.call_raw.next_after(scan);
+        };
+        if found == false { ok = false; break; }
+        binds.push(((expr_s as u64) << 32) | ((scan - expr_s) as u64));
+        cur = scan;
+      }
+    } else {
+      let lsl: Slice(u8) = if ops_l.get(oi) > 0 { make_slice(Slice(u8), ptr_offset(p_sl.ptr, ops_s.get(oi)), ops_l.get(oi)) } else { "" };
+      let nxt_c: i64 = match_pat_at(mctx, cur, e, kc, lsl);
+      if nxt_c < 0 { ok = false; break; }
+      if kc != '=' {
+        let cnt: u32 = (nxt_c as u32) - cur;
+        if cnt == 1 { binds.push(pack_single_node(cur)); }
+        else { binds.push(((cur as u64) << 32) | (cnt as u64)); }
+      }
+      cur = nxt_c as u32;
+    }
+    oi = oi + 1;
+  };
+  if ok and (cur != e) { ok = false; }
+  if ok {
+    mctx.match_binds.clear();
+    for bi in 0..binds.len() { mctx.match_binds.push(binds.get(bi)); };
+  }
+  binds.drop();
+  ops_k.drop(); ops_s.drop(); ops_l.drop();
+  pat_buf.drop();
+  return if ok { 1 } else { 0 };
+};
+
+let cap_syn_match = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Mut(MacroCtx) = ptr_cast(Mut(MacroCtx), ctx_raw);
+  return handle syn_match_inner(mctx, vs, args[0], args[1], args[2]) with { return(v) => v, oom(_) => 0, fail(_) => 0 };
+};
+
+let cap_syn_bind = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  if args[0] < mctx.match_binds.len() { return mctx.match_binds.get(args[0]); }
+  return 0;
+};
+
+let cap_syn_match_fail = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let mctx: Ref(MacroCtx) = ptr_cast(Ref(MacroCtx), ctx_raw);
+  let sp: Span = syn_span_of(mctx, args[0]);
+  diag::emit_span("macro", "syntax_match failed: no pattern matched input", mctx.text, sp.start as u64);
+  return 0;
+};
+
 let emit_prelude = func(dst: Mut(Vec(u8))) !{ OomErr } {
   push_bytes(dst, "let Syntax = struct { start: u32, len: u32 };\n");
+  push_bytes(dst, "let SynList = struct { id: u64 };\n");
   push_bytes(dst, "extern __cap_q_begin(qid: u64, n: u64) -> u64 = __cap_q_begin;\n");
   push_bytes(dst, "extern __cap_q_push(packed: u64) -> u64 = __cap_q_push;\n");
   push_bytes(dst, "extern __cap_syn_len(h: u64) -> u64 = __cap_syn_len;\n");
@@ -297,6 +631,17 @@ let emit_prelude = func(dst: Mut(Vec(u8))) !{ OomErr } {
   push_bytes(dst, "extern __cap_syn_parse(ptr: u64, len: u64) -> u64 = __cap_syn_parse;\n");
   push_bytes(dst, "extern __cap_syn_mod_ident(ptr: u64, len: u64) -> u64 = __cap_syn_mod_ident;\n");
   push_bytes(dst, "extern __cap_syn_concat(a: u64, b: u64) -> u64 = __cap_syn_concat;\n");
+  push_bytes(dst, "extern __cap_syn_join(ptr: u64, len: u64, sp: u64, sl: u64) -> u64 = __cap_syn_join;\n");
+  push_bytes(dst, "extern __cap_syn_list_new() -> u64 = __cap_syn_list_new;\n");
+  push_bytes(dst, "extern __cap_syn_list_push(id: u64, h: u64) -> u64 = __cap_syn_list_push;\n");
+  push_bytes(dst, "extern __cap_syn_list_len(id: u64) -> u64 = __cap_syn_list_len;\n");
+  push_bytes(dst, "extern __cap_syn_list_get(id: u64, idx: u64) -> u64 = __cap_syn_list_get;\n");
+  push_bytes(dst, "extern __cap_syn_list_join(id: u64, sp: u64, sl: u64) -> u64 = __cap_syn_list_join;\n");
+  push_bytes(dst, "extern __cap_syn_fresh(p: u64, l: u64) -> u64 = __cap_syn_fresh;\n");
+  push_bytes(dst, "extern __cap_syn_match(h: u64, pp: u64, pl: u64) -> u64 = __cap_syn_match;\n");
+  push_bytes(dst, "extern __cap_syn_bind(idx: u64) -> u64 = __cap_syn_bind;\n");
+  push_bytes(dst, "extern __cap_syn_match_fail(h: u64) -> u64 = __cap_syn_match_fail;\n");
+  push_bytes(dst, "extern __cap_syn_subst(b: u64, np: u64, nl: u64, r: u64) -> u64 = __cap_syn_subst;\n");
   push_bytes(dst, "let __q_pack = func(q: Syntax) -> u64 { return ((q.start as u64) << 32) | (q.len as u64); };\n");
   push_bytes(dst, "let __q_unpack = func(v: u64) -> Syntax { return Syntax { start: (v >> 32) as u32, len: (v & 4294967295) as u32 }; };\n");
   push_bytes(dst, "let __q_end = func(pos: u64) -> Syntax { return Syntax { start: (((1 as u32) << 31) | (pos as u32)), len: 1 }; };\n");
@@ -310,16 +655,98 @@ let emit_prelude = func(dst: Mut(Vec(u8))) !{ OomErr } {
   push_bytes(dst, "let syn_parse = func(s: Slice(u8)) -> Syntax { return __q_unpack(__cap_syn_parse(s.ptr as u64, s.len)); };\n");
   push_bytes(dst, "let syn_mod_ident = func(s: Slice(u8)) -> Syntax { return __q_unpack(__cap_syn_mod_ident(s.ptr as u64, s.len)); };\n");
   push_bytes(dst, "let syn_concat = func(a: Syntax, b: Syntax) -> Syntax { return __q_unpack(__cap_syn_concat(__q_pack(a), __q_pack(b))); };\n");
+  push_bytes(dst, "let syn_join = func(xs: Slice(Syntax), sep: Slice(u8)) -> Syntax { return __q_unpack(__cap_syn_join(xs.ptr as u64, xs.len, sep.ptr as u64, sep.len)); };\n");
+  push_bytes(dst, "let syn_list_new = func() -> SynList { return SynList { id: __cap_syn_list_new() }; };\n");
+  push_bytes(dst, "let syn_list_push = func(l: SynList, s: Syntax) { let _ = __cap_syn_list_push(l.id, __q_pack(s)); };\n");
+  push_bytes(dst, "let syn_list_len = func(l: SynList) -> u64 { return __cap_syn_list_len(l.id); };\n");
+  push_bytes(dst, "let syn_list_get = func(l: SynList, i: u64) -> Syntax { return __q_unpack(__cap_syn_list_get(l.id, i)); };\n");
+  push_bytes(dst, "let __q_join = func(l: SynList, sep: Slice(u8)) -> u64 { return __cap_syn_list_join(l.id, sep.ptr as u64, sep.len); };\n");
+  push_bytes(dst, "let syn_fresh = func(pfx: Slice(u8)) -> Syntax { return __q_unpack(__cap_syn_fresh(pfx.ptr as u64, pfx.len)); };\n");
+  push_bytes(dst, "let __sm_match = func(s: Syntax, pat: Slice(u8)) -> bool { return __cap_syn_match(__q_pack(s), pat.ptr as u64, pat.len) != 0; };\n");
+  push_bytes(dst, "let __sm_fail = func(s: Syntax) -> Syntax { return __q_unpack(__cap_syn_match_fail(__q_pack(s))); };\n");
+  push_bytes(dst, "let syn_subst = func(b: Syntax, n: Slice(u8), r: Syntax) -> Syntax { return __q_unpack(__cap_syn_subst(__q_pack(b), n.ptr as u64, n.len, __q_pack(r))); };\n");
 };
 
-let collect_quote_slots = func(raw: Ref(RawAst()), grp: TokRange, slots: Mut(Vec(u32))) !{ OomErr } {
+let QuoteSlot = struct {
+  kind: u8, // 0=$ident, 1=$..ident, 2=$[sep]($..ident)
+  expr_tok: u32,
+  sep_start: u32,
+  sep_end: u32,
+};
+
+let match_quote_slot = func(raw: Ref(RawAst()), i: u32, end_lim: u32, out_slot: Mut(QuoteSlot)) -> u32 {
+  if is_punct_ch(raw.kind(i), 36) == false { return 0; }
+  // Case 1: $ident
+  if ((i + 1) < end_lim) and is_ident_node(raw.kind(i + 1)) {
+    deref(out_slot) = QuoteSlot { kind: 0, expr_tok: i + 1, sep_start: 0, sep_end: 0 };
+    return i + 2;
+  }
+  // Case 2: $..ident (OP_DOT2 = 137)
+  if ((i + 2) < end_lim) and is_punct_ch(raw.kind(i + 1), OP_DOT2) and is_ident_node(raw.kind(i + 2)) {
+    deref(out_slot) = QuoteSlot { kind: 1, expr_tok: i + 2, sep_start: 0, sep_end: 0 };
+    return i + 3;
+  }
+  // Case 3: $[sep]($..ident)
+  if ((i + 2) < end_lim) and is_open_delim(raw.kind(i + 1), Delim::Bracket) {
+    let bgrp: TokRange = group_of(raw, i + 1);
+    let p_open: u32 = bgrp.end + 1;
+    if ((p_open + 4) < end_lim) and is_open_delim(raw.kind(p_open), Delim::Paren) {
+      let pgrp: TokRange = group_of(raw, p_open);
+      if (pgrp.start + 3 == pgrp.end) and is_punct_ch(raw.kind(pgrp.start), 36) and is_punct_ch(raw.kind(pgrp.start + 1), OP_DOT2) and is_ident_node(raw.kind(pgrp.start + 2)) {
+        deref(out_slot) = QuoteSlot { kind: 2, expr_tok: pgrp.start + 2, sep_start: bgrp.start, sep_end: bgrp.end };
+        return pgrp.end + 1;
+      }
+    }
+  }
+  return 0;
+};
+
+let collect_quote_slots = func(raw: Ref(RawAst()), grp: TokRange, slots: Mut(Vec(QuoteSlot))) !{ OomErr } {
   let i: u32 = grp.start;
+  let qs: QuoteSlot = QuoteSlot { kind: 0, expr_tok: 0, sep_start: 0, sep_end: 0 };
   while i < grp.end {
-    if is_punct_ch(raw.kind(i), 36) and ((i + 1) < grp.end) and is_ident_node(raw.kind(i + 1)) {
-      slots.push(i + 1);
-      i = i + 2;
+    let nxt: u32 = match_quote_slot(raw, i, grp.end, mut_of(qs));
+    if nxt > 0 {
+      slots.push(qs);
+      i = nxt;
     } else { i = i + 1; }
   };
+};
+
+let emit_pat_escaped = func(dst: Mut(Vec(u8)), raw: Ref(RawAst()), text: Slice(u8), pgrp: TokRange, bnames: Mut(Vec(Slice(u8)))) !{ OomErr } {
+  push_bytes(dst, "\"");
+  let pi: u32 = pgrp.start;
+  while pi < pgrp.end {
+    if is_punct_ch(raw.kind(pi), 36) and ((pi + 1) < pgrp.end) and is_ident_node(raw.kind(pi + 1)) {
+      let bname: Slice(u8) = raw.text_of(text, pi + 1);
+      bnames.push(bname);
+      let kch: u8 = 'T';
+      let nxt: u32 = pi + 2;
+      if ((pi + 3) < pgrp.end) and is_punct_ch(raw.kind(pi + 2), 58) and is_ident_node(raw.kind(pi + 3)) {
+        let cat: Slice(u8) = raw.text_of(text, pi + 3);
+        if eq(cat, "ident") { kch = 'I'; }
+        else if eq(cat, "lit") { kch = 'L'; }
+        else if eq(cat, "block") { kch = 'B'; }
+        else if eq(cat, "expr") or eq(cat, "type") { kch = 'E'; }
+        nxt = pi + 4;
+      }
+      dst.push('$');
+      dst.push(kch);
+      push_bytes(dst, "\\n");
+      pi = nxt;
+    } else {
+      push_bytes(dst, "=");
+      let tok_t: Slice(u8) = raw.text_of(text, pi);
+      for ti in 0..tok_t.len {
+        let ch: u8 = tok_t[ti];
+        if (ch == '\\') or (ch == '"') { dst.push('\\'); dst.push(ch); }
+        else { dst.push(ch); }
+      };
+      push_bytes(dst, "\\n");
+      pi = pi + 1;
+    }
+  };
+  push_bytes(dst, "\"");
 };
 
 let emit_group_text = func(raw: Ref(RawAst()), text: Slice(u8), grp: TokRange, dst: Mut(Vec(u8)), quotes: Mut(Vec(TokRange)), q_base: u64) !{ OomErr, ExpandFail } {
@@ -328,22 +755,108 @@ let emit_group_text = func(raw: Ref(RawAst()), text: Slice(u8), grp: TokRange, d
   let has_prev: bool = false;
   while i < grp.end {
     let sp: Span = raw.span(i);
-    if is_ident_node(raw.kind(i)) and raw.text_eq(text, i, "quote") and ((i + 1) < grp.end) and is_open_delim(raw.kind(i + 1), Delim::Brace) {
+    if is_ident_node(raw.kind(i)) and raw.text_eq(text, i, "syntax_match") and ((i + 2) < grp.end) {
+      let scan_b: u32 = i + 1;
+      while (scan_b < grp.end) and (is_open_delim(raw.kind(scan_b), Delim::Brace) == false) {
+        scan_b = raw.next_after(scan_b);
+      };
+      if (scan_b < grp.end) and is_open_delim(raw.kind(scan_b), Delim::Brace) {
+        let agrp: TokRange = group_of(raw, scan_b);
+        if has_prev { dst.push(32); }
+        push_bytes(dst, "{ let __sm_in: Syntax = ");
+        emit_group_text(raw, text, TokRange { start: i + 1, end: scan_b }, dst, quotes, q_base);
+        push_bytes(dst, "; ");
+        let ai: u32 = agrp.start;
+        let arm_idx: u64 = 0;
+        while ai < agrp.end {
+          if is_open_delim(raw.kind(ai), Delim::Paren) {
+            let pgrp: TokRange = group_of(raw, ai);
+            let arrow_i: u32 = pgrp.end + 1;
+            if (arrow_i < agrp.end) and is_punct_ch(raw.kind(arrow_i), OP_FAT_ARROW) {
+              let b_start: u32 = arrow_i + 1;
+              let b_end: u32 = b_start;
+              while (b_end < agrp.end) and (is_punct_ch(raw.kind(b_end), 44) == false) {
+                b_end = raw.next_after(b_end);
+              };
+              let bnames: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+              if arm_idx == 0 { push_bytes(dst, "if "); } else { push_bytes(dst, "else if "); }
+              push_bytes(dst, "__sm_match(__sm_in, ");
+              emit_pat_escaped(dst, raw, text, pgrp, mut_of(bnames));
+              push_bytes(dst, ") { ");
+              for bi in 0..bnames.len() {
+                push_bytes(dst, "let ");
+                push_bytes(dst, bnames.get(bi));
+                push_bytes(dst, ": Syntax = __q_unpack(__cap_syn_bind(");
+                push_u64_dec(dst, bi);
+                push_bytes(dst, ")); ");
+              };
+              emit_group_text(raw, text, TokRange { start: b_start, end: b_end }, dst, quotes, q_base);
+              push_bytes(dst, " } ");
+              bnames.drop();
+              arm_idx = arm_idx + 1;
+              ai = if b_end < agrp.end { b_end + 1 } else { b_end };
+            } else { ai = raw.next_after(ai); }
+          } else { ai = raw.next_after(ai); }
+        };
+        if arm_idx > 0 { push_bytes(dst, "else { __sm_fail(__sm_in) }"); }
+        else { push_bytes(dst, "__sm_fail(__sm_in)"); }
+        push_bytes(dst, " }");
+        has_prev = true;
+        prev_end = raw.span(agrp.end).end;
+        i = agrp.end + 1;
+      } else {
+        if has_prev and (prev_end != sp.start) { dst.push(32); }
+        push_bytes(dst, raw.text_of(text, i));
+        has_prev = true;
+        prev_end = sp.end;
+        i = i + 1;
+      }
+    } else if is_ident_node(raw.kind(i)) and raw.text_eq(text, i, "quote") and ((i + 1) < grp.end) and is_open_delim(raw.kind(i + 1), Delim::Brace) {
       let qgrp: TokRange = group_of(raw, i + 1);
       let qid: u64 = quotes.len() - q_base;
       quotes.push(qgrp);
-      let slots: Vec(u32) = Vec(u32)::new();
+      let slots: Vec(QuoteSlot) = Vec(QuoteSlot)::new();
       collect_quote_slots(raw, qgrp, mut_of(slots));
       if has_prev { dst.push(32); }
-      push_bytes(dst, "{ let __qp: u64 = __cap_q_begin(");
+      push_bytes(dst, "{ ");
+      for si0 in 0..slots.len() {
+        let sl0: QuoteSlot = slots.get(si0);
+        if sl0.kind != 0 {
+          let vname: Slice(u8) = raw.text_of(text, sl0.expr_tok);
+          push_bytes(dst, "let __qs_");
+          push_u64_dec(dst, si0);
+          push_bytes(dst, ": u64 = __q_join(");
+          push_bytes(dst, vname);
+          push_bytes(dst, ", ");
+          if (sl0.kind == 2) and (sl0.sep_start < sl0.sep_end) {
+            let sep_sp0: Span = raw.span(sl0.sep_start);
+            let sep_sp1: Span = raw.span(sl0.sep_end - 1);
+            let sep_sl: Slice(u8) = make_slice(Slice(u8), ptr_offset(text.ptr, sep_sp0.start as u64), (sep_sp1.end - sep_sp0.start) as u64);
+            push_bytes(dst, "\"");
+            push_bytes(dst, sep_sl);
+            push_bytes(dst, "\"");
+          } else {
+            push_bytes(dst, "\"\"");
+          }
+          push_bytes(dst, "); ");
+        }
+      };
+      push_bytes(dst, "let __qp: u64 = __cap_q_begin(");
       push_u64_dec(dst, qid);
       push_bytes(dst, ", ");
       push_u64_dec(dst, slots.len());
       push_bytes(dst, "); ");
       for si in 0..slots.len() {
-        push_bytes(dst, "__cap_q_push(__q_pack(");
-        push_bytes(dst, raw.text_of(text, slots.get(si)));
-        push_bytes(dst, ")); ");
+        let sl: QuoteSlot = slots.get(si);
+        if sl.kind == 0 {
+          push_bytes(dst, "__cap_q_push(__q_pack(");
+          push_bytes(dst, raw.text_of(text, sl.expr_tok));
+          push_bytes(dst, ")); ");
+        } else {
+          push_bytes(dst, "__cap_q_push(__qs_");
+          push_u64_dec(dst, si);
+          push_bytes(dst, "); ");
+        }
       };
       push_bytes(dst, "__q_end(__qp) }");
       slots.drop();
@@ -518,7 +1031,7 @@ gen_srcs: Mut(Vec(Vec(u8)))
   let ir_idx: u64 = irs.len();
   irs.push(reloc(ir));
   let q_len: u64 = quotes.len() - q_base;
-  return MacroDef { name: name, mod_name: mod_name, param_count: pnames.len(), ir_idx: ir_idx, quote_start: q_base, quote_len: q_len };
+  return MacroDef { name: name, mod_name: mod_name, def_span: sp, param_count: pnames.len(), ir_idx: ir_idx, quote_start: q_base, quote_len: q_len };
 };
 
 let find_macro = func(macros: Ref(Vec(MacroDef)), name: Slice(u8)) -> i64 {
@@ -621,14 +1134,16 @@ let MacroPass = func() -> Module {
           stack.truncate(top_i);
         } else if fr.kind == 1 {
           let ci: u32 = fr.idx;
-          if is_punct_ch(macro_raw.kind(ci), 36) and ((ci + 1) < fr.end) and is_ident_node(macro_raw.kind(ci + 1)) {
+          let qs_m: QuoteSlot = QuoteSlot { kind: 0, expr_tok: 0, sep_start: 0, sep_end: 0 };
+          let nxt_q: u32 = match_quote_slot(macro_raw, ci, fr.end, mut_of(qs_m));
+          if nxt_q > 0 {
             let cidx: u64 = fr.cursor_idx;
             let s_base: u64 = fr.slot_base;
             let s_cnt: u64 = fr.slot_cnt;
             let cp: Mut(u64) = q_cursors.get_mut(cidx);
             let sc: u64 = deref(cp);
             deref(cp) = sc + 1;
-            fr.idx = ci + 2;
+            fr.idx = nxt_q;
             if sc < s_cnt {
               let h: u64 = tape.get(s_base + sc);
               push_handle_frames(call_raw, quotes, q_base, tape, synth_ranges, h, mut_of(stack), mut_of(q_cursors));
@@ -658,6 +1173,8 @@ let MacroPass = func() -> Module {
       stack.drop(); q_cursors.drop();
     };
 
+    let pack_range = func(s: u32, e: u32) -> u64 { return ((s as u64) << 32) | ((e - s) as u64); };
+
     let expand_group = func(
     cur_raw: Ref(Raw), macro_raw: Ref(Raw), text: Slice(u8), macros: Ref(Vec(MacroDef)), irs: Ref(Vec(IrModule)),
     quotes: Ref(Vec(TokRange)), grp: TokRange, is_root: bool, strip_macros: bool, alloc: Allocator::Self,
@@ -681,7 +1198,56 @@ let MacroPass = func() -> Module {
         if handled == false {
           let k: TokKind = cur_raw.kind(i);
           let sp: Span = cur_raw.span(i);
-          if is_ident_node(k) {
+          // Check #[attr] or #[attr(...)] attribute macro
+          if is_punct_ch(k, 35) and ((i + 1) < grp.end) and is_open_delim(cur_raw.kind(i + 1), Delim::Bracket) {
+            let bgrp: TokRange = group_of(cur_raw, i + 1);
+            if (bgrp.start < bgrp.end) and is_ident_node(cur_raw.kind(bgrp.start)) {
+              let amidx: i64 = find_macro(macros, cur_raw.text_of(text, bgrp.start));
+              if amidx >= 0 {
+                let am: Ref(MacroDef) = macros.get_ref(amidx as u64);
+                let item_s: u32 = bgrp.end + 1;
+                let item_e: u32 = item_s;
+                while (item_e < grp.end) and (is_punct_ch(cur_raw.kind(item_e), 59) == false) {
+                  item_e = cur_raw.next_after(item_e);
+                };
+                if (item_e < grp.end) and is_punct_ch(cur_raw.kind(item_e), 59) {
+                  item_e = item_e + 1;
+                }
+                let a_args: Vec(u64) = Vec(u64)::new();
+                if am.param_count == 2 {
+                  if ((bgrp.start + 1) < bgrp.end) and is_open_delim(cur_raw.kind(bgrp.start + 1), Delim::Paren) {
+                    a_args.push(pack_single_node(bgrp.start + 1));
+                  } else {
+                    a_args.push(pack_range(bgrp.start + 1, bgrp.end));
+                  }
+                  a_args.push(pack_range(item_s, item_e));
+                } else if am.param_count == 1 {
+                  a_args.push(pack_range(item_s, item_e));
+                } else {
+                  diag::emit_span("macro", "MacroArityMismatch", text, sp.start as u64);
+                  perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
+                }
+                let tape_a: Vec(u64) = Vec(u64)::new();
+                let lists_a: Vec(Vec(u64)) = Vec(Vec(u64))::new();
+                let binds_a: Vec(u64) = Vec(u64)::new();
+                let res_a: u64 = 0;
+                let eid_a: u64 = out_toks.len() + 1;
+                let mctx_a: MacroCtx = MacroCtx {
+                  call_raw: cur_raw, text: text, mod_name: am.mod_name, al: alloc, tape: mut_of(tape_a), text_vaddr: 0, text_mapped: false,
+                  synth_buf: synth_buf, synth_starts: synth_starts, synth_lens: synth_lens, synth_kinds: synth_kinds,
+                  synth_toks: synth_toks, synth_tok_ranges: synth_tok_ranges, lists: mut_of(lists_a), match_binds: mut_of(binds_a), expand_id: eid_a
+                };
+                exec_macro_vm(irs.get_ref(am.ir_idx), am.name, a_args.as_slice(), mut_of(mctx_a), sp, am.def_span, mut_of(res_a));
+                splice_handle(cur_raw, macro_raw, quotes, am.quote_start, ref_of(mctx_a), text.len as u32, res_a, out_toks, open_stack);
+                for lvi in 0..lists_a.len() { lists_a.get_mut(lvi).drop(); };
+                lists_a.drop(); binds_a.drop(); tape_a.drop(); a_args.drop();
+                deref(did_expand) = true;
+                i = item_e;
+                handled = true;
+              }
+            }
+          }
+          if (handled == false) and is_ident_node(k) {
             let midx: i64 = find_macro(macros, cur_raw.text_of(text, i));
             if midx >= 0 {
               let m: Ref(MacroDef) = macros.get_ref(midx as u64);
@@ -698,14 +1264,25 @@ let MacroPass = func() -> Module {
                   matched_call = true;
                 } else if is_lit_only == false {
                   if is_open_delim(nk, Delim::Paren) {
-                    split_call_args(cur_raw, group_of(cur_raw, next_i), mut_of(args));
-                    next_i = cur_raw.next_after(next_i);
-                    matched_call = true;
-                    if (next_i < grp.end) and is_open_delim(cur_raw.kind(next_i), Delim::Brace) {
+                    let after_p: u32 = cur_raw.next_after(next_i);
+                    if (after_p < grp.end) and is_open_delim(cur_raw.kind(after_p), Delim::Bracket) {
                       args.push(pack_single_node(next_i));
-                      next_i = cur_raw.next_after(next_i);
+                      args.push(pack_single_node(after_p));
+                      next_i = cur_raw.next_after(after_p);
+                      if (next_i < grp.end) and is_open_delim(cur_raw.kind(next_i), Delim::Brace) {
+                        args.push(pack_single_node(next_i));
+                        next_i = cur_raw.next_after(next_i);
+                      }
+                    } else {
+                      split_call_args(cur_raw, group_of(cur_raw, next_i), mut_of(args));
+                      next_i = after_p;
+                      if (next_i < grp.end) and is_open_delim(cur_raw.kind(next_i), Delim::Brace) {
+                        args.push(pack_single_node(next_i));
+                        next_i = cur_raw.next_after(next_i);
+                      }
                     }
-                  } else if is_open_delim(nk, Delim::Brace) {
+                    matched_call = true;
+                  } else if is_open_delim(nk, Delim::Brace) or is_open_delim(nk, Delim::Bracket) {
                     args.push(pack_single_node(next_i));
                     next_i = cur_raw.next_after(next_i);
                     matched_call = true;
@@ -718,14 +1295,20 @@ let MacroPass = func() -> Module {
                   perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
                 }
                 let tape: Vec(u64) = Vec(u64)::new();
+                let lists: Vec(Vec(u64)) = Vec(Vec(u64))::new();
+                let binds: Vec(u64) = Vec(u64)::new();
                 let res_h: u64 = 0;
+                let eid: u64 = out_toks.len() + 1;
                 let mctx: MacroCtx = MacroCtx {
                   call_raw: cur_raw, text: text, mod_name: m.mod_name, al: alloc, tape: mut_of(tape), text_vaddr: 0, text_mapped: false,
                   synth_buf: synth_buf, synth_starts: synth_starts, synth_lens: synth_lens, synth_kinds: synth_kinds,
-                  synth_toks: synth_toks, synth_tok_ranges: synth_tok_ranges
+                  synth_toks: synth_toks, synth_tok_ranges: synth_tok_ranges, lists: mut_of(lists), match_binds: mut_of(binds), expand_id: eid
                 };
-                exec_macro_vm(irs.get_ref(m.ir_idx), m.name, args.as_slice(), mut_of(mctx), sp, mut_of(res_h));
+                exec_macro_vm(irs.get_ref(m.ir_idx), m.name, args.as_slice(), mut_of(mctx), sp, m.def_span, mut_of(res_h));
                 splice_handle(cur_raw, macro_raw, quotes, m.quote_start, ref_of(mctx), text.len as u32, res_h, out_toks, open_stack);
+                for lvi in 0..lists.len() { lists.get_mut(lvi).drop(); };
+                lists.drop();
+                binds.drop();
                 tape.drop();
                 deref(did_expand) = true;
                 i = next_i;
@@ -790,6 +1373,17 @@ out_val: Mut(u64)
   cs.register(CapEntry { name: "__cap_syn_parse", param_count: 2, has_ret: true, handler: cap_syn_parse, ctx: mc_raw });
   cs.register(CapEntry { name: "__cap_syn_mod_ident", param_count: 2, has_ret: true, handler: cap_syn_mod_ident, ctx: mc_raw });
   cs.register(CapEntry { name: "__cap_syn_concat", param_count: 2, has_ret: true, handler: cap_syn_concat, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_join", param_count: 4, has_ret: true, handler: cap_syn_join, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_list_new", param_count: 0, has_ret: true, handler: cap_syn_list_new, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_list_push", param_count: 2, has_ret: true, handler: cap_syn_list_push, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_list_len", param_count: 1, has_ret: true, handler: cap_syn_list_len, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_list_get", param_count: 2, has_ret: true, handler: cap_syn_list_get, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_list_join", param_count: 3, has_ret: true, handler: cap_syn_list_join, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_fresh", param_count: 2, has_ret: true, handler: cap_syn_fresh, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_match", param_count: 3, has_ret: true, handler: cap_syn_match, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_bind", param_count: 1, has_ret: true, handler: cap_syn_bind, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_match_fail", param_count: 1, has_ret: true, handler: cap_syn_match_fail, ctx: mc_raw });
+  cs.register(CapEntry { name: "__cap_syn_subst", param_count: 4, has_ret: true, handler: cap_syn_subst, ctx: mc_raw });
   cs.freeze();
   let outcome: SliceOutcome = Sched::apply_with_caps(ir, "__macro_entry", args, ref_of(cs), limits);
   cs.entries.drop();
@@ -801,13 +1395,14 @@ out_val: Mut(u64)
 };
 
 let exec_macro_vm = func(
-ir: Ref(IrModule), name: Slice(u8), args: Slice(u64), mctx: Mut(MacroCtx), sp: Span,
+ir: Ref(IrModule), name: Slice(u8), args: Slice(u64), mctx: Mut(MacroCtx), sp: Span, def_sp: Span,
 out_val: Mut(u64)
 ) !{ OomErr, ExpandFail } {
   let rc: u64 = handle exec_macro_inner(ir, args, mctx, out_val) with { return(v) => v, oom(_) => 1, fail(_) => 2 };
   if rc != 0 {
     diag::emit_msg("macro", f"macro '{name}' failed in the macro VM, reason code {rc}");
     diag::emit_pos("macro", "macro expansion site", sp.start as u64);
+    diag::emit_pos("macro", "macro defined here", def_sp.start as u64);
     perform ExpandFail::fail(ExpandErr::MacroFailed(sp));
   }
 };

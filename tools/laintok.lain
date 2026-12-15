@@ -1,0 +1,501 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let cli = import("std::cli");
+let str = import("std::str");
+let bytes = import("std::bytes");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::target")::{ is_windows };
+use cli::{ cli_env };
+
+comptime if is_windows() {
+    @extern(abi = "C", link = "FindFirstFileA")
+    let w_find_first = func(pat: Ref(u8), data: Mut(u8)) -> rawptr;
+
+    @extern(abi = "C", link = "FindNextFileA")
+    let w_find_next = func(h: rawptr, data: Mut(u8)) -> c_int;
+
+    @extern(abi = "C", link = "FindClose")
+    let w_find_close = func(h: rawptr) -> c_int;
+} else {
+    @extern(abi = "C", link = "opendir")
+    let p_opendir = func(path: Ref(u8)) -> rawptr;
+
+    @extern(abi = "C", link = "readdir")
+    let p_readdir = func(d: rawptr) -> rawptr;
+
+    @extern(abi = "C", link = "closedir")
+    let p_closedir = func(d: rawptr) -> c_int;
+}
+
+let FileStat = struct {
+    path_s: u64,
+    path_l: u64,
+    grp_s: u64,
+    grp_l: u64,
+    lines: u64,
+    code: u64,
+    comments: u64,
+    blanks: u64,
+    bytes: u64,
+};
+
+let GroupStat = struct {
+    grp_s: u64,
+    grp_l: u64,
+    files: u64,
+    lines: u64,
+    code: u64,
+    comments: u64,
+    blanks: u64,
+    bytes: u64,
+};
+
+let is_hs = func(b: u8) -> bool {
+    return (b == ' ') or (b == '\t') or (b == 11) or (b == 12);
+};
+
+let is_ignored_dir = func(name: Slice(u8)) -> bool {
+    return str::eq(name, ".") or str::eq(name, "..") or str::eq(name, ".git") or
+        str::eq(name, "build") or str::eq(name, "target") or str::eq(name, ".lain") or
+        str::eq(name, "node_modules") or str::eq(name, "bootstrap");
+};
+
+let count_lain_bytes = func(data: Slice(u8), st: Mut(FileStat)) {
+    st.bytes = data.len;
+    let pos: u64 = 0;
+    let in_str: bool = false;
+    let esc: bool = false;
+    while pos < data.len {
+        let eol: u64 = pos;
+        while (eol < data.len) and (data[eol] != '\n') and (data[eol] != '\r') {
+            eol = eol + 1;
+        };
+        st.lines = st.lines + 1;
+        let has_code: bool = false;
+        let has_cmt: bool = false;
+        let i: u64 = pos;
+        while i < eol {
+            let ch: u8 = data[i];
+            if in_str {
+                has_code = true;
+                if esc { esc = false; }
+                else if ch == '\\' { esc = true; }
+                else if ch == '"' { in_str = false; }
+                i = i + 1;
+            } else if (ch == '/') and ((i + 1) < eol) and (data[i + 1] == '/') {
+                has_cmt = true;
+                break;
+            } else if is_hs(ch) {
+                i = i + 1;
+            } else if ch == '"' {
+                in_str = true;
+                has_code = true;
+                i = i + 1;
+            } else {
+                has_code = true;
+                i = i + 1;
+            }
+        };
+        if has_code {
+            st.code = st.code + 1;
+        } else if has_cmt {
+            st.comments = st.comments + 1;
+        } else {
+            st.blanks = st.blanks + 1;
+        }
+        pos = eol;
+        if (pos < data.len) and (data[pos] == '\r') { pos = pos + 1; }
+        if (pos < data.len) and (data[pos] == '\n') { pos = pos + 1; }
+    };
+};
+
+let pool_push_range = func(pool: Mut(Vec(u8)), s: Slice(u8), out_s: Mut(u64), out_l: Mut(u64)) !{ OomErr } {
+    deref(out_s) = pool.len();
+    deref(out_l) = s.len;
+    for i in 0..s.len { pool.push(s[i]); };
+};
+
+let pool_slice = func(pool: Ref(Vec(u8)), s: u64, l: u64) -> Slice(u8) {
+    if l == 0 { return ""; }
+    return make_slice(Slice(u8), ptr_offset(pool.as_slice().ptr, s), l);
+};
+
+let join_cstr = func(dir: Slice(u8), name: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+    out.clear();
+    for i in 0..dir.len { out.push(dir[i]); };
+    if (dir.len > 0) and (dir[dir.len - 1] != '/') and (dir[dir.len - 1] != '\\') {
+        out.push('/');
+    }
+    for i in 0..name.len { out.push(name[i]); };
+    out.push(0);
+};
+
+let group_of_path = func(path: Slice(u8), pool: Mut(Vec(u8)), out_s: Mut(u64), out_l: Mut(u64)) !{ OomErr } {
+    let start: u64 = 0;
+    if str::starts_with(path, "./") or str::starts_with(path, ".\\") {
+        start = 2;
+    }
+    let i: u64 = start;
+    while i < path.len {
+        if (path[i] == '/') or (path[i] == '\\') {
+            pool_push_range(pool, make_slice(Slice(u8), ptr_offset(path.ptr, start), i - start + 1), out_s, out_l);
+            return;
+        }
+        i = i + 1;
+    };
+    pool_push_range(pool, "(root)", out_s, out_l);
+};
+
+let walk_dir = func(
+    dir: Slice(u8),
+    files: Mut(Vec(FileStat)),
+    pool: Mut(Vec(u8))
+) !{ OomErr } {
+    comptime if is_windows() {
+        let pat: Vec(u8) = Vec(u8)::new();
+        join_cstr(dir, "*", mut_of(pat));
+        let fdata: Array(u8, 320) = [0; 320];
+        let h: rawptr = w_find_first(ptr_cast(Ref(u8), pat.as_slice().ptr), mut_of(fdata[0]));
+        pat.drop();
+        if (h as u64) == 18446744073709551615 {
+            return;
+        }
+        let name_buf: Vec(u8) = Vec(u8)::new();
+        let full_buf: Vec(u8) = Vec(u8)::new();
+        loop {
+            let attr: u32 = (fdata[0] as u32) | ((fdata[1] as u32) << 8) | ((fdata[2] as u32) << 16) | ((fdata[3] as u32) << 24);
+            name_buf.clear();
+            let k: u64 = 44;
+            while (k < 304) and (fdata[k] != 0) {
+                name_buf.push(fdata[k]);
+                k = k + 1;
+            };
+            let nm: Slice(u8) = name_buf.as_slice();
+            if is_ignored_dir(nm) == false {
+                join_cstr(dir, nm, mut_of(full_buf));
+                let full_sl: Slice(u8) = make_slice(Slice(u8), full_buf.as_slice().ptr, full_buf.len() - 1);
+                if (attr & 16) != 0 {
+                    walk_dir(full_sl, files, pool);
+                } else if str::ends_with(nm, ".lain") {
+                    let src_buf: Vec(u8) = Vec(u8)::new();
+                    if fs::read_all_file(full_sl, mut_of(src_buf)) {
+                        let ps: u64 = 0;
+                        let pl: u64 = 0;
+                        let gs: u64 = 0;
+                        let gl: u64 = 0;
+                        pool_push_range(pool, full_sl, mut_of(ps), mut_of(pl));
+                        group_of_path(full_sl, pool, mut_of(gs), mut_of(gl));
+                        let st: FileStat = FileStat {
+                            path_s: ps, path_l: pl, grp_s: gs, grp_l: gl,
+                            lines: 0, code: 0, comments: 0, blanks: 0, bytes: 0,
+                        };
+                        count_lain_bytes(src_buf.as_slice(), mut_of(st));
+                        files.push(st);
+                    }
+                    src_buf.drop();
+                }
+            }
+            if w_find_next(h, mut_of(fdata[0])) == 0 {
+                break;
+            }
+        };
+        name_buf.drop();
+        full_buf.drop();
+        let _c: c_int = w_find_close(h);
+    }
+};
+
+let push_pad_left = func(out: Mut(Vec(u8)), s: Slice(u8), width: u64) !{ OomErr } {
+    if width > s.len {
+        for _ in 0..(width - s.len) { out.push(' '); };
+    }
+    for i in 0..s.len { out.push(s[i]); };
+};
+
+let push_pad_right = func(out: Mut(Vec(u8)), s: Slice(u8), width: u64) !{ OomErr } {
+    for i in 0..s.len { out.push(s[i]); };
+    if width > s.len {
+        for _ in 0..(width - s.len) { out.push(' '); };
+    }
+};
+
+let push_u64_col = func(out: Mut(Vec(u8)), v: u64, width: u64) !{ OomErr } {
+    let tmp: Vec(u8) = Vec(u8)::new();
+    bytes::push_u64_dec(mut_of(tmp), v);
+    push_pad_left(out, tmp.as_slice(), width);
+    tmp.drop();
+};
+
+let print_sep = func(ch: u8, n: u64) !{ OomErr } {
+    let line: Vec(u8) = Vec(u8)::new();
+    for _ in 0..n { line.push(ch); };
+    io.println(line.as_slice());
+    line.drop();
+};
+
+let print_header = func(label_w: u64) !{ OomErr } {
+    let line: Vec(u8) = Vec(u8)::new();
+    line.push(' ');
+    push_pad_right(mut_of(line), "Directory / File", label_w);
+    push_pad_left(mut_of(line), "Files", 8);
+    push_pad_left(mut_of(line), "Lines", 10);
+    push_pad_left(mut_of(line), "Code", 10);
+    push_pad_left(mut_of(line), "Comments", 10);
+    push_pad_left(mut_of(line), "Blanks", 10);
+    push_pad_left(mut_of(line), "KB", 8);
+    io.println(line.as_slice());
+    line.drop();
+};
+
+let print_row = func(
+    label: Slice(u8),
+    label_w: u64,
+    files: u64,
+    lines: u64,
+    code: u64,
+    comments: u64,
+    blanks: u64,
+    byte_cnt: u64,
+    show_files_col: bool
+) !{ OomErr } {
+    let line: Vec(u8) = Vec(u8)::new();
+    line.push(' ');
+    push_pad_right(mut_of(line), label, label_w);
+    if show_files_col {
+        push_u64_col(mut_of(line), files, 8);
+    } else {
+        for _ in 0..8 { line.push(' '); };
+    }
+    push_u64_col(mut_of(line), lines, 10);
+    push_u64_col(mut_of(line), code, 10);
+    push_u64_col(mut_of(line), comments, 10);
+    push_u64_col(mut_of(line), blanks, 10);
+    push_u64_col(mut_of(line), (byte_cnt + 512) / 1024, 8);
+    io.println(line.as_slice());
+    line.drop();
+};
+
+let sort_key_group = func(g: GroupStat, mode: u64) -> u64 {
+    if mode == 2 { return g.lines; }
+    if mode == 3 { return g.bytes; }
+    if mode == 4 { return g.files; }
+    if mode == 5 { return g.comments; }
+    if mode == 6 { return g.blanks; }
+    return g.code;
+};
+
+let sort_key_file = func(f: FileStat, mode: u64) -> u64 {
+    if mode == 2 { return f.lines; }
+    if mode == 3 { return f.bytes; }
+    if mode == 5 { return f.comments; }
+    if mode == 6 { return f.blanks; }
+    return f.code;
+};
+
+let sort_groups = func(groups: Mut(Vec(GroupStat)), mode: u64) {
+    if (mode == 0) or (groups.len() < 2) { return; }
+    let i: u64 = 1;
+    while i < groups.len() {
+        let cur: GroupStat = groups.get(i);
+        let ck: u64 = sort_key_group(cur, mode);
+        let j: u64 = i;
+        while j > 0 {
+            let prev: GroupStat = groups.get(j - 1);
+            if sort_key_group(prev, mode) >= ck { break; }
+            groups.set(j, prev);
+            j = j - 1;
+        };
+        groups.set(j, cur);
+        i = i + 1;
+    };
+};
+
+let sort_files = func(files: Mut(Vec(FileStat)), mode: u64) {
+    if (mode == 0) or (files.len() < 2) { return; }
+    let i: u64 = 1;
+    while i < files.len() {
+        let cur: FileStat = files.get(i);
+        let ck: u64 = sort_key_file(cur, mode);
+        let j: u64 = i;
+        while j > 0 {
+            let prev: FileStat = files.get(j - 1);
+            if sort_key_file(prev, mode) >= ck { break; }
+            files.set(j, prev);
+            j = j - 1;
+        };
+        files.set(j, cur);
+        i = i + 1;
+    };
+};
+
+let display_path = func(p: Slice(u8)) -> Slice(u8) {
+    if str::starts_with(p, "./") or str::starts_with(p, ".\\") {
+        return make_slice(Slice(u8), ptr_offset(p.ptr, 2), p.len - 2);
+    }
+    return p;
+};
+
+let print_usage = func() {
+    io.eprint("usage: laintok [--files] [--sort <code|lines|files|bytes|comments|blanks>] [<dir_or_file>...]\n");
+};
+
+let parse_sort_mode = func(v: Slice(u8)) -> u64 {
+    if str::eq(v, "code") { return 1; }
+    if str::eq(v, "lines") { return 2; }
+    if str::eq(v, "bytes") or str::eq(v, "kb") { return 3; }
+    if str::eq(v, "files") { return 4; }
+    if str::eq(v, "comments") { return 5; }
+    if str::eq(v, "blanks") { return 6; }
+    return 0;
+};
+
+let run_tokei = func(av: Slice(Slice(u8))) @{ cli_env } !{ OomErr } -> i64 {
+    let show_files: bool = false;
+    let sort_mode: u64 = 1; // default: sort by code descending
+    let targets: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let ai: u64 = 0;
+    while ai < av.len {
+        let a: Slice(u8) = av[ai];
+        if str::eq(a, "--files") or str::eq(a, "-f") {
+            show_files = true;
+            ai = ai + 1;
+        } else if (str::eq(a, "--sort") or str::eq(a, "-s")) and ((ai + 1) < av.len) {
+            sort_mode = parse_sort_mode(av[ai + 1]);
+            ai = ai + 2;
+        } else if str::eq(a, "--help") or str::eq(a, "-h") {
+            print_usage();
+            targets.drop();
+            return 0;
+        } else {
+            targets.push(a);
+            ai = ai + 1;
+        }
+    };
+    if targets.len() == 0 {
+        targets.push(".");
+    }
+
+    let pool: Vec(u8) = Vec(u8)::new();
+    let files: Vec(FileStat) = Vec(FileStat)::new();
+    for ti in 0..targets.len() {
+        let t: Slice(u8) = targets.get(ti);
+        if str::ends_with(t, ".lain") {
+            let buf: Vec(u8) = Vec(u8)::new();
+            if fs::read_all_file(t, mut_of(buf)) {
+                let ps: u64 = 0; let pl: u64 = 0; let gs: u64 = 0; let gl: u64 = 0;
+                pool_push_range(mut_of(pool), t, mut_of(ps), mut_of(pl));
+                group_of_path(t, mut_of(pool), mut_of(gs), mut_of(gl));
+                let st: FileStat = FileStat { path_s: ps, path_l: pl, grp_s: gs, grp_l: gl, lines: 0, code: 0, comments: 0, blanks: 0, bytes: 0 };
+                count_lain_bytes(buf.as_slice(), mut_of(st));
+                files.push(st);
+            }
+            buf.drop();
+        } else {
+            walk_dir(t, mut_of(files), mut_of(pool));
+        }
+    };
+    targets.drop();
+
+    let groups: Vec(GroupStat) = Vec(GroupStat)::new();
+    let tot: GroupStat = GroupStat { grp_s: 0, grp_l: 0, files: 0, lines: 0, code: 0, comments: 0, blanks: 0, bytes: 0 };
+    for fi in 0..files.len() {
+        let fs_item: FileStat = files.get(fi);
+        tot.files = tot.files + 1;
+        tot.lines = tot.lines + fs_item.lines;
+        tot.code = tot.code + fs_item.code;
+        tot.comments = tot.comments + fs_item.comments;
+        tot.blanks = tot.blanks + fs_item.blanks;
+        tot.bytes = tot.bytes + fs_item.bytes;
+
+        let f_grp: Slice(u8) = pool_slice(ref_of(pool), fs_item.grp_s, fs_item.grp_l);
+        let gi: i64 = -1;
+        for k in 0..groups.len() {
+            let gk: GroupStat = groups.get(k);
+            if str::eq(pool_slice(ref_of(pool), gk.grp_s, gk.grp_l), f_grp) {
+                gi = k as i64;
+                break;
+            }
+        };
+        if gi < 0 {
+            groups.push(GroupStat {
+                grp_s: fs_item.grp_s,
+                grp_l: fs_item.grp_l,
+                files: 1,
+                lines: fs_item.lines,
+                code: fs_item.code,
+                comments: fs_item.comments,
+                blanks: fs_item.blanks,
+                bytes: fs_item.bytes,
+            });
+        } else {
+            let gp: Mut(GroupStat) = groups.get_mut(gi as u64);
+            gp.files = gp.files + 1;
+            gp.lines = gp.lines + fs_item.lines;
+            gp.code = gp.code + fs_item.code;
+            gp.comments = gp.comments + fs_item.comments;
+            gp.blanks = gp.blanks + fs_item.blanks;
+            gp.bytes = gp.bytes + fs_item.bytes;
+        }
+    };
+
+    sort_groups(mut_of(groups), sort_mode);
+    if show_files {
+        sort_files(mut_of(files), sort_mode);
+    }
+
+    let label_w: u64 = 24;
+    for gi0 in 0..groups.len() {
+        let g0: GroupStat = groups.get(gi0);
+        if (g0.grp_l + 2) > label_w { label_w = g0.grp_l + 2; }
+    };
+    if show_files {
+        for fi0 in 0..files.len() {
+            let f0: FileStat = files.get(fi0);
+            let dp: Slice(u8) = display_path(pool_slice(ref_of(pool), f0.path_s, f0.path_l));
+            if (dp.len + 4) > label_w { label_w = dp.len + 4; }
+        };
+    }
+    let table_w: u64 = 1 + label_w + 56;
+
+    print_sep('=', table_w);
+    print_header(label_w);
+    print_sep('-', table_w);
+    let indent_buf: Vec(u8) = Vec(u8)::new();
+    for gi in 0..groups.len() {
+        let g: GroupStat = groups.get(gi);
+        let gname: Slice(u8) = pool_slice(ref_of(pool), g.grp_s, g.grp_l);
+        print_row(gname, label_w, g.files, g.lines, g.code, g.comments, g.blanks, g.bytes, true);
+        if show_files {
+            for fi in 0..files.len() {
+                let f: FileStat = files.get(fi);
+                if str::eq(pool_slice(ref_of(pool), f.grp_s, f.grp_l), gname) {
+                    indent_buf.clear();
+                    indent_buf.push(' ');
+                    indent_buf.push(' ');
+                    let dp2: Slice(u8) = display_path(pool_slice(ref_of(pool), f.path_s, f.path_l));
+                    for di in 0..dp2.len { indent_buf.push(dp2[di]); };
+                    print_row(indent_buf.as_slice(), label_w, 0, f.lines, f.code, f.comments, f.blanks, f.bytes, false);
+                }
+            };
+        }
+    };
+    indent_buf.drop();
+    print_sep('-', table_w);
+    print_row("Total", label_w, tot.files, tot.lines, tot.code, tot.comments, tot.blanks, tot.bytes, true);
+    print_sep('=', table_w);
+
+    groups.drop();
+    files.drop();
+    pool.drop();
+    return 0;
+};
+
+let main = func() -> i64 {
+    return @{ cli_env: cli::CliEnv::host() } {
+        handle run_tokei(cli::args()) with {
+            return(v) => v,
+            oom(_) => 1
+        }
+    };
+};

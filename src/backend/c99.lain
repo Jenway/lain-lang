@@ -65,7 +65,7 @@ let emit_rval = func(id: u64, is_c: Ref(Vec(bool)), c_vals: Ref(Vec(u64))) ?{ ou
 let emit_c_ty_impl = func(t: Ty, is_ext: bool) ?{ out: io::Sink } {
   match t {
     Void => out::write("void"),
-    Bits(_) => out::write("uint64_t"),
+    Bits(n) => out::write(if is_ext and (n == 32) { "uint32_t" } else if is_ext and (n == 16) { "uint16_t" } else if is_ext and (n == 8) { "uint8_t" } else { "uint64_t" }),
     Float(n) => out::write(if n == 32 { "float" } else { "double" }),
     Vec(n) => out::write(if (is_ext == false) and (n == 128) { "lain_v128_t" } else { "uint64_t" }),
     Addr => out::write(if is_ext { "void *" } else { "uint64_t" }),
@@ -773,6 +773,23 @@ let emit_proc = func(m: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } {
     emit_u64(pi) ?{ out: out };
     out::write(";\n");
   };
+  let np_ax: u64 = p.params.len();
+  for axi in 0..p.axioms.len() {
+    match p.axioms.get(axi) {
+      Align(ab) => {
+        if (ab.val_id >= 1) and (ab.val_id <= np_ax) and is_addr_ty(p.params.get(ab.val_id - 1)) and (ab.align > 1) and ((ab.align & (ab.align - 1)) == 0) {
+          out::write("  ");
+          emit_val(ab.val_id) ?{ out: out };
+          out::write(" = (uint64_t)(uintptr_t)__builtin_assume_aligned((const void *)(uintptr_t)");
+          emit_val(ab.val_id) ?{ out: out };
+          out::write(", ");
+          emit_u64(ab.align) ?{ out: out };
+          out::write(");\n");
+        }
+      },
+      _ => {},
+    };
+  };
   let pc: u64 = 0;
   let n: u64 = p.insts.len();
   let cur_ld: u64 = 0;
@@ -838,42 +855,6 @@ let emit_proc_and_export = func(m: Ref(IrModule), j: u64, is_wasm: bool) ?{ out:
   }
 };
 
-let C99EmitCtx = struct {
-  m: Ref(IrModule),
-  n: u64,
-  next_idx: sync::AtomicU64,
-  bufs: Mut(Vec(Vec(u8))),
-  ooms: Array(u64, 32),
-  is_wasm: bool,
-};
-
-let c99_emit_worker = func(idx: u64, raw: Mut(u8)) {
-  let ctx: Mut(C99EmitCtx) = ptr_cast(Mut(C99EmitCtx), raw);
-  let n: u64 = ctx.n;
-  let bufs: Mut(Vec(Vec(u8))) = ctx.bufs;
-  let is_wasm: bool = ctx.is_wasm;
-  loop {
-    let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 16, 2);
-    if st >= n { return; }
-    let en: u64 = st + 16;
-    if en > n { en = n; }
-    for j in st..en {
-      let b: Mut(Vec(u8)) = bufs.get_mut(j);
-      let st_buf: C99BufState = C99BufState { buf: b, oom: false };
-      let rc: u64 = @{ c99_buf: mut_of(st_buf) } {
-        handle emit_proc_and_export(ctx.m, j, is_wasm) ?{ out: BufSink } with {
-          return(_) => 0,
-          oom(_) => 1
-        }
-      };
-      if (rc != 0) or st_buf.oom {
-        ctx.ooms[idx] = 1;
-        return;
-      }
-    };
-  };
-};
-
 pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), is_wasm: bool) ?{ out: io::Sink } !{ OomErr } -> bool {
   let need_stdio: bool = false;
   let need_stdlib: bool = false;
@@ -929,20 +910,36 @@ pub let emit_module_for_target = func(m: Ref(IrModule), entry: Slice(u8), is_was
     let bufs: Vec(Vec(u8)) = Vec(Vec(u8))::new();
     for _ in 0..n { bufs.push(Vec(u8)::new()); };
     let workers: u64 = pool::clamp_workers(n, 16);
-    let ctx: C99EmitCtx = C99EmitCtx {
-      m: m,
-      n: n,
-      next_idx: sync::atomic_u64_new(0),
-      bufs: mut_of(bufs),
-      ooms: [0; 32],
-      is_wasm: is_wasm,
-    };
+    let next_idx: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let bufs_m: Mut(Vec(Vec(u8))) = mut_of(bufs);
+    let ooms: Array(u64, 32) = [0; 32];
     let p: Mut(pool::ThreadPool) = pool::pool_new(workers, 32);
     let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(p);
-    exec::bulk(mut_of(sc), workers, ptr_cast(Mut(u8), mut_of(ctx)), c99_emit_worker) ?{ Sc: exec::PoolScheduler };
+    exec::bulk(mut_of(sc), workers, func(idx: u64)[val m, val n, mut next_idx, val bufs_m, mut ooms, val is_wasm] {
+      loop {
+        let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 16, 2);
+        if st >= n { return; }
+        let en: u64 = st + 16;
+        if en > n { en = n; }
+        for j in st..en {
+          let b: Mut(Vec(u8)) = bufs_m.get_mut(j);
+          let st_buf: C99BufState = C99BufState { buf: b, oom: false };
+          let rc: u64 = @{ c99_buf: mut_of(st_buf) } {
+            handle emit_proc_and_export(m, j, is_wasm) ?{ out: BufSink } with {
+              return(_) => 0,
+              oom(_) => 1
+            }
+          };
+          if (rc != 0) or st_buf.oom {
+            ooms[idx] = 1;
+            return;
+          }
+        };
+      };
+    }) ?{ Sc: exec::PoolScheduler };
     let _sh: u64 = pool::pool_shutdown(p);
     for k in 0..workers {
-      if ctx.ooms[k] != 0 {
+      if ooms[k] != 0 {
         bufs.drop();
         perform OomErr::oom(0);
       }

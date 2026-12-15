@@ -1,4 +1,5 @@
 use import("std::collections")::{ Vec };
+use import("std::option")::{ Option };
 let exec = import("std::async::execution");
 let os = import("std::os");
 let pool = import("std::async::pool");
@@ -227,38 +228,7 @@ let procs_identical = func(pa: Ref(Proc), pid_a: u64, pb: Ref(Proc), pid_b: u64)
   return true;
 };
 
-let DedupHashCtx = struct {
-  m: Ref(IrModule),
-  entry: Slice(u8),
-  nprocs: u64,
-  next_idx: sync::AtomicU64,
-  hashes: Mut(Vec(u64)),
-  keep: Mut(Vec(bool)),
-};
-
-let dedup_hash_work = func(_idx: u64, raw: Mut(u8)) {
-  let ctx: Mut(DedupHashCtx) = ptr_cast(Mut(DedupHashCtx), raw);
-  let n: u64 = ctx.nprocs;
-  loop () {
-    let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 16, 2);
-    if st >= n { break }
-    let en: u64 = st + 16;
-    if en > n { en = n }
-    for pid in st..en {
-      let m_ref: Ref(IrModule) = ctx.m;
-      let p: Ref(Proc) = m_ref.procs.get_ref(pid);
-      let keep_distinct: bool = p.is_extern or (p.meta.len() > 0) or is_mangled_export(p.link_name) or ((ctx.entry.len > 0) and eq(p.name, ctx.entry));
-      let k_vec: Mut(Vec(bool)) = ctx.keep;
-      k_vec.set(pid, keep_distinct);
-      if keep_distinct == false {
-        let h_vec: Mut(Vec(u64)) = ctx.hashes;
-        h_vec.set(pid, hash_proc(p, pid));
-      };
-    }
-  }
-};
-
-pub let dedup_procs_with_pool = func(m: Mut(IrModule), entry: Slice(u8), use_pool: bool, pool_ptr: Mut(pool::ThreadPool)) !{ OomErr } -> u64 {
+pub let dedup_procs_with_pool = func(m: Mut(IrModule), entry: Slice(u8), use_pool: bool, pool_opt: Option(Mut(pool::ThreadPool))) !{ OomErr } -> u64 {
   let nprocs: u64 = m.procs.len();
   if nprocs < 2 { return 0; }
   let nbuckets: u64 = 1024;
@@ -270,18 +240,30 @@ pub let dedup_procs_with_pool = func(m: Mut(IrModule), entry: Slice(u8), use_poo
 
   let hashes: Vec(u64) = Vec(u64)::filled(nprocs, 0);
   let keep: Vec(bool) = Vec(bool)::filled(nprocs, false);
-  if use_pool and (nprocs >= 128) {
+  if use_pool and (nprocs >= 128) and pool_opt.is_some() {
+    let Some(pool_ptr) = pool_opt else { return 0; };
     let workers: u64 = pool::clamp_workers(nprocs, 16);
-    let hctx: DedupHashCtx = DedupHashCtx {
-      m: ref_of(deref(m)),
-      entry: entry,
-      nprocs: nprocs,
-      next_idx: sync::atomic_u64_new(0),
-      hashes: mut_of(hashes),
-      keep: mut_of(keep),
-    };
+    let m_ref: Ref(IrModule) = ref_of(deref(m));
+    let next_idx: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let hashes_m: Mut(Vec(u64)) = mut_of(hashes);
+    let keep_m: Mut(Vec(bool)) = mut_of(keep);
     let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(pool_ptr);
-    exec::bulk(mut_of(sc), workers, ptr_cast(Mut(u8), mut_of(hctx)), dedup_hash_work) ?{ Sc: exec::PoolScheduler };
+    exec::bulk(mut_of(sc), workers, func(_idx: u64)[val m_ref, val entry, val nprocs, mut next_idx, val hashes_m, val keep_m] {
+      loop () {
+        let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 16, 2);
+        if st >= nprocs { break }
+        let en: u64 = st + 16;
+        if en > nprocs { en = nprocs }
+        for pid in st..en {
+          let p: Ref(Proc) = m_ref.procs.get_ref(pid);
+          let keep_distinct: bool = p.is_extern or (p.meta.len() > 0) or is_mangled_export(p.link_name) or ((entry.len > 0) and eq(p.name, entry));
+          keep_m.set(pid, keep_distinct);
+          if keep_distinct == false {
+            hashes_m.set(pid, hash_proc(p, pid));
+          };
+        }
+      }
+    }) ?{ Sc: exec::PoolScheduler };
   } else {
     for pid in 0..nprocs {
       let p: Ref(Proc) = m.procs.get_ref(pid);

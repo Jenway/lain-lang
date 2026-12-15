@@ -1,0 +1,576 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let os = import("std::os");
+let cli = import("std::cli");
+use cli::{ cli_env };
+let str = import("std::str");
+let bytes = import("std::bytes");
+let process = import("std::process");
+use import("std::path")::{ Path };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::target")::{ is_windows };
+
+let DepKind = enum { PathDep GitDep };
+
+let Dep = struct {
+  name: Slice(u8),
+  kind: DepKind,
+  loc: Slice(u8),
+  tag: Slice(u8),
+};
+
+let Manifest = struct {
+  name: Slice(u8),
+  version: Slice(u8),
+  entry: Slice(u8),
+  deps: Vec(Dep),
+  raw: Vec(u8),
+};
+
+let print_usage = func() {
+  io.eprint("usage: lain <command> [args]\n");
+  io.eprint("commands:\n");
+  io.eprint("  init [name]                 initialize lain.toml and src/main.lain\n");
+  io.eprint("  build [--no-cache]          resolve deps, cache std, compile and link\n");
+  io.eprint("  run [--no-cache]            build and run the project binary\n");
+  io.eprint("  add <name> <path|git-url>   add a dependency to lain.toml\n");
+  io.eprint("  fmt [--check] <files...>    format .lain files using .lainfmt\n");
+  io.eprint("  tokei [--files] [dirs...]   count Lain code/comment/blank lines\n");
+  io.eprint("  cache <info|clean>          inspect or clean global ~/.lain cache\n");
+};
+
+let ensure_dir_p = func(dir: Slice(u8)) !{ OomErr } {
+  if dir.len == 0 { return; }
+  let buf: Vec(u8) = Vec(u8)::new();
+  for i in 0..dir.len {
+    let b: u8 = dir[i];
+    if ((b == '/') or (b == '\\')) and (i > 0) {
+      let prev: u8 = dir[i - 1];
+      if prev != ':' {
+        let _ok: bool = fs::create_dir(Path::new(buf.as_slice()));
+      }
+    }
+    buf.push(b);
+  };
+  let _ok2: bool = fs::create_dir(Path::new(buf.as_slice()));
+  buf.drop();
+};
+
+let join_path = func(a: Slice(u8), b: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  out.clear();
+  for i in 0..a.len { out.push(a[i]); };
+  if (a.len > 0) and (a[a.len - 1] != '/') and (a[a.len - 1] != '\\') {
+    out.push('/');
+  }
+  for i in 0..b.len { out.push(b[i]); };
+};
+
+let fnv1a_hex8 = func(s: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  let h: u64 = 14695981039346656037;
+  for i in 0..s.len {
+    h = (h ^ (s[i] as u64)) * 1099511628211;
+  };
+  let hex: Slice(u8) = "0123456789abcdef";
+  let k: u64 = 8;
+  while k > 0 {
+    k = k - 1;
+    out.push(hex[(h >> (k * 4)) & 15]);
+  };
+};
+
+let strip_quotes = func(s: Slice(u8)) -> Slice(u8) {
+  let t: Slice(u8) = str::trim(s);
+  if (t.len >= 2) and (t[0] == '"') and (t[t.len - 1] == '"') {
+    return bytes::sub(t, 1, t.len - 1);
+  }
+  return t;
+};
+
+let extract_kv = func(line: Slice(u8), key: Slice(u8)) -> Slice(u8) {
+  // Find key = "..." inside inline table or key = "..."
+  let i: u64 = 0;
+  while (i + key.len) < line.len {
+    let ok: bool = true;
+    for k in 0..key.len {
+      if line[i + k] != key[k] { ok = false; break; }
+    };
+    if ok {
+      let j: u64 = i + key.len;
+      while (j < line.len) and ((line[j] == ' ') or (line[j] == '\t')) { j = j + 1; };
+      if (j < line.len) and (line[j] == '=') {
+        j = j + 1;
+        while (j < line.len) and ((line[j] == ' ') or (line[j] == '\t')) { j = j + 1; };
+        if (j < line.len) and (line[j] == '"') {
+          let st: u64 = j + 1;
+          let en: u64 = st;
+          while (en < line.len) and (line[en] != '"') { en = en + 1; };
+          return bytes::sub(line, st, en);
+        }
+      }
+    }
+    i = i + 1;
+  };
+  return "";
+};
+
+let parse_manifest = func(path: Slice(u8), out: Mut(Manifest)) !{ OomErr } -> bool {
+  let buf: Vec(u8) = Vec(u8)::new();
+  if fs::read_all_file(path, mut_of(buf)) == false {
+    buf.drop();
+    return false;
+  }
+  out.raw = reloc(buf);
+  let data: Slice(u8) = out.raw.as_slice();
+  let sec: u64 = 0; // 0=none, 1=package, 2=dependencies
+  let pos: u64 = 0;
+  while pos < data.len {
+    let eol: u64 = pos;
+    while (eol < data.len) and (data[eol] != '\n') and (data[eol] != '\r') { eol = eol + 1; };
+    let line: Slice(u8) = str::trim(bytes::sub(data, pos, eol));
+    if (line.len > 0) and (line[0] != '#') {
+      if str::eq(line, "[package]") { sec = 1; }
+      else if str::eq(line, "[dependencies]") { sec = 2; }
+      else if line[0] == '[' { sec = 0; }
+      else if let Some(pair) = bytes::split_once(line, '=') {
+        let k: Slice(u8) = str::trim(pair.0);
+        let v: Slice(u8) = str::trim(pair.1);
+        if sec == 1 {
+          if str::eq(k, "name") { out.name = strip_quotes(v); }
+          else if str::eq(k, "version") { out.version = strip_quotes(v); }
+          else if str::eq(k, "entry") { out.entry = strip_quotes(v); }
+        } else if sec == 2 {
+          let p_val: Slice(u8) = extract_kv(v, "path");
+          let g_val: Slice(u8) = extract_kv(v, "git");
+          let t_val: Slice(u8) = extract_kv(v, "tag");
+          if p_val.len > 0 {
+            out.deps.push(Dep { name: k, kind: DepKind::PathDep { }, loc: p_val, tag: "" });
+          } else if g_val.len > 0 {
+            out.deps.push(Dep { name: k, kind: DepKind::GitDep { }, loc: g_val, tag: t_val });
+          } else {
+            out.deps.push(Dep { name: k, kind: DepKind::PathDep { }, loc: strip_quotes(v), tag: "" });
+          }
+        }
+      }
+    }
+    pos = eol;
+    while (pos < data.len) and ((data[pos] == '\n') or (data[pos] == '\r')) { pos = pos + 1; };
+  };
+  return true;
+};
+
+let find_lainc_exe = func(out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let exe: Vec(u8) = Vec(u8)::new();
+  if os::exe_path(mut_of(exe)) {
+    let es: Slice(u8) = exe.as_slice();
+    let d: u64 = es.len;
+    while d > 0 {
+      d = d - 1;
+      if (es[d] == '/') or (es[d] == '\\') { break; }
+    };
+    if d > 0 {
+      let dir: Slice(u8) = make_slice(Slice(u8), es.ptr, d);
+      let cand: Slice(u8) = "lainc";
+      comptime if is_windows() { cand = "lainc.exe"; }
+      join_path(dir, cand, out);
+      if fs::exists(Path::new(out.as_slice())) {
+        exe.drop();
+        return true;
+      }
+    }
+  }
+  exe.drop();
+  out.clear();
+  let fb: Slice(u8) = "lainc";
+  comptime if is_windows() { fb = "lainc.exe"; }
+  for i in 0..fb.len { out.push(fb[i]); };
+  return true;
+};
+
+let find_std_dir = func(lainc_exe: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  if os::getenv("LAIN_STD", out) and (out.len() > 0) {
+    return true;
+  }
+  out.clear();
+  let d1: u64 = lainc_exe.len;
+  while d1 > 0 {
+    d1 = d1 - 1;
+    if (lainc_exe[d1] == '/') or (lainc_exe[d1] == '\\') { break; }
+  };
+  if d1 > 0 {
+    let p1: Vec(u8) = Vec(u8)::new();
+    join_path(make_slice(Slice(u8), lainc_exe.ptr, d1), "std", mut_of(p1));
+    let probe: Vec(u8) = Vec(u8)::new();
+    join_path(p1.as_slice(), "mem.lain", mut_of(probe));
+    if fs::exists(Path::new(probe.as_slice())) {
+      for i in 0..p1.len() { out.push(p1.get(i)); };
+      p1.drop();
+      probe.drop();
+      return true;
+    }
+    p1.drop();
+    let d2: u64 = d1;
+    while d2 > 0 {
+      d2 = d2 - 1;
+      if (lainc_exe[d2] == '/') or (lainc_exe[d2] == '\\') { break; }
+    };
+    if d2 > 0 {
+      let p2: Vec(u8) = Vec(u8)::new();
+      join_path(make_slice(Slice(u8), lainc_exe.ptr, d2), "std", mut_of(p2));
+      join_path(p2.as_slice(), "mem.lain", mut_of(probe));
+      if fs::exists(Path::new(probe.as_slice())) {
+        for i in 0..p2.len() { out.push(p2.get(i)); };
+        p2.drop();
+        probe.drop();
+        return true;
+      }
+      p2.drop();
+    }
+    probe.drop();
+  }
+  return false;
+};
+
+let cmd_init = func(name: Slice(u8)) !{ OomErr } -> i64 {
+  if fs::exists(Path::new("lain.toml")) {
+    io.eprint("error: lain.toml already exists\n");
+    return 1;
+  }
+  let toml: Vec(u8) = Vec(u8)::new();
+  let body: Slice(u8) = f"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.lain\"\n\n[dependencies]\n";
+  for i in 0..body.len { toml.push(body[i]); };
+  let _w: bool = fs::write_bytes("lain.toml", toml.as_slice());
+  toml.drop();
+  ensure_dir_p("src");
+  if fs::exists(Path::new("src/main.lain")) == false {
+    let main_src: Slice(u8) = "let io = import(\"std::io\");\n\npub let main = func() -> i64 {\n  io.println(\"hello from lain\");\n  return 0;\n};\n";
+    let _w2: bool = fs::write_bytes("src/main.lain", main_src);
+  }
+  io.println(f"initialized lain project '{name}'");
+  return 0;
+};
+
+let cmd_add = func(name: Slice(u8), loc: Slice(u8)) !{ OomErr } -> i64 {
+  let buf: Vec(u8) = Vec(u8)::new();
+  if fs::read_all_file("lain.toml", mut_of(buf)) == false {
+    io.eprint("error: lain.toml not found in current directory\n");
+    buf.drop();
+    return 1;
+  }
+  let is_git: bool = str::starts_with(loc, "http://") or str::starts_with(loc, "https://") or str::starts_with(loc, "git@");
+  let line: Slice(u8) = if is_git {
+    f"\n{name} = {{ git = \"{loc}\" }}\n"
+  } else {
+    f"\n{name} = {{ path = \"{loc}\" }}\n"
+  };
+  for i in 0..line.len { buf.push(line[i]); };
+  let ok: bool = fs::write_bytes("lain.toml", buf.as_slice());
+  buf.drop();
+  if ok { io.println(f"added dependency '{name}' -> {loc}"); return 0; }
+  return 1;
+};
+
+let cmd_cache = func(sub: Slice(u8)) !{ OomErr } -> i64 {
+  let lhome: Vec(u8) = Vec(u8)::new();
+  if os::lain_home(mut_of(lhome)) == false {
+    io.eprint("error: cannot determine LAIN_HOME\n");
+    lhome.drop();
+    return 1;
+  }
+  let cache_dir: Vec(u8) = Vec(u8)::new();
+  let store_dir: Vec(u8) = Vec(u8)::new();
+  join_path(lhome.as_slice(), "cache", mut_of(cache_dir));
+  join_path(lhome.as_slice(), "store", mut_of(store_dir));
+  if str::eq(sub, "clean") {
+    let ps_cmd: Slice(u8) = f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{cache_dir.as_slice()}', '{store_dir.as_slice()}'";
+    comptime if is_windows() {
+      let cmd: process::Command::Self = process::Command::new(Path::new("pwsh")).arg("-NoProfile").arg("-Command").arg_bytes(ps_cmd);
+      let _rc: u64 = process::run(cmd);
+    } else {
+      let cmd: process::Command::Self = process::Command::new(Path::new("rm")).arg("-rf").arg_bytes(cache_dir.as_slice()).arg_bytes(store_dir.as_slice());
+      let _rc: u64 = process::run(cmd);
+    }
+    io.println(f"cleaned global cache at {lhome.as_slice()}");
+  } else {
+    io.println(f"LAIN_HOME : {lhome.as_slice()}");
+    io.println(f"store     : {store_dir.as_slice()}");
+    io.println(f"cache     : {cache_dir.as_slice()}");
+  }
+  lhome.drop();
+  cache_dir.drop();
+  store_dir.drop();
+  return 0;
+};
+
+let resolve_git_dep = func(store_dir: Slice(u8), dep: Dep, out_dir: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let h8: Vec(u8) = Vec(u8)::new();
+  fnv1a_hex8(dep.loc, mut_of(h8));
+  let sub: Vec(u8) = Vec(u8)::new();
+  for i in 0..dep.name.len { sub.push(dep.name[i]); };
+  sub.push('-');
+  for i in 0..h8.len() { sub.push(h8.get(i)); };
+  join_path(store_dir, sub.as_slice(), out_dir);
+  h8.drop();
+  sub.drop();
+  if fs::exists(Path::new(out_dir.as_slice())) {
+    return true;
+  }
+  ensure_dir_p(store_dir);
+  io.println(f"[lain] fetching {dep.name} from {dep.loc}");
+  let cmd: process::Command::Self = process::Command::new(Path::new("git"))
+    .arg("clone").arg("--depth").arg("1");
+  if dep.tag.len > 0 {
+    cmd = cmd.arg("--branch").arg_bytes(dep.tag);
+  }
+  cmd = cmd.arg_bytes(dep.loc).arg_bytes(out_dir.as_slice());
+  return process::run(cmd) == 0;
+};
+
+let build_project = func(use_cache: bool, out_exe: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let mf: Manifest = Manifest { name: "app", version: "0.1.0", entry: "src/main.lain", deps: Vec(Dep)::new(), raw: Vec(u8)::new() };
+  if parse_manifest("lain.toml", mut_of(mf)) == false {
+    io.eprint("error: lain.toml not found\n");
+    mf.deps.drop();
+    mf.raw.drop();
+    return false;
+  }
+  ensure_dir_p("build");
+
+  let lainc_exe: Vec(u8) = Vec(u8)::new();
+  let _f1: bool = find_lainc_exe(mut_of(lainc_exe));
+  let std_dir: Vec(u8) = Vec(u8)::new();
+  let has_std: bool = find_std_dir(lainc_exe.as_slice(), mut_of(std_dir));
+
+  let lhome: Vec(u8) = Vec(u8)::new();
+  let has_lhome: bool = os::lain_home(mut_of(lhome));
+  let store_dir: Vec(u8) = Vec(u8)::new();
+  let cache_dir: Vec(u8) = Vec(u8)::new();
+  let std_lmeta: Vec(u8) = Vec(u8)::new();
+  let has_std_lib: bool = false;
+
+  if has_lhome {
+    join_path(lhome.as_slice(), "store", mut_of(store_dir));
+    let abi_sub: Slice(u8) = "cache/v1-posix";
+    comptime if is_windows() { abi_sub = "cache/v1-win64"; }
+    join_path(lhome.as_slice(), abi_sub, mut_of(cache_dir));
+    ensure_dir_p(store_dir.as_slice());
+    ensure_dir_p(cache_dir.as_slice());
+
+    if use_cache and has_std {
+      let std_pfx: Vec(u8) = Vec(u8)::new();
+      join_path(cache_dir.as_slice(), "std_core", mut_of(std_pfx));
+      for i in 0..std_pfx.len() { std_lmeta.push(std_pfx.get(i)); };
+      let ext_lm: Slice(u8) = ".lmeta";
+      for i in 0..ext_lm.len { std_lmeta.push(ext_lm[i]); };
+      if fs::exists(Path::new(std_lmeta.as_slice())) == false {
+        let lib_src: Vec(u8) = Vec(u8)::new();
+        join_path(std_dir.as_slice(), "lib_std.lain", mut_of(lib_src));
+        if fs::exists(Path::new(lib_src.as_slice())) {
+          io.println("[lain] warming global std cache...");
+          let wcmd: process::Command::Self = process::Command::new(Path::new(lainc_exe.as_slice()))
+            .arg_bytes(lib_src.as_slice())
+            .arg("--emit-lib")
+            .arg_bytes(std_pfx.as_slice())
+            .arg("--opt");
+          let _rc_w: u64 = process::run(wcmd);
+        }
+        lib_src.drop();
+      }
+      has_std_lib = fs::exists(Path::new(std_lmeta.as_slice()));
+      std_pfx.drop();
+    }
+  }
+
+  // Resolve dependencies & write lain.lock
+  let lock_buf: Vec(u8) = Vec(u8)::new();
+  let lhdr: Slice(u8) = "# lain.lock v1\n";
+  for i in 0..lhdr.len { lock_buf.push(lhdr[i]); };
+  let pkg_args: Vec(Vec(u8)) = Vec(Vec(u8))::new();
+  let lib_dirs: Vec(Vec(u8)) = Vec(Vec(u8))::new();
+
+  for di in 0..mf.deps.len() {
+    let dep: Dep = mf.deps.get(di);
+    let dep_root: Vec(u8) = Vec(u8)::new();
+    match dep.kind {
+      PathDep => {
+        for k in 0..dep.loc.len { dep_root.push(dep.loc[k]); };
+      },
+      GitDep => {
+        if (has_lhome == false) or (resolve_git_dep(store_dir.as_slice(), dep, mut_of(dep_root)) == false) {
+          io.eprint(f"error: failed to fetch git dependency {dep.name}\n");
+          dep_root.drop();
+          return false;
+        }
+      },
+    };
+    let dep_src: Vec(u8) = Vec(u8)::new();
+    let dep_lib: Vec(u8) = Vec(u8)::new();
+    join_path(dep_root.as_slice(), "src", mut_of(dep_src));
+    join_path(dep_src.as_slice(), "lib.lain", mut_of(dep_lib));
+    let use_dir: Slice(u8) = if fs::exists(Path::new(dep_lib.as_slice())) { dep_src.as_slice() } else { dep_root.as_slice() };
+    dep_lib.drop();
+    let parg: Vec(u8) = Vec(u8)::new();
+    for k in 0..dep.name.len { parg.push(dep.name[k]); };
+    parg.push('=');
+    for k in 0..use_dir.len { parg.push(use_dir[k]); };
+    pkg_args.push(reloc(parg));
+
+    let lline: Slice(u8) = f"{dep.name} = \"{dep_root.as_slice()}\"\n";
+    for k in 0..lline.len { lock_buf.push(lline[k]); };
+    let dep_bld: Vec(u8) = Vec(u8)::new();
+    join_path(dep_root.as_slice(), "build", mut_of(dep_bld));
+    lib_dirs.push(reloc(dep_bld));
+    dep_src.drop();
+    dep_root.drop();
+  };
+  let _wl: bool = fs::write_bytes("lain.lock", lock_buf.as_slice());
+  lock_buf.drop();
+
+  let c_out: Slice(u8) = f"build/{mf.name}.c";
+  let links_out: Slice(u8) = f"build/{mf.name}.links";
+  let exe_ext: Slice(u8) = "";
+  comptime if is_windows() { exe_ext = ".exe"; }
+  let exe_str: Slice(u8) = f"build/{mf.name}{exe_ext}";
+  out_exe.clear();
+  for i in 0..exe_str.len { out_exe.push(exe_str[i]); };
+
+  let ccmd: process::Command::Self = process::Command::new(Path::new(lainc_exe.as_slice()))
+    .arg_bytes(mf.entry)
+    .arg("--opt")
+    .arg("--out").arg_bytes(c_out)
+    .arg("--emit-links").arg_bytes(links_out);
+  if has_std_lib {
+    ccmd = ccmd.arg("--use-lib").arg_bytes(std_lmeta.as_slice());
+  }
+  for pi in 0..pkg_args.len() {
+    ccmd = ccmd.arg("--pkg").arg_bytes(pkg_args.get_ref(pi).as_slice());
+  };
+  if process::run(ccmd) != 0 {
+    io.eprint("error: lainc compilation failed\n");
+    return false;
+  }
+
+  let lcmd: process::Command::Self = process::Command::new(Path::new("clang"))
+    .arg("-O2")
+    .arg_bytes(c_out)
+    .arg("-o").arg_bytes(exe_str);
+  for ldi in 0..lib_dirs.len() {
+    let ld_s: Slice(u8) = lib_dirs.get_ref(ldi).as_slice();
+    lcmd = lcmd.arg_bytes(f"-L{ld_s}");
+    if ldi < mf.deps.len() {
+      let dn: Slice(u8) = mf.deps.get(ldi).name;
+      let cand_a: Slice(u8) = f"{ld_s}/lib{dn}.a";
+      if fs::exists(Path::new(cand_a)) { lcmd = lcmd.arg_bytes(cand_a); }
+      let cand_lib: Slice(u8) = f"{ld_s}/{dn}.lib";
+      if fs::exists(Path::new(cand_lib)) { lcmd = lcmd.arg_bytes(cand_lib); }
+    }
+  };
+  let links_buf: Vec(u8) = Vec(u8)::new();
+  if fs::read_all_file(links_out, mut_of(links_buf)) {
+    let ls: Slice(u8) = links_buf.as_slice();
+    let pos: u64 = 0;
+    while pos < ls.len {
+      let eol: u64 = pos;
+      while (eol < ls.len) and (ls[eol] != '\n') and (ls[eol] != '\r') { eol = eol + 1; };
+      let ln: Slice(u8) = str::trim(bytes::sub(ls, pos, eol));
+      if ln.len > 0 {
+        if str::ends_with(ln, ".a") or str::ends_with(ln, ".lib") or str::ends_with(ln, ".o") or str::starts_with(ln, "-") {
+          lcmd = lcmd.arg_bytes(ln);
+        } else {
+          lcmd = lcmd.arg_bytes(f"-l{ln}");
+        }
+      }
+      pos = eol;
+      while (pos < ls.len) and ((ls[pos] == '\n') or (ls[pos] == '\r')) { pos = pos + 1; };
+    };
+  }
+  let rc_link: u64 = process::run(lcmd);
+  links_buf.drop();
+  for pi in 0..pkg_args.len() { pkg_args.get_mut(pi).drop(); };
+  pkg_args.drop();
+  for ldi in 0..lib_dirs.len() { lib_dirs.get_mut(ldi).drop(); };
+  lib_dirs.drop();
+  lainc_exe.drop();
+  std_dir.drop();
+  lhome.drop();
+  store_dir.drop();
+  cache_dir.drop();
+  std_lmeta.drop();
+  mf.deps.drop();
+  mf.raw.drop();
+  return rc_link == 0;
+};
+
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    handle {
+      let av: Slice(Slice(u8)) = cli::args();
+      if av.len == 0 {
+        print_usage();
+        return 1;
+      }
+      let cmd: Slice(u8) = av[0];
+      if str::eq(cmd, "init") {
+        let name: Slice(u8) = if av.len > 1 { av[1] } else { "app" };
+        return cmd_init(name);
+      } else if str::eq(cmd, "add") {
+        if av.len < 3 { print_usage(); return 1; }
+        return cmd_add(av[1], av[2]);
+      } else if str::eq(cmd, "fmt") or str::eq(cmd, "tokei") or str::eq(cmd, "loc") {
+        let tool_exe: Vec(u8) = Vec(u8)::new();
+        let lainc_tmp: Vec(u8) = Vec(u8)::new();
+        let _fl: bool = find_lainc_exe(mut_of(lainc_tmp));
+        let ls: Slice(u8) = lainc_tmp.as_slice();
+        let d: u64 = ls.len;
+        while d > 0 {
+          d = d - 1;
+          if (ls[d] == '/') or (ls[d] == '\\') { break; }
+        };
+        let is_fmt: bool = str::eq(cmd, "fmt");
+        let fbin: Slice(u8) = if is_fmt { "lainfmt" } else { "laintok" };
+        comptime if is_windows() { fbin = if is_fmt { "lainfmt.exe" } else { "laintok.exe" }; }
+        if d > 0 {
+          join_path(make_slice(Slice(u8), ls.ptr, d), fbin, mut_of(tool_exe));
+        } else {
+          for k in 0..fbin.len { tool_exe.push(fbin[k]); };
+        }
+        lainc_tmp.drop();
+        let fcmd: process::Command::Self = process::Command::new(Path::new(tool_exe.as_slice()));
+        for i in 1..av.len {
+          fcmd = fcmd.arg_bytes(av[i]);
+        };
+        let rc_tool: u64 = process::run(fcmd);
+        tool_exe.drop();
+        return rc_tool as i64;
+      } else if str::eq(cmd, "cache") {
+        let sub: Slice(u8) = if av.len > 1 { av[1] } else { "info" };
+        return cmd_cache(sub);
+      } else if str::eq(cmd, "build") or str::eq(cmd, "run") {
+        let use_cache: bool = true;
+        for i in 1..av.len {
+          if str::eq(av[i], "--no-cache") { use_cache = false; }
+        };
+        let exe_path: Vec(u8) = Vec(u8)::new();
+        if build_project(use_cache, mut_of(exe_path)) == false {
+          exe_path.drop();
+          return 1;
+        }
+        if str::eq(cmd, "run") {
+          let rcmd: process::Command::Self = process::Command::new(Path::new(exe_path.as_slice()));
+          let rc: u64 = process::run(rcmd);
+          exe_path.drop();
+          return rc as i64;
+        }
+        io.println(f"built {exe_path.as_slice()}");
+        exe_path.drop();
+        return 0;
+      } else {
+        print_usage();
+        return 1;
+      }
+    } with {
+      return(v) => v,
+      oom(_) => 1
+    }
+  };
+};

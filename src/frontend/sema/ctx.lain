@@ -66,7 +66,7 @@ let stub_check_expr = func(ast: Ref(AstModule()), text: Slice(u8), raw_c: Mut(u8
 
 pub let hir_type_tag = func(c: Mut(Ctx), t: TypeId) -> u64 { return match HirModule::type_at(ref_of(c.hir), t) {
     Void => 0, Bool => 1, Int(_) => 2, Float(_) => 3, Ref(_) => 4, Mut(_) => 5, Uninit(_) => 14, Struct(_) => 6, Enum(_) => 7,
-    Fn(_) => 8, FnPtr(_) => 9, Array(_) => 10, Simd(_) => 11, HirNever => 12, TypeMeta => 13,
+    Fn(_) => 8, FnPtr(_) => 9, Array(_) => 10, Simd(_) => 11, HirNever => 12, TypeMeta => 13, RawPtr => 15, Opaque(_) => 16,
   }; };
 
 pub let no_name = func() -> Slice(u8) { return make_slice(Slice(u8), null_ref(Ref(u8)), 0) };
@@ -120,6 +120,7 @@ let hir_key = func(t: HirType) -> u64 {
     Void => 0, Bool => 1 << 60, HirNever => 2 << 60, TypeMeta => 3 << 60, Int(i) => (4 << 60) | ((i.bits as u64) << 8) | (if i.signed { 1 } else { 0 }), Float(w) => (5 << 60) | (w as u64),
     Ref(r) => (6 << 60) | (r.idx as u64), Mut(m) => (7 << 60) | (m.idx as u64), Uninit(u) => (14 << 60) | (u.idx as u64), Struct(i) => (8 << 60) | (i as u64), Enum(i) => (9 << 60) | (i as u64), Fn(i) => (10 << 60) | (i as u64), FnPtr(i) => (11 << 60) | (i as u64),
     Array(a) => (12 << 60) | ((a.elem.idx as u64) << 32) | (a.len & 0xffffffff), Simd(s) => (13 << 60) | ((s.elem.idx as u64) << 32) | (s.lanes as u64),
+    RawPtr => (15 << 60), Opaque(t) => ((15 << 60) | (1 << 56)) | (t.idx as u64),
   };
 };
 
@@ -168,62 +169,17 @@ pub let record_inst = func(c: Mut(Ctx), kind: u8, gidx: u32, tbase: u64, tcount:
 };
 
 pub let deinit_ctx = func(c: Mut(Ctx)) {
-  HirModule::deinit(mut_of(c.hir));
-  Scope::deinit(mut_of(c.locals));
-  Scope::deinit(mut_of(c.type_params));
-  c.struct_tys.drop();
-  c.enum_tys.drop();
-  c.fn_metas.drop();
-  c.generic_fns.drop();
-  c.insts.drop();
-  HashIndex::deinit(mut_of(c.inst_index));
-  c.generic_type_args.drop();
-  c.modules.drop();
-  c.mod_syms.drop();
-  HashIndex::deinit(mut_of(c.mod_sym_idx));
-  c.sigs.drop();
-  c.effects.drop();
-  c.cur_effs.drop();
-  c.handled_effs.drop();
-  c.used_handle_effs.drop();
-  c.fn_eff_ranges.drop();
-  c.fn_effs.drop();
-  c.decl_buf.drop();
-  c.consts.drop();
-  c.arg_buf.drop();
-  c.stmt_buf.drop();
-  c.arm_buf.drop();
-  c.harm_buf.drop();
-  c.init_buf.drop();
-  c.tid_buf.drop();
-  c.expr_buf.drop();
-  c.active_mods.drop();
-  c.contexts.drop();
-  c.const_ctxs.drop();
-  c.fn_ptrs.drop();
-  c.fn_ptr_params.drop();
-  HashIndex::deinit(mut_of(c.ty_idx));
-  c.slice_cache.drop();
-  c.mut_slice_cache.drop();
-  HashIndex::deinit(mut_of(c.fptr_idx));
-  c.fn_ptr_effs.drop();
-  c.fptr_eff_buf.drop();
-  c.const_effs.drop();
-  c.sig_tp_names.drop();
-  c.sig_tp_tids.drop();
-  c.struct_exprs.drop();
-  c.enum_exprs.drop();
-  c.loop_stack.drop();
-  c.loop_param_tys.drop();
-  c.ct_vars.drop();
-  c.tuple_tys.drop();
-  c.tuple_elems.drop();
-  c.slot_states.drop();
-  c.slot_depths.drop();
-  c.slot_tys.drop();
-  c.slot_abort_ok.drop();
-  c.slot_snap.drop();
-  c.loop_depths.drop();
+  comptime for f in fields_of(Ctx) {
+    comptime if f.size == size_of(HirModule::Self) {
+      HirModule::deinit(mut_of(c.[:f.name]));
+    } else if f.size == size_of(Scope::Self) {
+      Scope::deinit(mut_of(c.[:f.name]));
+    } else if f.size == size_of(HashIndex::Self) {
+      HashIndex::deinit(mut_of(c.[:f.name]));
+    } else if f.size == size_of(Vec(u8)) {
+      c.[:f.name].drop();
+    }
+  };
 };
 
 pub let new_ctx_with_alloc = func(text: Slice(u8), target_os: Os, a: Allocator::Self) -> Ctx {
@@ -329,6 +285,7 @@ pub let seed_builtins = func(c: Mut(Ctx), sp: Span) !{ OomErr, SemaFail } {
   c.mod_tid = add_named(c, "Module", HirType::TypeMeta, sp);
   c.sig_tid = add_named(c, "Sig", HirType::TypeMeta, sp);
   c.eff_tid = add_named(c, "Effect", HirType::TypeMeta, sp);
+  add_named(c, "rawptr", HirType::RawPtr, sp);
 };
 
 
@@ -483,6 +440,8 @@ let ty_caps_uncached = func(c: Mut(Ctx), t: TypeId) -> u8 { return match HirModu
   Simd(_) => CAP_COPY | CAP_ZERO | CAP_RELOC,
   HirNever => CAP_RELOC,
   TypeMeta => CAP_COPY | CAP_RELOC,
+  RawPtr => CAP_COPY | CAP_ZERO | CAP_RELOC,
+  Opaque(_) => CAP_COPY | CAP_ZERO | CAP_RELOC,
 }; };
 
 let agg_field_caps = func(c: Mut(Ctx), elem: TypeId) -> u8 {
@@ -638,9 +597,9 @@ pub let unit_type = func(c: Mut(Ctx), se: StructExpr, sp: Span) !{ OomErr, SemaF
   return void_t();
 };
 
-pub let wrap_tag = func(name: Slice(u8)) -> u8 { return if eq(name, "Ref") { 1 } else if eq(name, "Mut") { 2 } else if eq(name, "Uninit") { 3 } else { 0 } };
+pub let wrap_tag = func(name: Slice(u8)) -> u8 { return if eq(name, "Ref") { 1 } else if eq(name, "Mut") { 2 } else if eq(name, "Uninit") { 3 } else if eq(name, "Opaque") { 4 } else { 0 } };
 
-pub let wrap_type = func(tag: u8, inner: TypeId) -> HirType { return if tag == 1 { HirType::Ref { inner } } else if tag == 3 { HirType::Uninit { inner } } else { HirType::Mut { inner } } };
+pub let wrap_type = func(tag: u8, inner: TypeId) -> HirType { return if tag == 1 { HirType::Ref { inner } } else if tag == 3 { HirType::Uninit { inner } } else if tag == 4 { HirType::Opaque { inner } } else { HirType::Mut { inner } } };
 
 pub let ident_name = func(ex: Expr, text: Slice(u8)) -> Slice(u8) { return match ex { Ident(nsp) => Span::slice(nsp, text), _ => no_name() } };
 
@@ -692,13 +651,13 @@ let fptr_args_match = func(c: Ref(Ctx), fp: FnPtrInfo, pbase: u64, ebase: u64) -
 };
 
 pub let intern_fn_ptr = func(c: Mut(Ctx), pbase: u64, plen: u32, rtid: TypeId, ebase: u64, elen: u32) !{ OomErr } -> TypeId {
-  let h: u64 = hash_fn_ptr(ref_of(c), pbase, plen, rtid, ebase, elen);
+  let h: u64 = hash_fn_ptr(ref_of(deref(c)), pbase, plen, rtid, ebase, elen);
   let nl: u64 = c.fptr_idx.buckets.len();
   let cur: u32 = if nl == 0 { 0 } else { c.fptr_idx.buckets.get(h & (nl - 1)) };
   while cur > 0 {
     let fi: u64 = (cur - 1) as u64;
     let fp: FnPtrInfo = c.fn_ptrs.get(fi);
-    if (c.fptr_idx.hashes.get(fi) == h) and (fp.params.len == plen) and (fp.ret.idx == rtid.idx) and (fp.effs.len == elen) and fptr_args_match(ref_of(c), fp, pbase, ebase) {
+    if (c.fptr_idx.hashes.get(fi) == h) and (fp.params.len == plen) and (fp.ret.idx == rtid.idx) and (fp.effs.len == elen) and fptr_args_match(ref_of(deref(c)), fp, pbase, ebase) {
       c.tid_buf.truncate(pbase);
       c.fptr_eff_buf.truncate(ebase);
       let found_idx: u32 = fi as u32;

@@ -81,35 +81,6 @@ pub {
     optimize_proc_with_policy(p, policy_vm(false));
   };
 
-  let OptCtx = struct { m: Mut(IrModule), n: u64, next_idx: sync::AtomicU64, pol: OptPolicy, ooms: Array(u64, 32) };
-
-  let opt_chunk_work = func(idx: u64, raw: Mut(u8)) {
-    let ctx: Mut(OptCtx) = ptr_cast(Mut(OptCtx), raw);
-    let m: Mut(IrModule) = ctx.m;
-    let n: u64 = ctx.n;
-    let pol: OptPolicy = ctx.pol;
-    let sc: OptScratch = scratch_new();
-    loop {
-      let st: u64 = sync::atomic_u64_add(mut_of(ctx.next_idx), 8, sync::MemOrder.Relaxed as u64);
-      if st >= n {
-        scratch_deinit(mut_of(sc));
-        return;
-      }
-      let en: u64 = st + 8;
-      if en > n { en = n; }
-      let i: u64 = st;
-      while i < en {
-        let rc: u64 = handle optimize_proc_with_scratch(m.procs.get_mut(i), pol, mut_of(sc)) with { return(_) => 0, oom(_) => 1 };
-        if rc == 1 {
-          ctx.ooms[idx] = 1;
-          scratch_deinit(mut_of(sc));
-          return;
-        }
-        i = i + 1;
-      };
-    };
-  };
-
   let optimize_procs_with = func(m: Mut(IrModule), pol: OptPolicy, sched: Mut(Sc::Self))
   ?{ Sc: exec::Scheduler }
   !{ OomErr, Sc::Effects }
@@ -117,10 +88,32 @@ pub {
     let n: u64 = m.procs.len();
     if n == 0 { return; }
     let workers: u64 = pool::clamp_workers(n, 8);
-    let ctx: OptCtx = OptCtx { m: m, n: n, next_idx: sync::atomic_u64_new(0), pol: pol, ooms: [0; 32] };
-    exec::bulk(sched, workers, ptr_cast(Mut(u8), mut_of(ctx)), opt_chunk_work);
+    let next_idx: sync::AtomicU64 = sync::atomic_u64_new(0);
+    let ooms: Array(u64, 32) = [0; 32];
+    exec::bulk(sched, workers, func(idx: u64)[val m, val n, mut next_idx, val pol, mut ooms] {
+      let sc: OptScratch = scratch_new();
+      loop {
+        let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 8, sync::MemOrder.Relaxed as u64);
+        if st >= n {
+          scratch_deinit(mut_of(sc));
+          return;
+        }
+        let en: u64 = st + 8;
+        if en > n { en = n; }
+        let i: u64 = st;
+        while i < en {
+          let rc: u64 = handle optimize_proc_with_scratch(m.procs.get_mut(i), pol, mut_of(sc)) with { return(_) => 0, oom(_) => 1 };
+          if rc == 1 {
+            ooms[idx] = 1;
+            scratch_deinit(mut_of(sc));
+            return;
+          }
+          i = i + 1;
+        };
+      };
+    });
     for k in 0..workers {
-      if ctx.ooms[k] != 0 { perform OomErr::oom(0); }
+      if ooms[k] != 0 { perform OomErr::oom(0); }
     };
   };
 
@@ -163,7 +156,7 @@ pub {
       }
     }
     let td: u64 = trace::span_begin();
-    let null_p: Mut(pool::ThreadPool) = ptr_cast(Mut(pool::ThreadPool), 0);
+    let null_p: Option(Mut(pool::ThreadPool)) = Option(Mut(pool::ThreadPool))::none();
     let merged: u64 = dedup_procs_with_pool(m, entry, false, null_p);
     if merged > 0 {
       let _ = dedup_procs_with_pool(m, entry, false, null_p);
@@ -192,9 +185,9 @@ pub {
       }
     }
     let td: u64 = trace::span_begin();
-    let merged: u64 = dedup_procs_with_pool(m, entry, true, p);
+    let merged: u64 = dedup_procs_with_pool(m, entry, true, Option(Mut(pool::ThreadPool))::some(p));
     if merged > 0 {
-      let _ = dedup_procs_with_pool(m, entry, true, p);
+      let _ = dedup_procs_with_pool(m, entry, true, Option(Mut(pool::ThreadPool))::some(p));
     }
     trace::span_end("opt_icf", "compiler", td, merged);
     let t3: u64 = trace::span_begin();

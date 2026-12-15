@@ -1,397 +1,585 @@
 let io = import("std::io");
-let os = import("std::os");
-let mem = import("std::mem");
-let option = import("std::option");
+let fs = import("std::fs");
 let cli = import("std::cli");
 let str = import("std::str");
-let fs = import("std::fs");
-let rd = import("frontend::syntax::reader");
+let bytes = import("std::bytes");
+let mem = import("std::mem");
+use import("frontend::syntax::span")::{ SourceId };
+use import("frontend::syntax::raw_ast")::{ RawAst };
+use import("std::io")::{ SliceCursor };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr, Allocator, ChunkArena };
 use import("frontend::syntax::reader")::{ read };
-let sp = import("frontend::syntax::span");
-let ra = import("frontend::syntax::raw_ast");
+use cli::{ cli_env };
 
-let OptSlice = option.Option(MutSlice(u8));
-
-let Out = struct {
-  buf: MutSlice(u8),
-  len: u64,
+pub let StyleConfig = struct {
+    column_limit: u64,
+    indent_width: u64,
+    bin_pack_parameters: bool,
+    strict_kr: bool,
 };
 
-let out_new = func(cap: u64) -> Out {
-  let want: u64 = if cap == 0 { 16 } else { cap };
-  let raw: u64 = os.alloc_bytes(want);
-  return Out { buf: make_slice(MutSlice(u8), ptr_cast(Mut(u8), raw), want), len: 0 };
+pub let default_style = func() -> StyleConfig {
+    return StyleConfig {
+        column_limit: 100,
+        indent_width: 4,
+        bin_pack_parameters: false,
+        strict_kr: true,
+    };
 };
 
-let out_reserve = func(o: Mut(Out), extra: u64) {
-  let need: u64 = o.len + extra;
-  if need <= o.buf.len {
-    return;
-  }
-  let next: u64 = o.buf.len;
-  while next < need {
-    next = next * 2;
-  };
-  let raw: u64 = os.alloc_bytes(next);
-  let fresh: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), raw), next);
-  let old: MutSlice(u8) = o.buf;
-  for i in 0..o.len {
-    fresh[i] = old[i];
-  };
-  os.free_bytes(old.ptr as u64);
-  o.buf = fresh;
-};
-
-let out_byte = func(o: Mut(Out), b: u8) {
-  out_reserve(o, 1);
-  o.buf[o.len] = b;
-  o.len = o.len + 1;
-};
-
-let out_span = func(o: Mut(Out), s: Slice(u8), from: u64, to: u64) {
-  out_reserve(o, to - from);
-  let i: u64 = from;
-  while i < to {
-    o.buf[o.len] = s[i];
-    o.len = o.len + 1;
-    i = i + 1;
-  };
-};
-
-let is_hspace = func(c: u64) -> bool {
-  if c == 32 {
+pub let load_style_file = func(path: Slice(u8), cfg: Mut(StyleConfig)) !{ OomErr } -> bool {
+    let buf: Vec(u8) = Vec(u8)::new();
+    if fs::read_all_file(path, mut_of(buf)) == false {
+        buf.drop();
+        return false;
+    }
+    let data: Slice(u8) = buf.as_slice();
+    let pos: u64 = 0;
+    while pos < data.len {
+        let eol: u64 = pos;
+        while (eol < data.len) and (data[eol] != '\n') and (data[eol] != '\r') {
+            eol = eol + 1;
+        };
+        let line: Slice(u8) = str::trim(bytes::sub(data, pos, eol));
+        if (line.len > 0) and (line[0] != '#') {
+            if let Some(pair) = bytes::split_once(line, ':') {
+                let k: Slice(u8) = str::trim(pair.0);
+                let v: Slice(u8) = str::trim(pair.1);
+                if str::eq(k, "ColumnLimit") {
+                    if let Some(n) = str::parse_i64(v) {
+                        if n >= 40 {
+                            cfg.column_limit = n as u64;
+                        }
+                    }
+                } else if str::eq(k, "IndentWidth") {
+                    if let Some(n) = str::parse_i64(v) {
+                        if (n >= 1) and (n <= 8) {
+                            cfg.indent_width = n as u64;
+                        }
+                    }
+                } else if str::eq(k, "BinPackParameters") {
+                    cfg.bin_pack_parameters = str::eq(v, "true");
+                } else if str::eq(k, "StrictKR") {
+                    cfg.strict_kr = str::eq(v, "true");
+                }
+            }
+        }
+        pos = eol;
+        while (pos < data.len) and ((data[pos] == '\n') or (data[pos] == '\r')) {
+            pos = pos + 1;
+        };
+    };
+    buf.drop();
     return true;
-  }
-  if (c == 9) or (c == 11) or (c == 12) {
-    return true;
-  }
-  return false;
 };
 
-let Scan = struct {
-  state: u64,
-  depth: u64,
+let push_slice = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+    for i in 0..s.len {
+        out.push(s[i]);
+    };
 };
 
-let scan_span = func(src: Slice(u8), from: u64, to: u64, st0: u64, d0: u64, out: Mut(Scan)) {
-  out.state = st0;
-  out.depth = d0;
-  let k: u64 = from;
-  let st: u64 = st0;
-  let d: u64 = d0;
-  while k < to {
-    let c: u64 = src[k] as u64;
-    if st == 1 {
-      if c == 92 {
-        k = k + 2;
-      } else {
-        if c == 34 {
-          st = 0;
+let push_sub = func(out: Mut(Vec(u8)), src: Slice(u8), from: u64, to: u64) !{ OomErr } {
+    let i: u64 = from;
+    while i < to {
+        out.push(src[i]);
+        i = i + 1;
+    };
+};
+
+let is_hs = func(b: u8) -> bool {
+    return (b == ' ') or (b == '\t') or (b == 11) or (b == 12);
+};
+
+let skip_hs = func(s: Slice(u8), from: u64, to: u64) -> u64 {
+    let i: u64 = from;
+    while (i < to) and is_hs(s[i]) {
+        i = i + 1;
+    };
+    return i;
+};
+
+let trim_hs_end = func(s: Slice(u8), from: u64, to: u64) -> u64 {
+    let i: u64 = to;
+    while (i > from) and is_hs(s[i - 1]) {
+        i = i - 1;
+    };
+    return i;
+};
+
+let line_end_pos = func(s: Slice(u8), from: u64) -> u64 {
+    let i: u64 = from;
+    while (i < s.len) and (s[i] != '\n') and (s[i] != '\r') {
+        i = i + 1;
+    };
+    return i;
+};
+
+// Pass 1: Normalize line breaks for StrictKR ({ ... } blocks and top-level `;` statements)
+let expand_kr_breaks = func(src: Slice(u8), cfg: Ref(StyleConfig), out: Mut(Vec(u8))) !{ OomErr } {
+    let n: u64 = src.len;
+    let i: u64 = 0;
+    let in_str: bool = false;
+    let in_chr: bool = false;
+    let esc: bool = false;
+    let pdepth: u64 = 0;
+    let bdepth: u64 = 0;
+    let line_is_use: bool = false;
+    let at_line_start: bool = true;
+
+    while i < n {
+        let ch: u8 = src[i];
+        if in_str {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            if (ch == '\n') or (ch == '\r') {
+                at_line_start = true;
+                line_is_use = false;
+            }
+            i = i + 1;
+        } else if in_chr {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '\'' {
+                in_chr = false;
+            }
+            i = i + 1;
+        } else if (ch == '/') and ((i + 1) < n) and (src[i + 1] == '/') {
+            // Line comment: copy verbatim to EOL
+            while (i < n) and (src[i] != '\n') and (src[i] != '\r') {
+                out.push(src[i]);
+                i = i + 1;
+            };
+        } else if ch == '\n' {
+            out.push('\n');
+            at_line_start = true;
+            line_is_use = false;
+            i = i + 1;
+        } else if ch == '\r' {
+            i = i + 1;
+        } else {
+            if at_line_start and (is_hs(ch) == false) {
+                at_line_start = false;
+                if ((i + 4) <= n) and (src[i] == 'u') and (src[i + 1] == 's') and (src[i + 2] == 'e') and is_hs(src[i + 3]) {
+                    line_is_use = true;
+                }
+            }
+            if ch == '"' {
+                in_str = true;
+                out.push(ch);
+                i = i + 1;
+            } else if ch == '\'' {
+                in_chr = true;
+                out.push(ch);
+                i = i + 1;
+            } else if (ch == '(') {
+                pdepth = pdepth + 1;
+                out.push(ch);
+                i = i + 1;
+            } else if (ch == ')') {
+                if pdepth > 0 {
+                    pdepth = pdepth - 1;
+                }
+                out.push(ch);
+                i = i + 1;
+            } else if (ch == '[') {
+                bdepth = bdepth + 1;
+                out.push(ch);
+                i = i + 1;
+            } else if (ch == ']') {
+                if bdepth > 0 {
+                    bdepth = bdepth - 1;
+                }
+                out.push(ch);
+                i = i + 1;
+            } else if cfg.strict_kr and (ch == '{') and (line_is_use == false) {
+                // Check if empty `{}` or `{ }`
+                let j: u64 = skip_hs(src, i + 1, n);
+                if (j < n) and (src[j] == '}') {
+                    push_slice(out, "{}");
+                    i = j + 1;
+                } else {
+                    out.push('{');
+                    // Preserve trailing inline comment if present on the same line
+                    if (j < n) and ((j + 1) < n) and (src[j] == '/') and (src[j + 1] == '/') {
+                        out.push(' ');
+                        while (j < n) and (src[j] != '\n') and (src[j] != '\r') {
+                            out.push(src[j]);
+                            j = j + 1;
+                        };
+                        out.push('\n');
+                        i = j;
+                    } else if (j < n) and (src[j] != '\n') and (src[j] != '\r') {
+                        out.push('\n');
+                        i = j;
+                    } else {
+                        i = i + 1;
+                    }
+                }
+            } else if cfg.strict_kr and (ch == '}') and (line_is_use == false) {
+                // Ensure `}` starts on its own line if previous non-space char on out isn't '\n'
+                let k: u64 = out.len();
+                while (k > 0) and is_hs(out.get(k - 1)) {
+                    k = k - 1;
+                };
+                if (k > 0) and (out.get(k - 1) != '\n') {
+                    out.truncate(k);
+                    out.push('\n');
+                }
+                out.push('}');
+                i = i + 1;
+            } else if (ch == ';') and (pdepth == 0) and (bdepth == 0) {
+                out.push(';');
+                let j2: u64 = skip_hs(src, i + 1, n);
+                // Break after `;` if followed by another statement on the same line (not EOL and not `//`)
+                if (j2 < n) and (src[j2] != '\n') and (src[j2] != '\r') {
+                    let is_cmt: bool = ((j2 + 1) < n) and (src[j2] == '/') and (src[j2 + 1] == '/');
+                    if is_cmt == false {
+                        out.push('\n');
+                        i = j2;
+                    } else {
+                        i = i + 1;
+                    }
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                out.push(ch);
+                i = i + 1;
+            }
+        }
+    };
+};
+
+let emit_spaces = func(out: Mut(Vec(u8)), count: u64) !{ OomErr } {
+    for _ in 0..count {
+        out.push(' ');
+    };
+};
+
+// Check if a single trimmed line has a top-level `(...)` list that exceeds ColumnLimit and should wrap 1-per-line
+let try_wrap_params_line = func(
+    line: Slice(u8),
+    indent_cols: u64,
+    cfg: Ref(StyleConfig),
+    out: Mut(Vec(u8))
+) !{ OomErr } -> bool {
+    if cfg.bin_pack_parameters {
+        return false;
+    }
+    if (indent_cols + line.len) <= cfg.column_limit {
+        return false;
+    }
+    // Find first `(` outside strings
+    let open_p: i64 = -1;
+    let close_p: i64 = -1;
+    let in_s: bool = false;
+    let esc: bool = false;
+    let pd: u64 = 0;
+    let comma_cnt: u64 = 0;
+    let i: u64 = 0;
+    while i < line.len {
+        let ch: u8 = line[i];
+        if in_s {
+            if esc { esc = false; }
+            else if ch == '\\' { esc = true; }
+            else if ch == '"' { in_s = false; }
+        } else if (ch == '/') and ((i + 1) < line.len) and (line[i + 1] == '/') {
+            break;
+        } else if ch == '"' {
+            in_s = true;
+        } else if ch == '(' {
+            if pd == 0 and (open_p < 0) {
+                open_p = i as i64;
+            }
+            pd = pd + 1;
+        } else if ch == ')' {
+            if pd > 0 {
+                pd = pd - 1;
+                if (pd == 0) and (open_p >= 0) and (close_p < 0) {
+                    close_p = i as i64;
+                    break;
+                }
+            }
+        } else if (ch == ',') and (pd == 1) and (open_p >= 0) {
+            comma_cnt = comma_cnt + 1;
+        }
+        i = i + 1;
+    };
+    if (open_p < 0) or (close_p < 0) or (comma_cnt == 0) {
+        return false;
+    }
+    let op: u64 = open_p as u64;
+    let cp: u64 = close_p as u64;
+    if (op + 1) >= cp {
+        return false;
+    }
+    // Emit prefix up to `(`
+    emit_spaces(out, indent_cols);
+    push_sub(out, line, 0, op + 1);
+    out.push('\n');
+
+    // Emit each parameter on its own line indented by indent_cols + cfg.indent_width
+    let seg_start: u64 = skip_hs(line, op + 1, cp);
+    let k: u64 = seg_start;
+    let d_p: u64 = 0;
+    let d_b: u64 = 0;
+    let d_c: u64 = 0;
+    in_s = false;
+    esc = false;
+    while k < cp {
+        let ch2: u8 = line[k];
+        if in_s {
+            if esc { esc = false; }
+            else if ch2 == '\\' { esc = true; }
+            else if ch2 == '"' { in_s = false; }
+        } else if ch2 == '"' {
+            in_s = true;
+        } else if ch2 == '(' { d_p = d_p + 1; }
+        else if (ch2 == ')') and (d_p > 0) { d_p = d_p - 1; }
+        else if ch2 == '[' { d_b = d_b + 1; }
+        else if (ch2 == ']') and (d_b > 0) { d_b = d_b - 1; }
+        else if ch2 == '{' { d_c = d_c + 1; }
+        else if (ch2 == '}') and (d_c > 0) { d_c = d_c - 1; }
+        else if (ch2 == ',') and (d_p == 0) and (d_b == 0) and (d_c == 0) {
+            let seg_end: u64 = trim_hs_end(line, seg_start, k);
+            emit_spaces(out, indent_cols + cfg.indent_width);
+            push_sub(out, line, seg_start, seg_end);
+            out.push(',');
+            out.push('\n');
+            seg_start = skip_hs(line, k + 1, cp);
         }
         k = k + 1;
-      }
-    } else if st == 2 {
-      k = to;
-    } else if (c == 47) and ((k + 1) < to) and ((src[k + 1] as u64) == 47) {
-      st = 2;
-      k = to;
-    } else if c == 34 {
-      st = 1;
-      k = k + 1;
-    } else {
-      if c == 123 {
-        d = d + 1;
-      }
-      if c == 125 {
-        if d > 0 {
-          d = d - 1;
+    };
+    let last_end: u64 = trim_hs_end(line, seg_start, cp);
+    if last_end > seg_start {
+        emit_spaces(out, indent_cols + cfg.indent_width);
+        push_sub(out, line, seg_start, last_end);
+        out.push(',');
+        out.push('\n');
+    }
+    emit_spaces(out, indent_cols);
+    push_sub(out, line, cp, line.len);
+    out.push('\n');
+    return true;
+};
+
+let count_line_delta = func(line: Slice(u8), in_str: Mut(bool), depth: Mut(u64)) {
+    let i: u64 = 0;
+    let esc: bool = false;
+    while i < line.len {
+        let ch: u8 = line[i];
+        if deref(in_str) {
+            if esc { esc = false; }
+            else if ch == '\\' { esc = true; }
+            else if ch == '"' { deref(in_str) = false; }
+        } else if (ch == '/') and ((i + 1) < line.len) and (line[i + 1] == '/') {
+            return;
+        } else if ch == '"' {
+            deref(in_str) = true;
+        } else if (ch == '{') or (ch == '(') or (ch == '[') {
+            deref(depth) = deref(depth) + 1;
+        } else if (ch == '}') or (ch == ')') or (ch == ']') {
+            if deref(depth) > 0 {
+                deref(depth) = deref(depth) - 1;
+            }
         }
-      }
-      k = k + 1;
-    }
-    out.state = st;
-    out.depth = d;
-  };
+        i = i + 1;
+    };
 };
 
-let line_end = func(src: Slice(u8), from: u64) -> u64 {
-  let n: u64 = src.len;
-  let r: u64 = from;
-  while (r < n) and ((src[r] as u64) != 10) and ((src[r] as u64) != 13) {
-    r = r + 1;
-  };
-  return r;
-};
+pub let format_source = func(src: Slice(u8), cfg: Ref(StyleConfig)) !{ OomErr } -> Vec(u8) {
+    let expanded: Vec(u8) = Vec(u8)::new();
+    expand_kr_breaks(src, cfg, mut_of(expanded));
+    let es: Slice(u8) = expanded.as_slice();
 
-let hspace_end = func(src: Slice(u8), from: u64, to: u64) -> u64 {
-  let r: u64 = from;
-  while (r < to) and is_hspace(src[r] as u64) {
-    r = r + 1;
-  };
-  return r;
-};
+    let out: Vec(u8) = Vec(u8)::new();
+    let pos: u64 = 0;
+    let depth: u64 = 0;
+    let in_str: bool = false;
+    let blank_run: u64 = 0;
 
-let hspace_trim = func(src: Slice(u8), from: u64, to: u64) -> u64 {
-  let r: u64 = to;
-  while (r > from) and is_hspace(src[r - 1] as u64) {
-    r = r - 1;
-  };
-  return r;
-};
-
-let Cursor = struct {
-  pos: u64,
-  depth: u64,
-  st: u64,
-};
-
-let emit_indent = func(o: Mut(Out), level: u64) {
-  let pad: u64 = level * 2;
-  for q in 0..pad {
-    out_byte(o, 32);
-  };
-};
-
-let find_split_semi = func(src: Slice(u8), ls: u64, te: u64) -> u64 {
-  let k: u64 = ls;
-  let in_str: bool = false;
-  let esc: bool = false;
-  let pdepth: u64 = 0;
-  while k < te {
-    let c: u64 = src[k] as u64;
-    if in_str {
-      if esc { esc = false; }
-      else if c == 92 { esc = true; }
-      else if c == 34 { in_str = false; }
-      k = k + 1;
-    } else if (c == 47) and ((k + 1) < te) and ((src[k + 1] as u64) == 47) {
-      return te;
-    } else if c == 34 {
-      in_str = true;
-      k = k + 1;
-    } else {
-      if (c == 40) or (c == 91) { pdepth = pdepth + 1; }
-      if ((c == 41) or (c == 93)) and (pdepth > 0) { pdepth = pdepth - 1; }
-      if (c == 59) and (pdepth == 0) {
-        let rest: u64 = hspace_end(src, k + 1, te);
-        if (rest < te) and (((rest + 1) >= te) or ((src[rest] as u64) != 47) or ((src[rest + 1] as u64) != 47)) {
-          return k + 1;
+    while pos < es.len {
+        let eol: u64 = line_end_pos(es, pos);
+        if in_str {
+            push_sub(mut_of(out), es, pos, eol);
+            out.push('\n');
+            count_line_delta(bytes::sub(es, pos, eol), mut_of(in_str), mut_of(depth));
+            blank_run = 0;
+        } else {
+            let ls: u64 = skip_hs(es, pos, eol);
+            let le: u64 = trim_hs_end(es, ls, eol);
+            if le <= ls {
+                if (out.len() > 0) and (blank_run == 0) {
+                    out.push('\n');
+                    blank_run = 1;
+                }
+            } else {
+                blank_run = 0;
+                let line: Slice(u8) = bytes::sub(es, ls, le);
+                let lead: u8 = line[0];
+                let line_depth: u64 = if ((lead == '}') or (lead == ')') or (lead == ']')) and (depth > 0) {
+                    depth - 1
+                } else {
+                    depth
+                };
+                let indent_cols: u64 = line_depth * cfg.indent_width;
+                if try_wrap_params_line(line, indent_cols, cfg, mut_of(out)) == false {
+                    emit_spaces(mut_of(out), indent_cols);
+                    push_slice(mut_of(out), line);
+                    out.push('\n');
+                }
+                count_line_delta(line, mut_of(in_str), mut_of(depth));
+            }
         }
-      }
-      k = k + 1;
+        pos = eol;
+        if (pos < es.len) and (es[pos] == '\r') {
+            pos = pos + 1;
+        }
+        if (pos < es.len) and (es[pos] == '\n') {
+            pos = pos + 1;
+        }
+    };
+    expanded.drop();
+
+    while (out.len() > 1) and (out.get(out.len() - 1) == '\n') and (out.get(out.len() - 2) == '\n') {
+        out.truncate(out.len() - 1);
+    };
+    if (out.len() == 0) or (out.get(out.len() - 1) != '\n') {
+        out.push('\n');
     }
-  };
-  return te;
+    return reloc(out);
 };
 
-let format_line = func(src: Slice(u8), o: Mut(Out), c: Mut(Cursor)) -> u64 {
-  let n: u64 = src.len;
-  let pos: u64 = c.pos;
-  if pos > n {
+let print_usage = func() {
+    io.eprint("usage: lainfmt [--check] [--stdout] [--style <file>] <file.lain>...\n");
+};
+
+let format_one_file = func(
+    path: Slice(u8),
+    cfg: Ref(StyleConfig),
+    check_only: bool,
+    to_stdout: bool,
+    any_dirty: Mut(bool)
+) @{ cli_env } !{ OomErr } -> i64 {
+    let src_buf: Vec(u8) = Vec(u8)::new();
+    if fs::read_all_file(path, mut_of(src_buf)) == false {
+        io.eprint(f"lainfmt: cannot read {path}\n");
+        src_buf.drop();
+        return 2;
+    }
+    let text: Slice(u8) = src_buf.as_slice();
+    let sid: SourceId = SourceId { idx: 0 };
+    let cur: SliceCursor = SliceCursor::new(text);
+    let arena: ChunkArena = ChunkArena::new();
+    let al: Allocator::Self = ChunkArena::allocator(mut_of(arena));
+    let read_ok: bool = handle read(sid, mut_of(cur), al) with {
+        return(ast) => {
+            let mut_ast: RawAst() = ast;
+            RawAst()::deinit(mut_of(mut_ast));
+            true
+        },
+        oom(_) => false,
+        fail(_) => false
+    };
+    ChunkArena::drop(mut_of(arena));
+    if read_ok == false {
+        io.eprint(f"lainfmt: {path}: syntax reader error\n");
+        src_buf.drop();
+        return 2;
+    }
+    let out_buf: Vec(u8) = format_source(text, cfg);
+    let formatted: Slice(u8) = out_buf.as_slice();
+    let changed: bool = str::eq(formatted, text) == false;
+    if check_only {
+        if changed {
+            io.println(f"{path}: needs formatting");
+            deref(any_dirty) = true;
+        }
+    } else if to_stdout {
+        io.print(formatted);
+    } else if changed {
+        if fs::write_bytes(path, formatted) == false {
+            io.eprint(f"lainfmt: cannot write {path}\n");
+            out_buf.drop();
+            src_buf.drop();
+            return 2;
+        }
+    }
+    out_buf.drop();
+    src_buf.drop();
     return 0;
-  }
-  let e: u64 = line_end(src, pos);
-  let next: u64 = n + 1;
-  if e < n {
-    next = e + 1;
-    if ((src[e] as u64) == 13) and ((e + 1) < n) and ((src[e + 1] as u64) == 10) {
-      next = e + 2;
+};
+
+let run_fmt = func(av: Slice(Slice(u8))) @{ cli_env } !{ OomErr } -> i64 {
+    if av.len == 0 {
+        print_usage();
+        return 2;
     }
-  }
-  let s0: Scan = Scan { state: c.st, depth: c.depth };
-  let s: Mut(Scan) = mut_of(s0);
-  if c.st == 1 {
-    out_span(o, src, pos, e);
-    out_byte(o, 10);
-    scan_span(src, pos, e, 1, c.depth, s);
-    c.depth = s.depth;
-    c.st = if s.state == 2 { 0 } else { s.state };
-  } else {
-    let ls: u64 = hspace_end(src, pos, e);
-    let te: u64 = hspace_trim(src, pos, e);
-    scan_span(src, pos, te, 0, c.depth, s);
-    if s.state == 1 {
-      te = e;
+    let check_only: bool = false;
+    let to_stdout: bool = false;
+    let style_path: Slice(u8) = ".lainfmt";
+    let files: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+    let i: u64 = 0;
+    while i < av.len {
+        let a: Slice(u8) = av[i];
+        if str::eq(a, "--check") {
+            check_only = true;
+            i = i + 1;
+        } else if str::eq(a, "--stdout") {
+            to_stdout = true;
+            i = i + 1;
+        } else if str::eq(a, "--help") or str::eq(a, "-h") {
+            print_usage();
+            files.drop();
+            return 0;
+        } else if str::eq(a, "--style") and ((i + 1) < av.len) {
+            style_path = av[i + 1];
+            i = i + 2;
+        } else if (a.len > 0) and (a[0] == '-') {
+            print_usage();
+            files.drop();
+            return 2;
+        } else {
+            files.push(a);
+            i = i + 1;
+        }
+    };
+    if files.len() == 0 {
+        print_usage();
+        files.drop();
+        return 2;
     }
-    if te <= ls {
-      out_byte(o, 10);
-    } else {
-      let cur_start: u64 = ls;
-      let cur_depth: u64 = c.depth;
-      while cur_start < te {
-        let seg_end: u64 = if s.state == 1 { te } else { find_split_semi(src, cur_start, te) };
-        let seg_trim: u64 = hspace_trim(src, cur_start, seg_end);
-        let lead: u64 = src[cur_start] as u64;
-        let level: u64 = if (lead == 125) and (cur_depth > 0) { cur_depth - 1 } else { cur_depth };
-        emit_indent(o, level);
-        out_span(o, src, cur_start, seg_trim);
-        out_byte(o, 10);
-        let seg_s: Scan = Scan { state: 0, depth: cur_depth };
-        scan_span(src, cur_start, seg_trim, 0, cur_depth, mut_of(seg_s));
-        cur_depth = seg_s.depth;
-        cur_start = hspace_end(src, seg_end, te);
-      };
-      c.depth = s.depth;
-      c.st = if s.state == 2 { 0 } else { s.state };
-    }
-  }
-  c.pos = next;
-  if e >= n {
-    return 0;
-  }
-  return 1;
-};
+    let cfg: StyleConfig = default_style();
+    let _loaded_cfg: bool = load_style_file(style_path, mut_of(cfg));
 
-pub let format_source = func(src: Slice(u8)) -> MutSlice(u8) {
-  let o0: Out = out_new(src.len * 2 + 16);
-  let o: Mut(Out) = mut_of(o0);
-  let c0: Cursor = Cursor { pos: 0, depth: 0, st: 0 };
-  let c: Mut(Cursor) = mut_of(c0);
-  let go: u64 = 1;
-  while go == 1 {
-    go = format_line(src, o, c);
-  };
-  let tail: u64 = o.len;
-  while (tail > 0) and ((o.buf[tail - 1] as u64) == 10) {
-    tail = tail - 1;
-  };
-  o.len = tail;
-  out_byte(o, 10);
-  return make_slice(MutSlice(u8), o.buf.ptr, o.len);
-};
-
-let arg_at = func(i: u64) -> Slice(u8) {
-  let a: cli.OptSlice.Opt = cli.arg(i);
-  return cli.OptSlice.unwrap_or(a, "");
-};
-
-let Cli = struct {
-  check: u64,
-  to_stdout: u64,
-  have: u64,
-  help: u64,
-  bad: u64,
-  path: Slice(u8),
-};
-
-let usage = func() {
-  let msg: Slice(u8) = "usage: lainfmt [--check] [--stdout] <file.lain>\n";
-  os.eprint(msg);
-};
-
-let is_flag = func(a: Slice(u8)) -> bool {
-  if a.len == 0 {
-    return false;
-  }
-  let lead: u64 = a[0] as u64;
-  return lead == 45;
-};
-
-let take = func(c: Mut(Cli), a: Slice(u8)) {
-  if str.eq(a, "--check") {
-    c.check = 1;
-    return;
-  }
-  if str.eq(a, "--stdout") {
-    c.to_stdout = 1;
-    return;
-  }
-  if (str.eq(a, "--help")) or (str.eq(a, "-h")) {
-    c.help = 1;
-    return;
-  }
-  if is_flag(a) {
-    c.bad = 1;
-    return;
-  }
-  if c.have == 1 {
-    c.bad = 1;
-    return;
-  }
-  c.path = a;
-  c.have = 1;
+    let any_dirty: bool = false;
+    for fi in 0..files.len() {
+        let rc_f: i64 = format_one_file(files.get(fi), ref_of(cfg), check_only, to_stdout, mut_of(any_dirty));
+        if rc_f != 0 {
+            files.drop();
+            return rc_f;
+        }
+    };
+    files.drop();
+    return if check_only and any_dirty { 1 } else { 0 };
 };
 
 let main = func() -> i64 {
-  let argc: u64 = cli.count();
-  let c0: Cli = Cli { check: 0, to_stdout: 0, have: 0, help: 0, bad: 0, path: "" };
-  let c: Mut(Cli) = mut_of(c0);
-  for i in 1..argc {
-    take(c, arg_at(i));
-  };
-  if c.help == 1 {
-    usage();
-    return 0;
-  }
-  if c.bad == 1 {
-    usage();
-    return 2;
-  }
-  if c.have == 0 {
-    usage();
-    return 2;
-  }
-  let path: Slice(u8) = c.path;
-  let loaded: OptSlice.Opt = fs.read_bytes(path);
-  if OptSlice.is_none(loaded) {
-    os.eprint("lainfmt: cannot read ");
-    os.eprint(path);
-    os.eprint("\n");
-    return 2;
-  }
-  let src: MutSlice(u8) = OptSlice.unwrap_or(loaded, make_slice(MutSlice(u8), null_ref(Mut(u8)), 0));
-  let text: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), src.ptr), src.len);
-
-  let sid: sp.SourceId = sp.SourceId { idx: 0 };
-  let cur: io.SliceCursor.Self = io.SliceCursor.new(text);
-  let arena: mem.ChunkArena.Self = mem.ChunkArena.new();
-  let al: mem.AllocHandle.Self = mem.ChunkArena.allocator(mut_of(arena));
-  let read_ok: bool = handle read(sid, mut_of(cur), al) with {
-    return(ast) => {
-      let mut_ast: ra.RawAst() = ast;
-      ra.RawAst().deinit(mut_of(mut_ast));
-      true
-    },
-    oom(_) => false,
-    fail(_) => false
-  };
-  mem.ChunkArena.drop(mut_of(arena));
-  if read_ok == false {
-    os.eprint("lainfmt: ");
-    os.eprint(path);
-    os.eprint(": reader error\n");
-    os.free_bytes(src.ptr as u64);
-    return 2;
-  }
-  let out: MutSlice(u8) = format_source(text);
-  let formatted: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), out.ptr), out.len);
-  let changed: u64 = if str.eq(formatted, text) { 0 } else { 1 };
-  if c.check == 1 {
-    if changed == 1 {
-      io.print(path);
-      io.println(": needs formatting");
-    }
-    os.free_bytes(out.ptr as u64);
-    os.free_bytes(src.ptr as u64);
-    if changed == 1 {
-      return 1;
-    }
-    return 0;
-  }
-  if c.to_stdout == 1 {
-    let wrote: u64 = io.write_str(formatted);
-    os.free_bytes(out.ptr as u64);
-    os.free_bytes(src.ptr as u64);
-    return 0;
-  }
-  let ok: bool = fs.write_bytes(path, formatted);
-  os.free_bytes(out.ptr as u64);
-  os.free_bytes(src.ptr as u64);
-  if ok {
-    return 0;
-  }
-  os.eprint("lainfmt: cannot write ");
-  os.eprint(path);
-  os.eprint("\n");
-  return 2;
+    return @{ cli_env: cli::CliEnv::host() } {
+        handle run_fmt(cli::args()) with {
+            return(v) => v,
+            oom(_) => 1
+        }
+    };
 };

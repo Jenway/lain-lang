@@ -1,4 +1,6 @@
 let mem = import("std::mem");
+use import("std::collections")::{ Vec };
+use mem::{ OomErr };
 use import("std::target")::{ is_windows, is_linux, is_vm };
 
 pub let IoErr = effect {
@@ -27,6 +29,9 @@ comptime if is_vm() {
   @extern(abi = "C", link = "GetEnvironmentVariableA")
   let w_get_env = func(name: Ref(u8), buf: Mut(u8), size: c_uint) -> c_uint;
 
+  @extern(abi = "C", link = "GetModuleFileNameA")
+  let w_get_module_file_name = func(h: rawptr, buf: Mut(u8), size: c_uint) -> c_uint;
+
   @extern(abi = "C", link = "GetCommandLineA")
   let w_get_cmd_line = func() -> Ref(u8);
 
@@ -41,6 +46,12 @@ comptime if is_vm() {
 } else {
   @extern(abi = "C", link = "_exit")
   let p_exit = func(code: c_int);
+
+  @extern(abi = "C", link = "getenv")
+  let p_getenv = func(name: Ref(u8)) -> Ref(u8);
+
+  @extern(abi = "C", link = "readlink")
+  let p_readlink = func(path: Ref(u8), buf: Mut(u8), size: c_size) -> i64;
 
   @extern(abi = "C", link = "sysconf")
   let p_sysconf = func(name: c_int) -> c_long;
@@ -275,4 +286,104 @@ pub let proc_stats = func() -> ProcStats {
   } else {
     return ProcStats { rss_kb: 0, peak_rss_kb: 0, cpu_us: 0 };
   }
+};
+
+pub let getenv = func(name: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  out.clear();
+  if name.len == 0 { return false; }
+  comptime if is_vm() {
+    return false;
+  } else if is_windows() {
+    let nbuf: Vec(u8) = Vec(u8)::new();
+    for i in 0..name.len { nbuf.push(name[i]); };
+    nbuf.push(0);
+    let nptr: Ref(u8) = ptr_cast(Ref(u8), nbuf.as_slice().ptr);
+    let need: u64 = w_get_env(nptr, null_ref(Mut(u8)), 0 as c_uint) as u64;
+    if need == 0 {
+      nbuf.drop();
+      return false;
+    }
+    let vbuf: Vec(u8) = Vec(u8)::filled(need + 1, 0);
+    let got: u64 = w_get_env(nptr, vbuf.as_mut_slice().ptr, (need + 1) as c_uint) as u64;
+    nbuf.drop();
+    if got == 0 {
+      vbuf.drop();
+      return false;
+    }
+    for j in 0..got { out.push(vbuf.get(j)); };
+    vbuf.drop();
+    return true;
+  } else {
+    let nbuf: Vec(u8) = Vec(u8)::new();
+    for i in 0..name.len { nbuf.push(name[i]); };
+    nbuf.push(0);
+    let p: Ref(u8) = p_getenv(ptr_cast(Ref(u8), nbuf.as_slice().ptr));
+    nbuf.drop();
+    if is_null(p) { return false; }
+    let idx: u64 = 0;
+    loop {
+      let ch: u8 = deref(ptr_offset(p, idx));
+      if ch == 0 { break; }
+      out.push(ch);
+      idx = idx + 1;
+    };
+    return true;
+  }
+};
+
+pub let exe_path = func(out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  out.clear();
+  comptime if is_vm() {
+    return false;
+  } else if is_windows() {
+    let buf: Vec(u8) = Vec(u8)::filled(4096, 0);
+    let n: u64 = w_get_module_file_name(null_ref(rawptr), buf.as_mut_slice().ptr, 4096 as c_uint) as u64;
+    if (n == 0) or (n >= 4096) {
+      buf.drop();
+      return false;
+    }
+    for i in 0..n { out.push(buf.get(i)); };
+    buf.drop();
+    return true;
+  } else if is_linux() {
+    let probe: Slice(u8) = "/proc/self/exe\0";
+    let buf: Vec(u8) = Vec(u8)::filled(4096, 0);
+    let n: i64 = p_readlink(probe.ptr, buf.as_mut_slice().ptr, 4095 as c_size);
+    if n <= 0 {
+      buf.drop();
+      return false;
+    }
+    for i in 0..(n as u64) { out.push(buf.get(i)); };
+    buf.drop();
+    return true;
+  } else {
+    let n0: u64 = argv_len(0);
+    if n0 == 0 { return false; }
+    let buf: Vec(u8) = Vec(u8)::filled(n0 + 1, 0);
+    let got: u64 = argv_copy(0, buf.as_mut_slice());
+    for i in 0..got { out.push(buf.get(i)); };
+    buf.drop();
+    return got > 0;
+  }
+};
+
+pub let home_dir = func(out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  if getenv("USERPROFILE", out) and (out.len() > 0) { return true; }
+  if getenv("HOME", out) and (out.len() > 0) { return true; }
+  return false;
+};
+
+pub let lain_home = func(out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  if getenv("LAIN_HOME", out) and (out.len() > 0) { return true; }
+  if home_dir(out) and (out.len() > 0) {
+    let sep: u8 = '/';
+    comptime if is_windows() { sep = '\\'; }
+    let tail: Slice(u8) = ".lain";
+    if out.get(out.len() - 1) != sep and out.get(out.len() - 1) != '/' {
+      out.push(sep);
+    }
+    for i in 0..tail.len { out.push(tail[i]); };
+    return true;
+  }
+  return false;
 };

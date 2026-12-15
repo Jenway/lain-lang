@@ -1,0 +1,241 @@
+pub let unless = macro(input: Syntax) -> Syntax {
+  return syntax_match input {
+    ($cond:expr, $body:block) => quote { if ($cond) == false $body },
+    ($cond:expr => $val:expr) => quote { if ($cond) == false { $val } else { 0 } }
+  };
+};
+
+// #[derive_eq] on `pub let Foo = struct { ... };` generates `pub let Foo_eq = func(a: Ref(Foo), b: Ref(Foo)) -> bool`
+// using compile-time `comptime for f in fields_of(Foo)` (zero secondary parsing).
+pub let derive_eq = macro(item: Syntax) -> Syntax {
+  let n: u64 = syn_len(item);
+  let name: Syntax = item;
+  let i: u64 = 0;
+  while i < n {
+    let ch: Syntax = syn_child(item, i);
+    if syn_kind(ch) == 0 {
+      let t: Slice(u8) = syn_text(ch);
+      if (t[0] != 'p' or t.len != 3) and (t[0] != 'l' or t.len != 3) {
+        name = ch;
+        break;
+      }
+    }
+    i = i + 1;
+  };
+  let fn_name: Syntax = syn_ident("eq");
+  return quote {
+    $item
+    pub let $fn_name = func(a: Ref($name), b: Ref($name)) -> bool {
+      comptime for f in fields_of($name) {
+        if deref(a).[:f.name] != deref(b).[:f.name] { return false; }
+      };
+      return true;
+    };
+  };
+};
+
+pub let while_loop = macro(cond: Syntax, body: Syntax) -> Syntax {
+  return quote {
+    loop {
+      if ($cond) == false { break; }
+      $body
+    }
+  };
+};
+
+pub let for_range = macro(var: Syntax, start: Syntax, end: Syntax, body: Syntax) -> Syntax {
+  let end_id: Syntax = syn_fresh("__for_end");
+  return quote {
+    {
+      let $var: u64 = $start;
+      let $end_id: u64 = $end;
+      loop {
+        if $var >= $end_id { break; }
+        $body
+        $var = $var + 1;
+      }
+    }
+  };
+};
+
+pub let closure = macro(params: Syntax, caps: Syntax, body: Syntax) -> Syntax {
+  // Parse params: (a: T1, b: T2 -> R) or (a: T1) (default R = ())
+  let pn: u64 = syn_len(params);
+  let arrow_idx: u64 = pn;
+  let pi: u64 = 0;
+  while pi < pn {
+    let pt: Syntax = syn_child(params, pi);
+    let tx: Slice(u8) = syn_text(pt);
+    if (tx.len == 2) and (tx[0] == '-') and (tx[1] == '>') {
+      arrow_idx = pi;
+      break;
+    }
+    pi = pi + 1;
+  };
+
+  let p_name_list: SynList = syn_list_new();
+  let p_ty_list: SynList = syn_list_new();
+  let arity: u64 = 0;
+  if arrow_idx > 0 {
+    let cur_name: SynList = syn_list_new();
+    let cur_ty: SynList = syn_list_new();
+    let seen_colon: bool = false;
+    let k: u64 = 0;
+    while k < arrow_idx {
+      let tk: Syntax = syn_child(params, k);
+      let ttx: Slice(u8) = syn_text(tk);
+      if (ttx.len == 1) and (ttx[0] == ',') {
+        syn_list_push(p_name_list, quote { $..cur_name });
+        syn_list_push(p_ty_list, quote { $..cur_ty });
+        arity = arity + 1;
+        cur_name = syn_list_new();
+        cur_ty = syn_list_new();
+        seen_colon = false;
+      } else {
+        if seen_colon {
+          syn_list_push(cur_ty, tk);
+        } else if (ttx.len == 1) and (ttx[0] == ':') {
+          seen_colon = true;
+        } else {
+          syn_list_push(cur_name, tk);
+        }
+      }
+      k = k + 1;
+    };
+    if syn_list_len(cur_name) > 0 {
+      syn_list_push(p_name_list, quote { $..cur_name });
+      syn_list_push(p_ty_list, quote { $..cur_ty });
+      arity = arity + 1;
+    }
+  }
+
+  let ret_list: SynList = syn_list_new();
+  if (arrow_idx + 1) < pn {
+    let ri: u64 = arrow_idx + 1;
+    while ri < pn {
+      syn_list_push(ret_list, syn_child(params, ri));
+      ri = ri + 1;
+    };
+  }
+  let ret_ty: Syntax = if syn_list_len(ret_list) > 0 { quote { $..ret_list } } else { quote { () } };
+
+  let args_ty: Syntax = if arity == 0 {
+    quote { Unit }
+  } else if arity == 1 {
+    syn_list_get(p_ty_list, 0)
+  } else {
+    quote { ($[,]($..p_ty_list)) }
+  };
+  let cl_ctor: Syntax = quote { DynFn($args_ty, $ret_ty) };
+
+  let raw_id: Syntax = syn_fresh("__raw_env");
+  let env_var: Syntax = syn_fresh("__env");
+  let args_id: Syntax = syn_fresh("__args");
+
+  // Parse caps: [mut a, ref b, c] into nested Pair(T0, Pair(T1, ...))
+  let cn: u64 = syn_len(caps);
+  let cap_tys: SynList = syn_list_new();
+  let cap_vals: SynList = syn_list_new();
+  let body_sub: Syntax = body;
+
+  let ci: u64 = 0;
+  let cap_idx: u64 = 0;
+  while ci < cn {
+    let t0: Syntax = syn_child(caps, ci);
+    let s0: Slice(u8) = syn_text(t0);
+    if (s0.len == 1) and (s0[0] == ',') {
+      ci = ci + 1;
+    } else {
+      let mode: u64 = 0; // 0=val, 1=mut, 2=ref
+      let cname: Syntax = t0;
+      if (s0.len == 3) and (s0[0] == 'm') and (s0[1] == 'u') and (s0[2] == 't') {
+        mode = 1;
+        ci = ci + 1;
+        cname = syn_child(caps, ci);
+      } else if (s0.len == 3) and (s0[0] == 'r') and (s0[1] == 'e') and (s0[2] == 'f') {
+        mode = 2;
+        ci = ci + 1;
+        cname = syn_child(caps, ci);
+      }
+      // Build path: $env_var (.second)^cap_idx .first
+      let path: Syntax = env_var;
+      let si: u64 = 0;
+      while si < cap_idx {
+        path = quote { $path.second };
+        si = si + 1;
+      };
+      path = quote { $path.first };
+
+      if mode == 1 {
+        syn_list_push(cap_tys, quote { Mut(typeof($cname)) });
+        syn_list_push(cap_vals, quote { mut_of($cname) });
+        body_sub = syn_subst(body_sub, syn_text(cname), quote { deref($path) });
+      } else if mode == 2 {
+        syn_list_push(cap_tys, quote { Ref(typeof($cname)) });
+        syn_list_push(cap_vals, quote { ref_of($cname) });
+        body_sub = syn_subst(body_sub, syn_text(cname), quote { deref($path) });
+      } else {
+        syn_list_push(cap_tys, quote { typeof($cname) });
+        syn_list_push(cap_vals, cname);
+        body_sub = syn_subst(body_sub, syn_text(cname), path);
+      }
+      cap_idx = cap_idx + 1;
+      ci = ci + 1;
+    }
+  };
+
+  let fn_body: Syntax = if arity <= 1 {
+    body_sub
+  } else {
+    quote {
+      {
+        let ($[,]($..p_name_list)) = $args_id;
+        $body_sub
+      }
+    }
+  };
+  let arg_param: Syntax = if arity == 0 {
+    quote { $args_id: Unit }
+  } else if arity == 1 {
+    let p0: Syntax = syn_list_get(p_name_list, 0);
+    let t0: Syntax = syn_list_get(p_ty_list, 0);
+    quote { $p0: $t0 }
+  } else {
+    quote { $args_id: $args_ty }
+  };
+
+  if cap_idx == 0 {
+    let fn_id: Syntax = syn_fresh("__cl_fn");
+    return quote {
+      {
+        let $fn_id = func($raw_id: Opaque(u8), $arg_param) -> $ret_ty $fn_body;
+        $cl_ctor::Self { fn_ptr: $fn_id, env: ptr_cast(Opaque(u8), 0 as u64) }
+      }
+    };
+  }
+
+  let env_ty: Syntax = quote { u8 };
+  let env_val: Syntax = quote { 0 };
+  let fj: u64 = cap_idx;
+  while fj > 0 {
+    fj = fj - 1;
+    let ft: Syntax = syn_list_get(cap_tys, fj);
+    let fv: Syntax = syn_list_get(cap_vals, fj);
+    let next_ty: Syntax = quote { Pair($ft, $env_ty) };
+    env_val = quote { $next_ty { first: $fv, second: $env_val } };
+    env_ty = next_ty;
+  };
+
+  let fn_id: Syntax = syn_fresh("__cl_fn");
+  let ep_id: Syntax = syn_fresh("__ep");
+  let raw_p: Syntax = syn_fresh("__raw_p");
+  return quote {
+    {
+      let $raw_p: Opaque(u8) = alloc_env(size_of($env_ty));
+      let $ep_id: Mut($env_ty) = ptr_cast(Mut($env_ty), $raw_p);
+      deref($ep_id) = $env_val;
+      let $fn_id = func($env_var: Mut($env_ty), $arg_param) -> $ret_ty $fn_body;
+      $cl_ctor::make(ptr_cast(rawptr, $fn_id), $raw_p)
+    }
+  };
+};

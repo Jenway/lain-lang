@@ -4,6 +4,7 @@ let os = import("std::os");
 let fs = import("std::fs");
 let str = import("std::str");
 use import("std::collections")::{ Vec };
+use import("std::option")::{ Option };
 use import("std::io")::{ Sink, SliceCursor, StdoutSink };
 use import("std::mem")::{ Allocator, ChunkArena, OomErr, allocator };
 use import("frontend::syntax::span")::{ SourceId };
@@ -12,7 +13,7 @@ use import("frontend::syntax::reader")::{ read };
 use import("frontend::expand::macros")::{ ExpandFail, has_macro_decls };
 use import("frontend::ast::model")::{ AstModule };
 use import("frontend::ast::parser")::{ parse, ParseFail, ParseErr };
-use import("frontend::sema::hir")::{ HirModule, SemaFail, SemaErr, SemaErrKind };
+use import("frontend::sema::hir")::{ HirModule, HirFn, SemaFail, SemaErr, SemaErrKind };
 use import("kernel::target")::{ host_os, Os };
 use import("frontend::sema::checker")::{ check_module, check_module_with_target, check_module_with_target_alloc };
 use import("frontend::lower::emit")::{ lower_module, lower_module_with_prefix, LowerFail, lower_err_kind, lower_err_pos };
@@ -36,6 +37,10 @@ let cli = import("std::cli");
 use cli::{ cli_env };
 let trace = import("std::diag::trace");
 let loader = import("std::build::loader");
+let libcache = import("driver::libcache");
+let process = import("std::process");
+use import("std::path")::{ Path };
+use libcache::{ prebuilt_libs };
 use import("frontend::syntax::span")::{ current_src_path };
 use import("frontend::expand::macros")::{ expand_with_macros };
 
@@ -100,15 +105,17 @@ let select_opt_policy = func() @{ cli_env } -> OptPolicy {
   return policy_vm(false);
 };
 
-let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Mut(pool::ThreadPool)) @{ cli_env } !{ OomErr, VerifyErr } -> u64 {
+let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p_opt: Option(Mut(pool::ThreadPool))) @{ cli_env } !{ OomErr, VerifyErr } -> u64 {
   if cli::has("--skip-verify") == false {
     let tv0: u64 = trace::span_begin();
-    verify_module_with_pool(ir, use_pool, p);
+    verify_module_with_pool(ir, use_pool, p_opt);
     trace::span_end("verify", "compiler", tv0, 0);
   };
   let to0: u64 = trace::span_begin();
   let pol: OptPolicy = select_opt_policy();
-  if use_pool { optimize_module_with_policy_pool(ir, entry, pol, p);
+  if use_pool {
+    if let Some(p) = p_opt { optimize_module_with_policy_pool(ir, entry, pol, p); }
+    else { optimize_module_with_policy(ir, entry, pol); }
   } else {
     optimize_module_with_policy(ir, entry, pol);
   }
@@ -150,7 +157,7 @@ let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p:
   return 0;
 };
 
-let run_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Mut(pool::ThreadPool)) @{ cli_env } -> u64 {
+let run_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Option(Mut(pool::ThreadPool))) @{ cli_env } -> u64 {
   return handle do_verify_opt(ir, entry, use_pool, p) with {
     return(v) => v,
     oom(_) => 1,
@@ -199,7 +206,7 @@ let run_sched_only = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut
   };
 };
 
-let run_after_lower = func(hir: Mut(HirModule), text: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), ir_out: Mut(IrModule), res_out: Mut(RunResult), use_pool: bool, p: Mut(pool::ThreadPool)) -> bool {
+let run_after_lower = func(hir: Mut(HirModule), text: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), ir_out: Mut(IrModule), res_out: Mut(RunResult), use_pool: bool, p: Option(Mut(pool::ThreadPool))) -> bool {
   let tl0: u64 = trace::span_begin();
   let ok: bool = handle lower_module_with_prefix(hir, mod_prefix, use_pool, p) with {
     return(ir) => { trace::span_end("lower", "compiler", tl0, 0);
@@ -337,10 +344,10 @@ let run_expand_stage = func(raw: Mut(RawAst()), text: Slice(u8), al: Allocator::
   return ok;
 };
 
-let compile_unit_to_ir = func(
+let compile_unit_to_ir_ex = func(
 effective: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult),
-allow_inner_pool: bool
-) @{ cli_env } !{ OomErr } -> bool {
+allow_inner_pool: bool, is_lib_emit: bool, lib_sym_pool: Mut(Vec(u8))
+) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
   let rewritten: Slice(u8) = effective;
   let src: SourceId = SourceId { idx: 0 };
   let cur: SliceCursor = SliceCursor::new(rewritten);
@@ -397,22 +404,59 @@ allow_inner_pool: bool
     return false;
   }
   ChunkArena::drop(mut_of(ast_arena));
+  let lib_syms: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let use_prebuilt: bool = (is_lib_emit == false) and (is_null(prebuilt_libs) == false);
+  if is_lib_emit or use_prebuilt {
+    libcache::build_fn_lib_syms(ref_of(hir), exp_text, mut_of(lib_syms), lib_sym_pool);
+    if use_prebuilt {
+      for fi in 0..hir.fn_count() {
+        let matched: Slice(u8) = libcache::lib_table_find_sym(prebuilt_libs, lib_syms.get(fi as u64));
+        if matched.len > 0 {
+          let hf_m: Mut(HirFn) = hir.fns.get_mut(fi as u64);
+          hf_m.is_extern = true;
+          hf_m.link_name = matched;
+        }
+      };
+    }
+  }
   let use_pool: bool = false;
   if allow_inner_pool {
     if hir.fn_count() >= (128 as u32) { use_pool = true;
     }
   }
-  let shared_p: Mut(pool::ThreadPool) = if use_pool { pool::pool_new(os::cpu_count(), 32) } else { ptr_cast(Mut(pool::ThreadPool), 0) };
+  let shared_p: Option(Mut(pool::ThreadPool)) = if use_pool { Option(Mut(pool::ThreadPool))::some(pool::pool_new(os::cpu_count(), 32)) } else { Option(Mut(pool::ThreadPool))::none() };
   if run_after_lower(mut_of(hir), exp_text, entry, mod_prefix, ir_out, res_out, use_pool, shared_p) == false {
+    lib_syms.drop();
     ChunkArena::drop(mut_of(sema_arena));
-    if use_pool { pool::pool_shutdown(shared_p);
-    }
+    if let Some(sp) = shared_p { pool::pool_shutdown(sp); }
     return false;
   }
   ChunkArena::drop(mut_of(sema_arena));
-  let vrc: u64 = run_verify_opt(ir_out, entry, use_pool, shared_p);
-  if use_pool { pool::pool_shutdown(shared_p);
+  if is_lib_emit {
+    let np_lib: u64 = ir_out.procs.len();
+    for pi in 0..np_lib {
+      if pi < lib_syms.len() {
+        let lsym: Slice(u8) = lib_syms.get(pi);
+        if lsym.len > 0 {
+          let pr: Ref(Proc) = ir_out.procs.get_ref(pi);
+          if (pr.is_extern == false) and libcache::proc_is_lib_exportable(ref_of(deref(ir_out)), pr) {
+            ir_out.procs.get_mut(pi).link_name = lsym;
+          }
+        }
+      }
+    };
   }
+  lib_syms.drop();
+  if use_prebuilt {
+    for ai in 0..prebuilt_libs.archives.len() {
+      ir_out.link_libs.push(prebuilt_libs.archives.get(ai));
+    };
+    for li in 0..prebuilt_libs.links.len() {
+      ir_out.link_libs.push(prebuilt_libs.links.get(li));
+    };
+  }
+  let vrc: u64 = run_verify_opt(ir_out, entry, use_pool, shared_p);
+  if let Some(sp) = shared_p { pool::pool_shutdown(sp); }
   if vrc != 0 {
     deref(res_out) = RunResult { ok: false, stage: 6, value: vrc };
     return false;
@@ -420,7 +464,17 @@ allow_inner_pool: bool
   return true;
 };
 
-pub let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult)) @{ cli_env } !{ OomErr } -> bool {
+let compile_unit_to_ir = func(
+effective: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult),
+allow_inner_pool: bool
+) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+  let dummy_pool: Vec(u8) = Vec(u8)::new();
+  let ok: bool = compile_unit_to_ir_ex(effective, entry, mod_prefix, target_os, ir_out, res_out, allow_inner_pool, false, mut_of(dummy_pool));
+  dummy_pool.drop();
+  return ok;
+};
+
+pub let compile_to_ir_ex = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult), is_lib_emit: bool, lib_sym_pool: Mut(Vec(u8))) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
   let effective: Slice(u8) = text;
   let load_ok: bool = true;
   if loader::has_import(text) {
@@ -434,7 +488,14 @@ pub let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: Os, i
     deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
     return false;
   }
-  return compile_unit_to_ir(effective, entry, "", target_os, ir_out, res_out, true);
+  return compile_unit_to_ir_ex(effective, entry, "", target_os, ir_out, res_out, true, is_lib_emit, lib_sym_pool);
+};
+
+pub let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+  let dummy_pool: Vec(u8) = Vec(u8)::new();
+  let ok: bool = compile_to_ir_ex(text, entry, target_os, ir_out, res_out, false, mut_of(dummy_pool));
+  dummy_pool.drop();
+  return ok;
 };
 
 let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: Slice(u8), target_os: Os) -> bool {
@@ -529,7 +590,71 @@ pub {
     return ok;
   };
 
-  let emit_c99_with_report = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env } -> bool {
+  let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+    out.clear();
+    for i in 0..prefix.len { out.push(prefix[i]); };
+    for i in 0..ext.len { out.push(ext[i]); };
+  };
+
+  let emit_lib_with_report = func(text: Slice(u8), out_prefix: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
+    let ir: IrModule = IrModule::new();
+    let sym_pool: Vec(u8) = Vec(u8)::new();
+    let compiled: bool = handle compile_to_ir_ex(text, "", target_os, mut_of(ir), res_out, true, mut_of(sym_pool)) with { return(v) => v, oom(_) => false };
+    if compiled == false {
+      sym_pool.drop();
+      IrModule::deinit(mut_of(ir));
+      return false;
+    }
+    let c_path: Vec(u8) = Vec(u8)::new();
+    let o_path: Vec(u8) = Vec(u8)::new();
+    let a_path: Vec(u8) = Vec(u8)::new();
+    let m_path: Vec(u8) = Vec(u8)::new();
+    let ok: bool = handle {
+      make_ext_path(out_prefix, ".c", mut_of(c_path));
+      make_ext_path(out_prefix, ".o", mut_of(o_path));
+      make_ext_path(out_prefix, ".a", mut_of(a_path));
+      make_ext_path(out_prefix, ".lmeta", mut_of(m_path));
+      true
+    } with { return(v) => v, oom(_) => false };
+    if ok {
+      ok = emit_c99_with_target(ref_of(ir), "", c_path.as_slice(), target_os);
+    }
+    if ok {
+      let cc_cmd: process::Command::Self = process::Command::new(Path::new("clang"))
+        .arg("-O2").arg("-c")
+        .arg_bytes(c_path.as_slice())
+        .arg("-o")
+        .arg_bytes(o_path.as_slice());
+      let rc_cc: u64 = process::run(cc_cmd);
+      if rc_cc != 0 { ok = false; }
+    }
+    if ok {
+      let ar_cmd: process::Command::Self = process::Command::new(Path::new("llvm-ar"))
+        .arg("rcs")
+        .arg_bytes(a_path.as_slice())
+        .arg_bytes(o_path.as_slice());
+      let rc_ar: u64 = process::run(ar_cmd);
+      if rc_ar != 0 {
+        let ar2: process::Command::Self = process::Command::new(Path::new("ar"))
+          .arg("rcs")
+          .arg_bytes(a_path.as_slice())
+          .arg_bytes(o_path.as_slice());
+        if process::run(ar2) != 0 { ok = false; }
+      }
+    }
+    if ok {
+      ok = handle libcache::write_lmeta_file(m_path.as_slice(), a_path.as_slice(), ref_of(ir)) with { return(v) => v, oom(_) => false };
+    }
+    c_path.drop();
+    o_path.drop();
+    a_path.drop();
+    m_path.drop();
+    sym_pool.drop();
+    IrModule::deinit(mut_of(ir));
+    return ok;
+  };
+
+  let emit_c99_with_report = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
     let ir: IrModule = IrModule::new();
     let compiled: bool = handle compile_to_ir(text, entry, target_os, mut_of(ir), res_out) with { return(v) => v, oom(_) => false };
     if compiled == false {
@@ -547,7 +672,71 @@ pub {
     return ok;
   };
 
-  let emit_obj_with_report = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env } -> bool {
+  let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+    out.clear();
+    for i in 0..prefix.len { out.push(prefix[i]); };
+    for i in 0..ext.len { out.push(ext[i]); };
+  };
+
+  let emit_lib_with_report = func(text: Slice(u8), out_prefix: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
+    let ir: IrModule = IrModule::new();
+    let sym_pool: Vec(u8) = Vec(u8)::new();
+    let compiled: bool = handle compile_to_ir_ex(text, "", target_os, mut_of(ir), res_out, true, mut_of(sym_pool)) with { return(v) => v, oom(_) => false };
+    if compiled == false {
+      sym_pool.drop();
+      IrModule::deinit(mut_of(ir));
+      return false;
+    }
+    let c_path: Vec(u8) = Vec(u8)::new();
+    let o_path: Vec(u8) = Vec(u8)::new();
+    let a_path: Vec(u8) = Vec(u8)::new();
+    let m_path: Vec(u8) = Vec(u8)::new();
+    let ok: bool = handle {
+      make_ext_path(out_prefix, ".c", mut_of(c_path));
+      make_ext_path(out_prefix, ".o", mut_of(o_path));
+      make_ext_path(out_prefix, ".a", mut_of(a_path));
+      make_ext_path(out_prefix, ".lmeta", mut_of(m_path));
+      true
+    } with { return(v) => v, oom(_) => false };
+    if ok {
+      ok = emit_c99_with_target(ref_of(ir), "", c_path.as_slice(), target_os);
+    }
+    if ok {
+      let cc_cmd: process::Command::Self = process::Command::new(Path::new("clang"))
+        .arg("-O2").arg("-c")
+        .arg_bytes(c_path.as_slice())
+        .arg("-o")
+        .arg_bytes(o_path.as_slice());
+      let rc_cc: u64 = process::run(cc_cmd);
+      if rc_cc != 0 { ok = false; }
+    }
+    if ok {
+      let ar_cmd: process::Command::Self = process::Command::new(Path::new("llvm-ar"))
+        .arg("rcs")
+        .arg_bytes(a_path.as_slice())
+        .arg_bytes(o_path.as_slice());
+      let rc_ar: u64 = process::run(ar_cmd);
+      if rc_ar != 0 {
+        let ar2: process::Command::Self = process::Command::new(Path::new("ar"))
+          .arg("rcs")
+          .arg_bytes(a_path.as_slice())
+          .arg_bytes(o_path.as_slice());
+        if process::run(ar2) != 0 { ok = false; }
+      }
+    }
+    if ok {
+      ok = handle libcache::write_lmeta_file(m_path.as_slice(), a_path.as_slice(), ref_of(ir)) with { return(v) => v, oom(_) => false };
+    }
+    c_path.drop();
+    o_path.drop();
+    a_path.drop();
+    m_path.drop();
+    sym_pool.drop();
+    IrModule::deinit(mut_of(ir));
+    return ok;
+  };
+
+  let emit_obj_with_report = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
     let ir: IrModule = IrModule::new();
     let compiled: bool = handle compile_to_ir(text, entry, target_os, mut_of(ir), res_out) with { return(v) => v, oom(_) => false };
     if compiled == false {
@@ -580,6 +769,70 @@ pub {
     if ok and (links_path.len > 0) {
       ok = handle write_link_libs(ref_of(ir), links_path) with { return(v) => v, oom(_) => false };
     }
+    IrModule::deinit(mut_of(ir));
+    return ok;
+  };
+
+  let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+    out.clear();
+    for i in 0..prefix.len { out.push(prefix[i]); };
+    for i in 0..ext.len { out.push(ext[i]); };
+  };
+
+  let emit_lib_with_report = func(text: Slice(u8), out_prefix: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
+    let ir: IrModule = IrModule::new();
+    let sym_pool: Vec(u8) = Vec(u8)::new();
+    let compiled: bool = handle compile_to_ir_ex(text, "", target_os, mut_of(ir), res_out, true, mut_of(sym_pool)) with { return(v) => v, oom(_) => false };
+    if compiled == false {
+      sym_pool.drop();
+      IrModule::deinit(mut_of(ir));
+      return false;
+    }
+    let c_path: Vec(u8) = Vec(u8)::new();
+    let o_path: Vec(u8) = Vec(u8)::new();
+    let a_path: Vec(u8) = Vec(u8)::new();
+    let m_path: Vec(u8) = Vec(u8)::new();
+    let ok: bool = handle {
+      make_ext_path(out_prefix, ".c", mut_of(c_path));
+      make_ext_path(out_prefix, ".o", mut_of(o_path));
+      make_ext_path(out_prefix, ".a", mut_of(a_path));
+      make_ext_path(out_prefix, ".lmeta", mut_of(m_path));
+      true
+    } with { return(v) => v, oom(_) => false };
+    if ok {
+      ok = emit_c99_with_target(ref_of(ir), "", c_path.as_slice(), target_os);
+    }
+    if ok {
+      let cc_cmd: process::Command::Self = process::Command::new(Path::new("clang"))
+        .arg("-O2").arg("-c")
+        .arg_bytes(c_path.as_slice())
+        .arg("-o")
+        .arg_bytes(o_path.as_slice());
+      let rc_cc: u64 = process::run(cc_cmd);
+      if rc_cc != 0 { ok = false; }
+    }
+    if ok {
+      let ar_cmd: process::Command::Self = process::Command::new(Path::new("llvm-ar"))
+        .arg("rcs")
+        .arg_bytes(a_path.as_slice())
+        .arg_bytes(o_path.as_slice());
+      let rc_ar: u64 = process::run(ar_cmd);
+      if rc_ar != 0 {
+        let ar2: process::Command::Self = process::Command::new(Path::new("ar"))
+          .arg("rcs")
+          .arg_bytes(a_path.as_slice())
+          .arg_bytes(o_path.as_slice());
+        if process::run(ar2) != 0 { ok = false; }
+      }
+    }
+    if ok {
+      ok = handle libcache::write_lmeta_file(m_path.as_slice(), a_path.as_slice(), ref_of(ir)) with { return(v) => v, oom(_) => false };
+    }
+    c_path.drop();
+    o_path.drop();
+    a_path.drop();
+    m_path.drop();
+    sym_pool.drop();
     IrModule::deinit(mut_of(ir));
     return ok;
   };
