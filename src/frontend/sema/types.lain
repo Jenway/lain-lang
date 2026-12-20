@@ -12,7 +12,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::comptime_cond")::{ is_ct_cond_fast, eval_comptime_cond };
 
 use import("kernel::target")::{ Os };
-use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtMember, CtMembers, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, GenericFnDef, InstKind, ident_name, is_type_param_expr, mk, ModuleDefInfo, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type };
+use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtMember, CtMembers, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, GenericFnDef, InstKind, ident_name, is_type_param_expr, mk, ModuleDefInfo, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type, src_slice };
 use import("frontend::sema::type_ops")::{ assign_compat, enum_tid, fn_matches_ptr, intern, intern_fn_ptr, same_type, strip_refs, struct_index, struct_size, struct_tid, type_align, type_size };
 use import("frontend::sema::inst_cache")::{ find_inst, hash_inst_key, record_inst };
 use import("frontend::sema::symbols")::{ lookup_type_sym, lookup_value_sym, mod_define, mod_lookup, module_self_tid, named_tid, open_module_into_mod, resolve_path_sym, type_from_name, unit_type };
@@ -33,7 +33,6 @@ pub {
 
   let enter_generic_inst = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gidx: u32,
     call: CallExpr,
@@ -59,18 +58,18 @@ pub {
       let p: Param = ast.params.get((gfe.params.start as u64) + pi);
       let aex: ExprId = ast.expr_lists.get((call.args.start as u64) + pi);
       let is_mod_p: bool = match ast.exprs.get(p.ty.idx as u64) {
-        Ident(psp) => eq(Span::slice(psp, text), "Module"),
+        Ident(psp) => eq(src_slice(c, psp), "Module"),
         _ => false,
       };
       if is_mod and is_mod_p {
-        let Some(ami) = resolve_module_expr(ast, text, c, aex, sp) else { return fail(SemaErrKind::TypeMismatch, sp) };
+        let Some(ami) = resolve_module_expr(ast, c, aex, sp) else { return fail(SemaErrKind::TypeMismatch, sp) };
         c.tid_buf.push(TypeId { idx: ami })
-      } else if is_type and (is_type_param_expr(ast, text, p.ty) == false) {
+      } else if is_type and (is_type_param_expr(ast, c.src_text.raw, p.ty) == false) {
         c.tid_buf.truncate(base);
         return fail_with(SemaErrKind::Unsupported, "GenTyBadArgs", sp)
       } else {
-        let atid: TypeId = resolve_type(ast, text, c, aex, sp);
-        if is_mod { ensure_type_laid_out(ast, text, c, atid) }
+        let atid: TypeId = resolve_type(ast, c, aex, sp);
+        if is_mod { ensure_type_laid_out(ast, c, atid) }
         c.tid_buf.push(atid)
       }
     };
@@ -80,10 +79,10 @@ pub {
     h = fnv1a_mix(h, wlen + 1);
     for wi in 0..wlen {
       let wfi: FieldInit = ast.inits.get((call.witnesses.start as u64) + wi);
-      let wnm: Slice(u8) = Span::slice(wfi.name, text);
+      let wnm: Slice(u8) = src_slice(c, wfi.name);
       h = fnv1a_mix(h, wnm.len as u64);
       h = fnv1a_mix_bytes(h, wnm);
-      let wtxt: Slice(u8) = Span::slice(ast.expr_spans.get(wfi.val.idx as u64), text);
+      let wtxt: Slice(u8) = src_slice(c, ast.expr_spans.get(wfi.val.idx as u64));
       h = fnv1a_mix(h, wtxt.len as u64);
       h = fnv1a_mix_bytes(h, wtxt);
     };
@@ -94,17 +93,15 @@ pub {
 
   let call_check_expr_cb = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     want: Option(TypeId),
   ) !{ OomErr, SemaFail } -> HirExprId {
-    return HirExprId { idx: (c.check_expr_cb)(ast, text, ptr_cast(Mut(u8), c), e.idx, want.is_some(), want.unwrap_or(void_t()).idx) };
+    return HirExprId { idx: (c.check_expr_cb)(ast, ptr_cast(Mut(u8), c), e.idx, want.is_some(), want.unwrap_or(void_t()).idx) };
   };
 
   let instantiate_effect_call_core = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     ename: Slice(u8),
     gidx: u32,
@@ -113,14 +110,14 @@ pub {
   ) !{ OomErr, SemaFail } -> Option(u32) {
     let Some(ops) = functor_ops_of(ast, c, gidx) else { return Option(u32)::none() };
     if functor_fn_of(ast, c, gidx).is_none() { return Option(u32)::none() }
-    let s: InstSetup = enter_generic_inst(ast, text, c, gidx, call, sp, InstKind::Effect);
+    let s: InstSetup = enter_generic_inst(ast, c, gidx, call, sp, InstKind::Effect);
     if let Some(cid) = s.cached {
       c.tid_buf.truncate(s.base);
       return Option(u32)::some(cid);
     }
     let has_tp: bool = s.count > 0;
     let eidx: u32 = c.effects.len() as u32;
-    c.effects.push(EffectDefInfo { name: ename, ops: ops, has_tp: has_tp, tp_name: if has_tp { Span::slice(ast.params.get(s.gfe.params.start as u64).name, text) } else { no_name() }, tp_tid: if has_tp { c.tid_buf.get(s.base) } else { void_t() }, def_mod: c.generic_fns.get(gidx as u64).def_mod });
+    c.effects.push(EffectDefInfo { name: ename, ops: ops, has_tp: has_tp, tp_name: if has_tp { src_slice(c, ast.params.get(s.gfe.params.start as u64).name) } else { no_name() }, tp_tid: if has_tp { c.tid_buf.get(s.base) } else { void_t() }, def_mod: c.generic_fns.get(gidx as u64).def_mod });
     if has_tp {
       record_inst(c, InstKind::Effect, gidx, s.base, 1, s.hash, eidx, true);
       c.tid_buf.truncate(s.base);
@@ -130,7 +127,6 @@ pub {
 
   let resolve_effect_instance = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     sp: Span,
@@ -138,11 +134,11 @@ pub {
     let ex: Expr = ast.exprs.get(e.idx as u64);
     if let Call(call) = ex {
       if call.args.len == 0 { return Option(u32)::none() }
-      let Some(se) = effect_sym_of(ast, text, c, call.callee) else { return Option(u32)::none() };
+      let Some(se) = effect_sym_of(ast, c, call.callee) else { return Option(u32)::none() };
       let GenericFn(gidx) = se.kind else { return Option(u32)::none() };
-      return instantiate_effect_call_core(ast, text, c, eff_callee_name(ast, text, call.callee), gidx, call, sp);
+      return instantiate_effect_call_core(ast, c, eff_callee_name(ast, c.src_text.raw, call.callee), gidx, call, sp);
     }
-    if let Some(ent) = effect_sym_of(ast, text, c, e) {
+    if let Some(ent) = effect_sym_of(ast, c, e) {
       if let EffectDef(eidx) = ent.kind { return Option(u32)::some(eidx) }
     }
     return Option(u32)::none()
@@ -150,7 +146,6 @@ pub {
 
   let resolve_effect_list_into = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     eff_r: IdRange,
     out: Mut(Vec(u32)),
@@ -161,14 +156,14 @@ pub {
     for i in 0..(eff_r.len as u64) {
       let eid: ExprId = ast.expr_lists.get((eff_r.start as u64) + i);
       let esp: Span = ast.expr_spans.get(eid.idx as u64);
-      let eo: Option(u32) = resolve_effect_instance(ast, text, c, eid, esp);
+      let eo: Option(u32) = resolve_effect_instance(ast, c, eid, esp);
       if eo.is_some() {
         out.push(eo.unwrap_or(0 as u32))
       } else {
-        let sym_o: Option(SymEntry) = sym_of_expr(ast, text, c, eid);
+        let sym_o: Option(SymEntry) = sym_of_expr(ast, c, eid);
         let sym2: Option(SymEntry) = if sym_o.is_some() { sym_o } else {
           match ast.exprs.get(eid.idx as u64) {
-            Ident(nsp) => lookup_type_sym(c, Span::slice(nsp, text)),
+            Ident(nsp) => lookup_type_sym(c, src_slice(c, nsp)),
             _ => Option(SymEntry)::none(),
           }
         };
@@ -182,7 +177,7 @@ pub {
         } else {
           let ce_id: ExprId = const_init_expr(ast, c, cidx);
           let EffectRow(er) = ast.exprs.get(ce_id.idx as u64) else { fail(SemaErrKind::Unsupported, esp) };
-          resolve_effect_list_into(ast, text, c, er, out, depth + 1, esp)
+          resolve_effect_list_into(ast, c, er, out, depth + 1, esp)
         }
       }
     };
@@ -190,23 +185,21 @@ pub {
 
   let record_fn_effects = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     eff_r: IdRange,
   ) !{ OomErr, SemaFail } {
     let start: u32 = c.fn_effs.len() as u32;
-    resolve_effect_list_into(ast, text, c, eff_r, mut_of(c.fn_effs), 0, no_span());
+    resolve_effect_list_into(ast, c, eff_r, mut_of(c.fn_effs), 0, no_span());
     c.fn_eff_ranges.push(HirRange { start: start, len: (c.fn_effs.len() as u32) - start })
   };
 
   let push_cur_effs = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     eff_r: IdRange,
   ) !{ OomErr, SemaFail } -> u64 {
     let base: u64 = c.cur_effs.len();
-    resolve_effect_list_into(ast, text, c, eff_r, mut_of(c.cur_effs), 0, no_span());
+    resolve_effect_list_into(ast, c, eff_r, mut_of(c.cur_effs), 0, no_span());
     return base
   };
 
@@ -227,7 +220,6 @@ pub {
 
   let flatten_mod_decls = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     r: IdRange,
   ) !{ OomErr, SemaFail } -> u64 {
@@ -239,7 +231,7 @@ pub {
       let fd: FlatDecl = deref(dst).get(cur);
       match ast.decls.get(fd.id as u64) {
         PubBlock(pr) => push_flat_range(ast, dst, pr, true),
-        ComptimeIf(ci) => push_flat_range(ast, dst, if eval_comptime_cond(ast, text, ci.cond, c.target_os) { ci.then_decls } else { ci.else_decls }, fd.is_pub),
+        ComptimeIf(ci) => push_flat_range(ast, dst, if eval_comptime_cond(ast, c.src_text.raw, ci.cond, c.target_os) { ci.then_decls } else { ci.else_decls }, fd.is_pub),
         ComptimeFor(cf) => fail(SemaErrKind::Unsupported, cf.span),
         _ => {},
       };
@@ -250,14 +242,13 @@ pub {
 
   let find_effect_op = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     eidx: u32,
     op_name: Slice(u8),
   ) -> Option(u32) {
     let ed: EffectDefInfo = c.effects.get(eidx as u64);
     for i in 0..(ed.ops.len as u64) {
-      if eq(Span::slice(ast.effect_ops.get((ed.ops.start as u64) + i).name, text), op_name) {
+      if eq(src_slice(c, ast.effect_ops.get((ed.ops.start as u64) + i).name), op_name) {
         return Option(u32)::some(i as u32)
       }
     };
@@ -354,7 +345,6 @@ pub {
 
   let resolve_fn_sig_type = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     fe: FuncExpr,
     sp: Span,
@@ -363,14 +353,14 @@ pub {
     let pbase: u64 = c.tid_buf.len();
     for i in 0..(fe.params.len as u64) {
       let p: Param = ast.params.get((fe.params.start as u64) + i);
-      c.tid_buf.push(resolve_type(ast, text, c, p.ty, p.span))
+      c.tid_buf.push(resolve_type(ast, c, p.ty, p.span))
     };
     let rtid: TypeId = match fe.ret_ty {
-      Some(re) => resolve_type(ast, text, c, re, sp),
+      Some(re) => resolve_type(ast, c, re, sp),
       None => void_t(),
     };
     let ebase: u64 = c.fptr_eff_buf.len();
-    resolve_effect_list_into(ast, text, c, fe.effects, mut_of(c.fptr_eff_buf), 0, sp);
+    resolve_effect_list_into(ast, c, fe.effects, mut_of(c.fptr_eff_buf), 0, sp);
     let elen: u32 = (c.fptr_eff_buf.len() - ebase) as u32;
     return if as_closure {
       intern_closure_type(c, pbase, fe.params.len, rtid, ebase, elen)
@@ -381,16 +371,15 @@ pub {
 
   let callee_type_sym = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     callee: Expr,
     sp: Span,
   ) !{ OomErr, SemaFail } -> Option(SymEntry) {
     return match callee {
-      Ident(nsp) => lookup_type_sym(c, Span::slice(nsp, text)),
-      Path(r) => resolve_path_sym(ast, text, c, r),
-      Field(f) => if let Some(mi) = resolve_module_expr(ast, text, c, f.base, sp) {
-        mod_lookup(c, mi, Span::slice(f.field, text))
+      Ident(nsp) => lookup_type_sym(c, src_slice(c, nsp)),
+      Path(r) => resolve_path_sym(ast, c, r),
+      Field(f) => if let Some(mi) = resolve_module_expr(ast, c, f.base, sp) {
+        mod_lookup(c, mi, src_slice(c, f.field))
       } else {
         Option(SymEntry)::none()
       },
@@ -419,7 +408,6 @@ pub {
 
   let resolve_type = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     sp: Span,
@@ -433,7 +421,7 @@ pub {
       steps = steps + 1;
       match ast.exprs.get(cur.idx as u64) {
         Ident(nsp) => {
-          let nm: Slice(u8) = Span::slice(nsp, text);
+          let nm: Slice(u8) = src_slice(c, nsp);
           let handled: bool = false;
           if let Some(se) = lookup_value_sym(c, nm) {
             let ao_slot: Option(ExprId) = Option(ExprId)::none();
@@ -449,10 +437,10 @@ pub {
           }
         },
         Path(r) => {
-          if let Some(se_p) = resolve_path_sym(ast, text, c, r) {
+          if let Some(se_p) = resolve_path_sym(ast, c, r) {
             follow_alias(ast, c, se_p, mut_of(cur), mut_of(tid), mut_of(done), sp)
           } else {
-            tid = type_from_name(c, Span::slice(span_at(ast, r), text), sp);
+            tid = type_from_name(c, src_slice(c, span_at(ast, r)), sp);
             done = true
           }
         },
@@ -461,11 +449,11 @@ pub {
           done = true
         },
         Field(f) => {
-          let Some(midx) = resolve_module_expr(ast, text, c, f.base, sp) else {
+          let Some(midx) = resolve_module_expr(ast, c, f.base, sp) else {
             wrappers.drop();
             fail_with(SemaErrKind::Unsupported, "UnsupportedType", sp)
           };
-          let Some(mem_e) = mod_lookup(c, midx, Span::slice(f.field, text)) else {
+          let Some(mem_e) = mod_lookup(c, midx, src_slice(c, f.field)) else {
             wrappers.drop();
             return fail(SemaErrKind::UnknownIdent, f.field)
           };
@@ -473,7 +461,7 @@ pub {
         },
         Call(call) => {
           let callee: Expr = ast.exprs.get(call.callee.idx as u64);
-          let cname: Slice(u8) = ident_name(callee, text);
+          let cname: Slice(u8) = ident_name(callee, c.src_text.raw);
           let tag: u8 = wrap_tag(cname);
           let ctor_opt: Option(BuiltinTyCtor) = en::from_name(BuiltinTyCtor, cname);
           let is_closure_ctor: bool = match ctor_opt {
@@ -491,22 +479,22 @@ pub {
               wrappers.drop();
               fail_with(SemaErrKind::Unsupported, "UnsupportedClosureType", sp)
             };
-            tid = resolve_fn_sig_type(ast, text, c, fe_c, sp, true);
+            tid = resolve_fn_sig_type(ast, c, fe_c, sp, true);
             done = true
           } else {
             let is_gen: bool = false;
-            if let Some(ge) = callee_type_sym(ast, text, c, callee, sp) {
+            if let Some(ge) = callee_type_sym(ast, c, callee, sp) {
               if let GenericFn(gi) = ge.kind {
                 is_gen = true;
                 let wl: u64 = call.witnesses.len as u64;
                 if wl > 0 {
                   Scope::push_scope(mut_of(c.type_params));
-                  bind_call_witnesses(ast, text, c, gi, call)
+                  bind_call_witnesses(ast, c, gi, call)
                 };
-                tid = if is_module_ret_fn(ast, text, c, gi) {
-                  module_self_tid(c, instantiate_generic_module(ast, text, c, gi, call, sp), sp)
+                tid = if is_module_ret_fn(ast, c, gi) {
+                  module_self_tid(c, instantiate_generic_module(ast, c, gi, call, sp), sp)
                 } else {
-                  instantiate_generic_type(ast, text, c, gi, call, sp)
+                  instantiate_generic_type(ast, c, gi, call, sp)
                 };
                 if wl > 0 { Scope::pop_scope(mut_of(c.type_params)) };
                 done = true
@@ -517,11 +505,11 @@ pub {
               if let Some(bc) = ctor_opt {
                 match bc {
                   Array | Simd => if call.args.len == 2 {
-                    let elem_tid: TypeId = resolve_type(ast, text, c, ast.expr_lists.get(call.args.start as u64), sp);
+                    let elem_tid: TypeId = resolve_type(ast, c, ast.expr_lists.get(call.args.start as u64), sp);
                     let n_e: ExprId = ast.expr_lists.get((call.args.start as u64) + 1);
                     let n_val: u64 = match ast.exprs.get(n_e.idx as u64) {
                       Lit(lk) => match lk {
-                        Int => parse_i64(Span::slice(ast.expr_spans.get(n_e.idx as u64), text)).unwrap_or(0) as u64,
+                        Int => parse_i64(src_slice(c, ast.expr_spans.get(n_e.idx as u64))).unwrap_or(0) as u64,
                         _ => 0,
                       },
                       _ => 0,
@@ -544,7 +532,7 @@ pub {
                       MutSlice => true,
                       _ => false,
                     };
-                    tid = slice_ty_of(c, resolve_type(ast, text, c, ast.expr_lists.get(call.args.start as u64), sp), is_m);
+                    tid = slice_ty_of(c, resolve_type(ast, c, ast.expr_lists.get(call.args.start as u64), sp), is_m);
                     done = true;
                     handled_ctor = true;
                   },
@@ -558,7 +546,7 @@ pub {
                     wrappers.drop();
                     return fail(SemaErrKind::Unsupported, sp)
                   };
-                  let Some(ent) = lookup_value_sym(c, Span::slice(an, text)) else {
+                  let Some(ent) = lookup_value_sym(c, src_slice(c, an)) else {
                     wrappers.drop();
                     return fail(SemaErrKind::UnknownIdent, sp)
                   };
@@ -581,13 +569,13 @@ pub {
           }
         },
         Func(fe) => {
-          tid = resolve_fn_sig_type(ast, text, c, fe, sp, false);
+          tid = resolve_fn_sig_type(ast, c, fe, sp, false);
           done = true
         },
         Tuple(er) => {
           let tbase: u64 = c.tid_buf.len();
           for ti in 0..(er.len as u64) {
-            c.tid_buf.push(resolve_type(ast, text, c, ast.expr_lists.get((er.start as u64) + ti), sp))
+            c.tid_buf.push(resolve_type(ast, c, ast.expr_lists.get((er.start as u64) + ti), sp))
           };
           tid = intern_tuple_type(c, tbase, er.len);
           c.tid_buf.truncate(tbase);
@@ -611,7 +599,6 @@ pub {
 
   let layout_struct = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     idx: u32,
     se: StructExpr,
@@ -621,8 +608,8 @@ pub {
     let tids: TypeIdVec::Self = TypeIdVec::new();
     for i in 0..n {
       let fdef: FieldDef = ast.fields.get((se.fields.start as u64) + i);
-      let tid: TypeId = resolve_type(ast, text, c, fdef.ty, fdef.span);
-      ensure_type_laid_out(ast, text, c, tid);
+      let tid: TypeId = resolve_type(ast, c, fdef.ty, fdef.span);
+      ensure_type_laid_out(ast, c, tid);
       TypeIdVec::push(mut_of(tids), tid)
     };
     let start: u32 = c.hir.fields.len() as u32;
@@ -635,7 +622,7 @@ pub {
       if fa > max_align { max_align = fa }
       off = align_up(off as u64, fa as u64) as u32;
       let abs_fi: u32 = c.hir.fields.len() as u32;
-      HirModule::add_field(mut_of(c.hir), FieldInfo { name: Span::slice(fdef2.name, text), ty: ftid, offset: off });
+      HirModule::add_field(mut_of(c.hir), FieldInfo { name: src_slice(c, fdef2.name), ty: ftid, offset: off });
       if let Some(dv) = fdef2.default_val {
         c.field_defaults.push(FieldDefault { abs_field_idx: abs_fi, expr_idx: dv.idx, mod_idx: c.cur_mod })
       }
@@ -676,13 +663,12 @@ pub {
 
   let predeclare_item = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     fd: FlatDecl,
     midx: u32,
   ) !{ OomErr, SemaFail } {
     let Let(ld) = ast.decls.get(fd.id as u64) else { return };
-    let name: Slice(u8) = Span::slice(ld.name, text);
+    let name: Slice(u8) = src_slice(c, ld.name);
     let self_tid: Option(TypeId) = Option(TypeId)::none();
     match ast.exprs.get(ld.init.idx as u64) {
       Struct(_) => {
@@ -710,7 +696,7 @@ pub {
         c.modules.push(ModuleDefInfo { name: name, self_tid: Option(TypeId)::none(), parent_mod: Option(u32)::some(midx) });
         mod_define(c, midx, name, SymKind::ModuleDef { sub_midx })
       },
-      Func(fe) => if has_type_param(ast, text, fe) {
+      Func(fe) => if has_type_param(ast, c.src_text.raw, fe) {
         let gidx: u32 = c.generic_fns.len() as u32;
         c.generic_fns.push(GenericFnDef { decl_id: fd.id, is_pub: fd.is_pub or ld.is_pub, def_mod: midx });
         mod_define(c, midx, name, SymKind::GenericFn { gidx })
@@ -727,7 +713,6 @@ pub {
 
   let variant_tag = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     vd: VariantDef,
     prev: u64,
@@ -751,13 +736,12 @@ pub {
       _ => true,
     };
     if is_bad_lit { return fail(SemaErrKind::TypeMismatch, vd.span) }
-    let Some(v) = parse_i64(Span::slice(ast.expr_spans.get(sub.idx as u64), text)) else { return fail(SemaErrKind::TypeMismatch, vd.span) };
+    let Some(v) = parse_i64(src_slice(c, ast.expr_spans.get(sub.idx as u64))) else { return fail(SemaErrKind::TypeMismatch, vd.span) };
     return if neg { (0 - v) as u64 } else { v as u64 }
   };
 
   let ensure_type_laid_out = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     tid: TypeId,
   ) !{ OomErr, SemaFail } {
@@ -769,7 +753,7 @@ pub {
           if sei.expr.idx != 0 {
             if let Struct(se) = ast.exprs.get(sei.expr.idx as u64) {
               c.cur_mod = sei.mod_idx;
-              layout_struct(ast, text, c, sidx, se)
+              layout_struct(ast, c, sidx, se)
             }
           }
         }
@@ -780,7 +764,7 @@ pub {
           if eei.expr.idx != 0 {
             if let Enum(ee) = ast.exprs.get(eei.expr.idx as u64) {
               c.cur_mod = eei.mod_idx;
-              layout_enum(ast, text, c, eidx, ee)
+              layout_enum(ast, c, eidx, ee)
             }
           }
         }
@@ -792,7 +776,6 @@ pub {
 
   let layout_enum = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     idx: u32,
     ee: EnumExpr,
@@ -808,16 +791,16 @@ pub {
       let pty: TypeId = void_t();
       let has_payload: bool = false;
       if let Some(pe) = vd.payload {
-        pty = resolve_type(ast, text, c, pe, vd.span);
-        ensure_type_laid_out(ast, text, c, pty);
+        pty = resolve_type(ast, c, pe, vd.span);
+        ensure_type_laid_out(ast, c, pty);
         has_payload = true;
         if type_size(c, pty) > max_p_size { max_p_size = type_size(c, pty) }
         if type_align(c, pty) > max_p_align { max_p_align = type_align(c, pty) }
         tagged = true
       }
-      let tv: u64 = variant_tag(ast, text, c, vd, next_tag);
+      let tv: u64 = variant_tag(ast, c, vd, next_tag);
       next_tag = tv + 1;
-      HirModule::add_variant(mut_of(c.hir), VariantInfo { name: Span::slice(vd.name, text), payload_ty: pty, has_payload: has_payload, tag_val: tv })
+      HirModule::add_variant(mut_of(c.hir), VariantInfo { name: src_slice(c, vd.name), payload_ty: pty, has_payload: has_payload, tag_val: tv })
     };
     let is_nopt: bool = false;
     if ee.variants.len == 2 {
@@ -866,42 +849,39 @@ pub {
 
   let try_bind_assoc_witness = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     wp: WitnessParam,
   ) !{ OomErr, SemaFail } -> bool {
     let Path(pr) = ast.exprs.get(wp.sig_expr.idx as u64) else { return false };
     if pr.len < 2 { return false }
-    if sig_index_of_expr(ast, text, c, wp.sig_expr).is_some() { return false }
-    let Some(pe) = resolve_path_sym(ast, text, c, pr) else { return false };
+    if sig_index_of_expr(ast, c, wp.sig_expr).is_some() { return false }
+    let Some(pe) = resolve_path_sym(ast, c, pr) else { return false };
     let is_ty: bool = match pe.kind {
       BuiltinTy(_) | StructDef(_) | EnumDef(_) | ConstVal(_) => true,
       _ => false,
     };
     if is_ty == false { return false }
-    let atid: TypeId = resolve_type(ast, text, c, wp.sig_expr, wp.span);
-    Scope::define(mut_of(c.type_params), Span::slice(wp.name, text), SymKind::BuiltinTy { atid }, wp.span);
+    let atid: TypeId = resolve_type(ast, c, wp.sig_expr, wp.span);
+    Scope::define(mut_of(c.type_params), src_slice(c, wp.name), SymKind::BuiltinTy { atid }, wp.span);
     return true
   };
 
   let check_witness_sig = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     mi: u32,
     wp: WitnessParam,
     note: Slice(u8),
   ) !{ OomErr, SemaFail } {
-    let Some(wsi) = sig_index_of_expr(ast, text, c, wp.sig_expr) else { return };
+    let Some(wsi) = sig_index_of_expr(ast, c, wp.sig_expr) else { return };
     let sig: SigDefInfo = c.sigs.get(wsi as u64);
-    if module_matches_sig(ast, text, c, mi, sig, Option(TypeId)::none()) { return }
-    let _ex: bool = check_module_sig(ast, text, c, mi, sig, Option(TypeId)::none(), true);
+    if module_matches_sig(ast, c, mi, sig, Option(TypeId)::none()) { return }
+    let _ex: bool = check_module_sig(ast, c, mi, sig, Option(TypeId)::none(), true);
     fail_with(SemaErrKind::TypeMismatch, note, wp.span)
   };
 
   let pick_witness = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     wp: WitnessParam,
     dm: u32,
@@ -911,17 +891,17 @@ pub {
     if let Some(de) = wp.default_expr {
       let saved_cm: u32 = c.cur_mod;
       c.cur_mod = dm;
-      let found: Option(u32) = resolve_module_expr(ast, text, c, de, wp.span);
+      let found: Option(u32) = resolve_module_expr(ast, c, de, wp.span);
       c.cur_mod = saved_cm;
-      if let Some(mi) = found { check_witness_sig(ast, text, c, mi, wp, "DefaultWitnessSigMismatch") }
+      if let Some(mi) = found { check_witness_sig(ast, c, mi, wp, "DefaultWitnessSigMismatch") }
       return found
     }
-    if let Some(etid) = witness_target_tid(ast, text, c, wp.sig_expr, wp.span) {
-      return find_witness(ast, text, c, wp.sig_expr, Option(TypeId)::some(strip_refs(c, etid)), ambig)
+    if let Some(etid) = witness_target_tid(ast, c, wp.sig_expr, wp.span) {
+      return find_witness(ast, c, wp.sig_expr, Option(TypeId)::some(strip_refs(c, etid)), ambig)
     }
     let i: u64 = 0;
     while i < cands.len() {
-      let found: Option(u32) = find_witness(ast, text, c, wp.sig_expr, cands.get(i), ambig);
+      let found: Option(u32) = find_witness(ast, c, wp.sig_expr, cands.get(i), ambig);
       if found.is_some() or deref(ambig) { return found }
       i = i + 1
     };
@@ -931,7 +911,6 @@ pub {
   // 绑定 witness 形参：类型别名、关联类型、已绑定的显式 witness，或自动选出的 witness
   let bind_witness_param = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     wp: WitnessParam,
     dm: u32,
@@ -939,13 +918,13 @@ pub {
     strict: bool,
     bound: Mut(Vec(u32)),
   ) !{ OomErr, SemaFail } {
-    let wname: Slice(u8) = Span::slice(wp.name, text);
+    let wname: Slice(u8) = src_slice(c, wp.name);
     let is_type_let: bool = match wp.kind {
       TypeLet => true,
       _ => false,
     };
     if is_type_let {
-      Scope::define(mut_of(c.type_params), wname, SymKind::BuiltinTy(resolve_type(ast, text, c, wp.sig_expr, wp.span)), wp.span);
+      Scope::define(mut_of(c.type_params), wname, SymKind::BuiltinTy(resolve_type(ast, c, wp.sig_expr, wp.span)), wp.span);
       return
     }
     let is_unnamed: bool = match wp.kind {
@@ -953,11 +932,11 @@ pub {
       _ => false,
     };
     if is_unnamed == false {
-      if is_type_param_expr(ast, text, wp.sig_expr) { return }
-      if try_bind_assoc_witness(ast, text, c, wp) { return }
+      if is_type_param_expr(ast, c.src_text.raw, wp.sig_expr) { return }
+      if try_bind_assoc_witness(ast, c, wp) { return }
       if let Some(we) = Scope::lookup(ref_of(c.type_params), wname) {
         if let ModuleDef(wmi) = we.kind {
-          check_witness_sig(ast, text, c, wmi, wp, "WitnessSigMismatch");
+          check_witness_sig(ast, c, wmi, wp, "WitnessSigMismatch");
           bound.push(wmi)
         }
         return
@@ -965,7 +944,7 @@ pub {
     }
     let av: bool = false;
     let ambig: Mut(bool) = mut_of(av);
-    let pick: Option(u32) = pick_witness(ast, text, c, wp, dm, cands, ambig);
+    let pick: Option(u32) = pick_witness(ast, c, wp, dm, cands, ambig);
     if deref(ambig) { fail_with(SemaErrKind::AmbiguousWitness, "AmbiguousWitness", wp.span) }
     if let Some(mi) = pick {
       if is_unnamed == false {
@@ -980,7 +959,6 @@ pub {
 
   let bind_call_witnesses = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gidx: u32,
     call: CallExpr,
@@ -995,8 +973,8 @@ pub {
     for zi in 0..zl {
       let wp: WitnessParam = ast.witnesses.get((gfe.witnesses.start as u64) + zi);
       let wfi: FieldInit = ast.inits.get((call.witnesses.start as u64) + zi);
-      let bname: Slice(u8) = if wfi.name.end > wfi.name.start { Span::slice(wfi.name, text) } else { Span::slice(wp.name, text) };
-      if let Some(mi) = resolve_module_expr(ast, text, c, wfi.val, wfi.span) {
+      let bname: Slice(u8) = if wfi.name.end > wfi.name.start { src_slice(c, wfi.name) } else { src_slice(c, wp.name) };
+      if let Some(mi) = resolve_module_expr(ast, c, wfi.val, wfi.span) {
         Scope::define(mut_of(c.type_params), bname, SymKind::ModuleDef { mi: mi }, wfi.span)
       }
     };
@@ -1004,7 +982,6 @@ pub {
 
   let bind_type_params_and_witnesses = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gf: GenericFnDef,
     gfe: FuncExpr,
@@ -1016,17 +993,17 @@ pub {
       let p: Param = ast.params.get((gfe.params.start as u64) + bi);
       let btid: TypeId = c.tid_buf.get(tbase + bi);
       let is_mod_b: bool = match ast.exprs.get(p.ty.idx as u64) {
-        Ident(psp) => eq(Span::slice(psp, text), "Module"),
+        Ident(psp) => eq(src_slice(c, psp), "Module"),
         _ => false,
       };
-      Scope::define(mut_of(c.type_params), Span::slice(p.name, text), if is_mod_b { SymKind::ModuleDef(btid.idx) } else { SymKind::BuiltinTy(btid) }, p.span)
+      Scope::define(mut_of(c.type_params), src_slice(c, p.name), if is_mod_b { SymKind::ModuleDef(btid.idx) } else { SymKind::BuiltinTy(btid) }, p.span)
     };
     let ambase: u64 = c.active_mods.len();
     let cands: Vec(Option(TypeId)) = Vec(Option(TypeId))::new();
     cands.push(if tcount > 0 { Option(TypeId)::some(c.tid_buf.get(tbase)) } else { Option(TypeId)::none() });
     let bound: Vec(u32) = Vec(u32)::new();
     for wi in (0 as u64)..(gfe.witnesses.len as u64) {
-      bind_witness_param(ast, text, c, ast.witnesses.get((gfe.witnesses.start as u64) + wi), gf.def_mod, ref_of(cands), false, mut_of(bound))
+      bind_witness_param(ast, c, ast.witnesses.get((gfe.witnesses.start as u64) + wi), gf.def_mod, ref_of(cands), false, mut_of(bound))
     };
     cands.drop();
     bound.drop();
@@ -1035,19 +1012,18 @@ pub {
 
   let instantiate_generic_type = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gidx: u32,
     call: CallExpr,
     sp: Span,
   ) !{ OomErr, SemaFail } -> TypeId {
-    let s: InstSetup = enter_generic_inst(ast, text, c, gidx, call, sp, InstKind::Type);
+    let s: InstSetup = enter_generic_inst(ast, c, gidx, call, sp, InstKind::Type);
     if let Some(cid) = s.cached {
       c.tid_buf.truncate(s.base);
       return TypeId { idx: cid };
     }
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
-    let wcount: u64 = bind_type_params_and_witnesses(ast, text, c, gf, s.gfe, s.base, s.count);
+    let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.gfe, s.base, s.count);
     let ret_ok: bool = false;
     let rex: ExprId = extract_returned_expr(ast, s.gfe.body, mut_of(ret_ok));
     if ret_ok == false {
@@ -1055,21 +1031,21 @@ pub {
       c.tid_buf.truncate(s.base);
       fail_with(SemaErrKind::Unsupported, "GenTyNoRet", sp)
     }
-    let name: Slice(u8) = Span::slice(s.gld.name, text);
+    let name: Slice(u8) = src_slice(c, s.gld.name);
     let res: TypeId = match ast.exprs.get(rex.idx as u64) {
       Struct(se) => {
         let (sidx, tid) = new_struct_slot(c, name, ExprId { idx: 0 }, 0 as u32);
         record_inst(c, InstKind::Type, gidx, s.base, s.count, s.hash, tid.idx, true);
-        layout_struct(ast, text, c, sidx, se);
+        layout_struct(ast, c, sidx, se);
         tid
       },
       Enum(ee) => {
         let (eidx, tid) = new_enum_slot(c, name, ExprId { idx: 0 }, 0 as u32);
         record_inst(c, InstKind::Type, gidx, s.base, s.count, s.hash, tid.idx, true);
-        layout_enum(ast, text, c, eidx, ee);
+        layout_enum(ast, c, eidx, ee);
         tid
       },
-      _ => resolve_type(ast, text, c, rex, sp),
+      _ => resolve_type(ast, c, rex, sp),
     };
     pop_type_params_and_witnesses(c, wcount);
     c.tid_buf.truncate(s.base);
@@ -1097,7 +1073,6 @@ pub {
 
   let emit_hir_fn = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     name: Slice(u8),
     params: IdRange,
@@ -1110,7 +1085,7 @@ pub {
     midx: u32,
   ) !{ OomErr, SemaFail } -> HirFnId {
     let ret: TypeId = match ret_opt {
-      Some(re) => resolve_type(ast, text, c, re, sp),
+      Some(re) => resolve_type(ast, c, re, sp),
       None => void_t(),
     };
     c.cur_mod = midx;
@@ -1119,22 +1094,21 @@ pub {
     for pi in (0 as u64)..(params.len as u64) {
       c.cur_mod = midx;
       let p: Param = ast.params.get((params.start as u64) + pi);
-      c.tid_buf.push(resolve_type(ast, text, c, p.ty, p.span))
+      c.tid_buf.push(resolve_type(ast, c, p.ty, p.span))
     };
     let pstart: u32 = c.hir.params.len() as u32;
     for pi2 in (0 as u64)..(params.len as u64) {
       let p2: Param = ast.params.get((params.start as u64) + pi2);
-      HirModule::add_param(mut_of(c.hir), HirParam { name: Span::slice(p2.name, text), ty: c.tid_buf.get(tbase + pi2), local: HirLocalId { idx: 0 }, noalias: p2.noalias })
+      HirModule::add_param(mut_of(c.hir), HirParam { name: src_slice(c, p2.name), ty: c.tid_buf.get(tbase + pi2), local: HirLocalId { idx: 0 }, noalias: p2.noalias })
     };
     c.tid_buf.truncate(tbase);
     let fid: HirFnId = HirModule::add_fn(mut_of(c.hir), HirFn { name: name, is_pub: is_pub, is_extern: is_extern, is_gen_inst: false, link_name: link_name, params: HirRange { start: pstart, len: (c.hir.params.len() as u32) - pstart }, locals: HirRange { start: 0, len: 0 }, ret_ty: ret, body: HirExprId { idx: 0 }, span: sp });
-    record_fn_effects(ast, text, c, effects);
+    record_fn_effects(ast, c, effects);
     return fid
   };
 
   let declare_fn_core = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     midx: u32,
     fd: FlatDecl,
@@ -1144,38 +1118,37 @@ pub {
     link_name: Slice(u8),
   ) !{ OomErr, SemaFail } -> Option(HirFnId) {
     let sp: Span = ast.decl_spans.get(fd.id as u64);
-    if has_type_param(ast, text, fe) { return Option(HirFnId)::none() }
+    if has_type_param(ast, c.src_text.raw, fe) { return Option(HirFnId)::none() }
     let has_wit: bool = (fe.witnesses.len as u64) > 0;
     if has_wit {
       Scope::push_scope(mut_of(c.type_params));
       for wi in (0 as u64)..(fe.witnesses.len as u64) {
         let wp: WitnessParam = ast.witnesses.get((fe.witnesses.start as u64) + wi);
         if let Some(dm) = wp.default_expr {
-          if let Some(mi) = resolve_module_expr(ast, text, c, dm, wp.span) {
-            Scope::define(mut_of(c.type_params), Span::slice(wp.name, text), SymKind::ModuleDef { mi }, wp.span)
+          if let Some(mi) = resolve_module_expr(ast, c, dm, wp.span) {
+            Scope::define(mut_of(c.type_params), src_slice(c, wp.name), SymKind::ModuleDef { mi }, wp.span)
           }
         }
       }
     }
-    let fid: HirFnId = emit_hir_fn(ast, text, c, Span::slice(ld.name, text), fe.params, fe.ret_ty, fe.effects, is_pub, false, link_name, sp, midx);
+    let fid: HirFnId = emit_hir_fn(ast, c, src_slice(c, ld.name), fe.params, fe.ret_ty, fe.effects, is_pub, false, link_name, sp, midx);
     if has_wit { Scope::pop_scope(mut_of(c.type_params)) }
     return Option(HirFnId)::some(fid)
   };
 
   let declare_context_common = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     cd: ContextDecl,
     midx: u32,
     sp: Span,
   ) !{ OomErr, SemaFail } {
-    let cname: Slice(u8) = Span::slice(cd.name, text);
-    let ty: TypeId = resolve_type(ast, text, c, cd.ty, sp);
+    let cname: Slice(u8) = src_slice(c, cd.name);
+    let ty: TypeId = resolve_type(ast, c, cd.ty, sp);
     let saved_locals: Scope = Scope::swap(mut_of(c.locals), Scope::new());
     let saved_ret: TypeId = c.cur_ret;
     c.cur_ret = ty;
-    let def_h: HirExprId = call_check_expr_cb(ast, text, c, cd.default_expr, Option(TypeId)::some(ty));
+    let def_h: HirExprId = call_check_expr_cb(ast, c, cd.default_expr, Option(TypeId)::some(ty));
     c.cur_ret = saved_ret;
     let spent: Scope = Scope::swap(mut_of(c.locals), reloc(saved_locals));
     Scope::deinit(mut_of(spent));
@@ -1192,13 +1165,12 @@ pub {
 
   let bind_fn_contexts = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     cr: IdRange,
   ) !{ OomErr, SemaFail } {
     for i in 0..(cr.len as u64) {
       let cb: ContextBind = ast.ctx_binds.get((cr.start as u64) + i);
-      let cname: Slice(u8) = Span::slice(cb.name, text);
+      let cname: Slice(u8) = src_slice(c, cb.name);
       let Some(ent) = lookup_value_sym(c, cname) else { return fail(SemaErrKind::UnknownIdent, cb.span) };
       let ContextDef(cidx) = ent.kind else { return fail(SemaErrKind::TypeMismatch, cb.span) };
       Scope::define(mut_of(c.locals), cname, SymKind::ContextDef { cidx }, cb.span)
@@ -1207,15 +1179,14 @@ pub {
 
   let declare_extern_common = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     fd: FlatDecl,
     ed: ExternDecl,
     midx: u32,
   ) !{ OomErr, SemaFail } {
-    let name: Slice(u8) = Span::slice(ed.name, text);
+    let name: Slice(u8) = src_slice(c, ed.name);
     if ed.abi.end > ed.abi.start {
-      let abi: Slice(u8) = Span::slice(ed.abi, text);
+      let abi: Slice(u8) = src_slice(c, ed.abi);
       let Some(ak) = en::from_name(ExternAbi, abi) ?{ M: en::IgnoreCase } else {
         return fail(SemaErrKind::Unsupported, ast.decl_spans.get(fd.id as u64));
       };
@@ -1224,15 +1195,14 @@ pub {
         C => {},
       };
     }
-    if ed.lib.end > ed.lib.start { HirModule::add_link_lib(mut_of(c.hir), Span::slice(ed.lib, text)) }
-    let fid: HirFnId = emit_hir_fn(ast, text, c, name, ed.params, ed.ret, ed.effects, fd.is_pub or ed.is_pub, true, Span::slice(ed.link, text), ast.decl_spans.get(fd.id as u64), c.cur_mod);
+    if ed.lib.end > ed.lib.start { HirModule::add_link_lib(mut_of(c.hir), src_slice(c, ed.lib)) }
+    let fid: HirFnId = emit_hir_fn(ast, c, name, ed.params, ed.ret, ed.effects, fd.is_pub or ed.is_pub, true, src_slice(c, ed.link), ast.decl_spans.get(fd.id as u64), c.cur_mod);
     c.fn_metas.push(FnMeta { decl_id: fd.id, mod_idx: midx, inst_idx: -1, checked: true });
     mod_define(c, midx, name, SymKind::Func { fid })
   };
 
   let try_instantiate_effect_call = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     name: Slice(u8),
     e: ExprId,
@@ -1240,27 +1210,26 @@ pub {
     midx: u32,
   ) !{ OomErr, SemaFail } -> bool {
     let Call(call) = ast.exprs.get(e.idx as u64) else { return false };
-    let Some(ent) = effect_sym_of(ast, text, c, call.callee) else { return false };
+    let Some(ent) = effect_sym_of(ast, c, call.callee) else { return false };
     let GenericFn(gidx) = ent.kind else { return false };
-    let Some(eidx) = instantiate_effect_call_core(ast, text, c, name, gidx, call, sp) else { return false };
+    let Some(eidx) = instantiate_effect_call_core(ast, c, name, gidx, call, sp) else { return false };
     if mod_lookup(c, midx, name).is_none() { mod_define(c, midx, name, SymKind::EffectDef { eidx }) }
     return true
   };
 
   let declare_mod_const = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     midx: u32,
     fd: FlatDecl,
     ld: LetDecl,
   ) !{ OomErr, SemaFail } {
-    let cname: Slice(u8) = Span::slice(ld.name, text);
+    let cname: Slice(u8) = src_slice(c, ld.name);
     if mod_lookup(c, midx, cname).is_some() { return }
     let estart: u32 = c.const_effs.len() as u32;
     let has_e: bool = false;
     if let EffectRow(er) = ast.exprs.get(ld.init.idx as u64) {
-      resolve_effect_list_into(ast, text, c, er, mut_of(c.const_effs), 0, ast.decl_spans.get(fd.id as u64));
+      resolve_effect_list_into(ast, c, er, mut_of(c.const_effs), 0, ast.decl_spans.get(fd.id as u64));
       has_e = true
     }
     c.consts.push(ConstDecl { decl_id: fd.id, is_pub: fd.is_pub or ld.is_pub, evaluated: false, is_global: false, has_effs: has_e, eff_start: estart, eff_len: (c.const_effs.len() as u32) - estart, ty: void_t(), val: 0, mod_idx: midx });
@@ -1269,13 +1238,12 @@ pub {
 
   let bind_mod_self_alias = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     midx: u32,
     init_id: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } {
-    let atid: TypeId = resolve_type(ast, text, c, init_id, sp);
+    let atid: TypeId = resolve_type(ast, c, init_id, sp);
     mod_define(c, midx, "Self", SymKind::BuiltinTy(atid));
     let mslot: Mut(ModuleDefInfo) = c.modules.get_mut(midx as u64);
     mslot.self_tid = Option(TypeId)::some(atid)
@@ -1283,34 +1251,33 @@ pub {
 
   let populate_let_decl = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     fd2: FlatDecl,
     ld2: LetDecl,
     midx: u32,
   ) !{ OomErr, SemaFail } {
-    let mname2: Slice(u8) = Span::slice(ld2.name, text);
+    let mname2: Slice(u8) = src_slice(c, ld2.name);
     let msp2: Span = ast.decl_spans.get(fd2.id as u64);
     let no_ty: bool = ld2.ty.is_none();
     let is_self: bool = (midx > (0 as u32)) and eq(mname2, "Self");
     match ast.exprs.get(ld2.init.idx as u64) {
       Struct(se) => if let Some(se_ent) = mod_lookup(c, midx, mname2) {
-        if let StructDef(sidx) = se_ent.kind { layout_struct(ast, text, c, sidx, se) }
+        if let StructDef(sidx) = se_ent.kind { layout_struct(ast, c, sidx, se) }
       },
       Enum(ee) => if let Some(ee_ent) = mod_lookup(c, midx, mname2) {
-        if let EnumDef(eidx) = ee_ent.kind { layout_enum(ast, text, c, eidx, ee) }
+        if let EnumDef(eidx) = ee_ent.kind { layout_enum(ast, c, eidx, ee) }
       },
       Ident(isp) => {
         if is_self {
-          bind_mod_self_alias(ast, text, c, midx, ld2.init, msp2);
+          bind_mod_self_alias(ast, c, midx, ld2.init, msp2);
           return
         }
-        if let Some(mi) = resolve_module_expr(ast, text, c, ld2.init, msp2) {
+        if let Some(mi) = resolve_module_expr(ast, c, ld2.init, msp2) {
           mod_define(c, midx, mname2, SymKind::ModuleDef(mi));
           return
         }
         if no_ty == false { return }
-        if let Some(me) = mod_lookup(c, midx, Span::slice(isp, text)) {
+        if let Some(me) = mod_lookup(c, midx, src_slice(c, isp)) {
           let is_type_kind: bool = match me.kind {
             StructDef(_) | EnumDef(_) | BuiltinTy(_) => true,
             _ => false,
@@ -1320,23 +1287,23 @@ pub {
       },
       Field(fld2) => {
         if is_self or (no_ty == false) { return }
-        if let Some(bm_f) = resolve_module_expr(ast, text, c, fld2.base, msp2) {
-          if let Some(fme) = mod_lookup(c, bm_f, Span::slice(fld2.field, text)) {
+        if let Some(bm_f) = resolve_module_expr(ast, c, fld2.base, msp2) {
+          if let Some(fme) = mod_lookup(c, bm_f, src_slice(c, fld2.field)) {
             mod_define(c, midx, mname2, fme.kind)
           }
         }
       },
       Path(pr2) => {
         if is_self {
-          bind_mod_self_alias(ast, text, c, midx, ld2.init, msp2);
+          bind_mod_self_alias(ast, c, midx, ld2.init, msp2);
           return
         }
         if no_ty == false { return }
-        if let Some(mi_p) = resolve_module_expr(ast, text, c, ld2.init, msp2) {
+        if let Some(mi_p) = resolve_module_expr(ast, c, ld2.init, msp2) {
           mod_define(c, midx, mname2, SymKind::ModuleDef(mi_p));
           return
         }
-        if let Some(pe_p) = resolve_path_sym(ast, text, c, pr2) {
+        if let Some(pe_p) = resolve_path_sym(ast, c, pr2) {
           let is_type_kind: bool = match pe_p.kind {
             StructDef(_) | EnumDef(_) | SigDef(_) | EffectDef(_) | BuiltinTy(_) | ModuleDef(_) => true,
             _ => false,
@@ -1346,21 +1313,21 @@ pub {
       },
       ModuleLit(sub_mr) => {
         if let Some(me_sub) = mod_lookup(c, midx, mname2) {
-          if let ModuleDef(sub_midx) = me_sub.kind { populate_module(ast, text, c, sub_midx, sub_mr, -1) }
+          if let ModuleDef(sub_midx) = me_sub.kind { populate_module(ast, c, sub_midx, sub_mr, -1) }
         }
       },
       Call(_) => {
         if is_self {
-          bind_mod_self_alias(ast, text, c, midx, ld2.init, msp2);
+          bind_mod_self_alias(ast, c, midx, ld2.init, msp2);
           return
         }
         if no_ty == false { return }
-        let mopt_c: Option(u32) = resolve_module_expr(ast, text, c, ld2.init, msp2);
+        let mopt_c: Option(u32) = resolve_module_expr(ast, c, ld2.init, msp2);
         c.cur_mod = midx;
         if let Some(mi2) = mopt_c { mod_define(c, midx, mname2, SymKind::ModuleDef(mi2)) }
-        else if try_instantiate_effect_call(ast, text, c, mname2, ld2.init, msp2, midx) { }
-        else if is_type_expr_at(ast, text, c, ld2.init, 0) {
-          mod_define(c, midx, mname2, SymKind::BuiltinTy(resolve_type(ast, text, c, ld2.init, msp2)))!
+        else if try_instantiate_effect_call(ast, c, mname2, ld2.init, msp2, midx) { }
+        else if is_type_expr_at(ast, c, ld2.init, 0) {
+          mod_define(c, midx, mname2, SymKind::BuiltinTy(resolve_type(ast, c, ld2.init, msp2)))!
         }
       },
       _ => {},
@@ -1369,13 +1336,12 @@ pub {
 
   let populate_use = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     u2: UseDecl,
     midx: u32,
   ) !{ OomErr, SemaFail } {
     let tsp: Span = ast.expr_spans.get(u2.target.idx as u64);
-    let Some(mi3) = resolve_module_expr(ast, text, c, u2.target, tsp) else {
+    let Some(mi3) = resolve_module_expr(ast, c, u2.target, tsp) else {
       if midx == (0 as u32) { fail(SemaErrKind::UnknownIdent, tsp) }
       return
     };
@@ -1385,7 +1351,7 @@ pub {
     }
     for nj2 in (0 as u64)..(u2.names.len as u64) {
       let nsp2: Span = ast.path_segs.get((u2.names.start as u64) + nj2);
-      let mem_name2: Slice(u8) = Span::slice(nsp2, text);
+      let mem_name2: Slice(u8) = src_slice(c, nsp2);
       if let Some(me2) = mod_lookup(c, mi3, mem_name2) {
         if mod_lookup(c, midx, mem_name2).is_none() { mod_define(c, midx, mem_name2, me2.kind)! }
       } else if midx == (0 as u32) {
@@ -1396,7 +1362,6 @@ pub {
 
   let register_auto_drop = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     midx: u32,
   ) !{ OomErr, SemaFail } {
@@ -1408,7 +1373,6 @@ pub {
 
   let populate_module = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     midx: u32,
     r: IdRange,
@@ -1416,15 +1380,15 @@ pub {
   ) !{ OomErr, SemaFail } {
     let saved_cm: u32 = c.cur_mod;
     c.cur_mod = midx;
-    let base: u64 = flatten_mod_decls(ast, text, c, r);
+    let base: u64 = flatten_mod_decls(ast, c, r);
     let end: u64 = c.decl_buf.len();
-    for i in base..end { predeclare_item(ast, text, c, c.decl_buf.get(i), midx) };
+    for i in base..end { predeclare_item(ast, c, c.decl_buf.get(i), midx) };
     for j in base..end {
       c.cur_mod = midx;
       let fd2: FlatDecl = c.decl_buf.get(j);
       match ast.decls.get(fd2.id as u64) {
-        Let(ld2) => populate_let_decl(ast, text, c, fd2, ld2, midx),
-        Use(u2) => populate_use(ast, text, c, u2, midx),
+        Let(ld2) => populate_let_decl(ast, c, fd2, ld2, midx),
+        Use(u2) => populate_use(ast, c, u2, midx),
         _ => {},
       };
     };
@@ -1435,39 +1399,37 @@ pub {
         Let(ld3) => if let Func(fe) = ast.exprs.get(ld3.init.idx as u64) {
           let link_nm: Slice(u8) = if midx == (0 as u32) { "__top__" } else { "" };
           let is_p: bool = if midx == (0 as u32) { fd3.is_pub or ld3.is_pub } else { false };
-          if let Some(fid) = declare_fn_core(ast, text, c, midx, fd3, ld3, fe, is_p, link_nm) {
+          if let Some(fid) = declare_fn_core(ast, c, midx, fd3, ld3, fe, is_p, link_nm) {
             c.fn_metas.push(FnMeta { decl_id: fd3.id, mod_idx: midx, inst_idx: inst_idx, checked: false });
-            mod_define(c, midx, Span::slice(ld3.name, text), SymKind::Func { fid })
+            mod_define(c, midx, src_slice(c, ld3.name), SymKind::Func { fid })
           }
         } else {
-          declare_mod_const(ast, text, c, midx, fd3, ld3)
+          declare_mod_const(ast, c, midx, fd3, ld3)
         },
-        Extern(ed) => declare_extern_common(ast, text, c, fd3, ed, midx),
-        Context(cd) => declare_context_common(ast, text, c, cd, midx, ast.decl_spans.get(fd3.id as u64)),
+        Extern(ed) => declare_extern_common(ast, c, fd3, ed, midx),
+        Context(cd) => declare_context_common(ast, c, cd, midx, ast.decl_spans.get(fd3.id as u64)),
         _ => {},
       };
     };
-    register_auto_drop(ast, text, c, midx);
+    register_auto_drop(ast, c, midx);
     c.decl_buf.truncate(base);
     c.cur_mod = saved_cm
   };
 
   let is_module_ret_fn = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gidx: u32,
   ) -> bool {
     let Some(gfe) = functor_fn_of(ast, c, gidx) else { return false };
     if let Some(re) = gfe.ret_ty {
-      if let Ident(rsp) = ast.exprs.get(re.idx as u64) { return eq(Span::slice(rsp, text), "Module") }
+      if let Ident(rsp) = ast.exprs.get(re.idx as u64) { return eq(src_slice(c, rsp), "Module") }
     }
     return false
   };
 
   let bind_mod_body_lets = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     stmts_start: u64,
     stmts_len: u64,
@@ -1479,10 +1441,10 @@ pub {
       if let Let(ls) = ast.stmts.get(sid.idx as u64) {
         let saved_cm: u32 = c.cur_mod;
         c.cur_mod = dm;
-        let mopt: Option(u32) = resolve_module_expr(ast, text, c, ls.init, sp);
+        let mopt: Option(u32) = resolve_module_expr(ast, c, ls.init, sp);
         c.cur_mod = saved_cm;
         if let Some(dep_mi) = mopt {
-          Scope::define(mut_of(c.type_params), Span::slice(ls.name, text), SymKind::ModuleDef { dep_mi }, ls.name)
+          Scope::define(mut_of(c.type_params), src_slice(c, ls.name), SymKind::ModuleDef { dep_mi }, ls.name)
         }
       }
     };
@@ -1490,41 +1452,40 @@ pub {
 
   let instantiate_generic_module = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gidx: u32,
     call: CallExpr,
     sp: Span,
   ) !{ OomErr, SemaFail } -> u32 {
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
-    let s: InstSetup = enter_generic_inst(ast, text, c, gidx, call, sp, InstKind::Module);
+    let s: InstSetup = enter_generic_inst(ast, c, gidx, call, sp, InstKind::Module);
     if let Some(cid) = s.cached {
       c.tid_buf.truncate(s.base);
       return cid;
     }
     Scope::push_scope(mut_of(c.type_params));
-    bind_call_witnesses(ast, text, c, gidx, call);
-    let wcount: u64 = bind_type_params_and_witnesses(ast, text, c, gf, s.gfe, s.base, s.count);
+    bind_call_witnesses(ast, c, gidx, call);
+    let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.gfe, s.base, s.count);
     let saved_cm: u32 = c.cur_mod;
     let ret_ok: bool = false;
     let bs_start: u64 = 0;
     let bs_len: u64 = 0;
     let rex: ExprId = extract_returned_expr_with_stmts(ast, s.gfe.body, mut_of(ret_ok), mut_of(bs_start), mut_of(bs_len));
-    bind_mod_body_lets(ast, text, c, bs_start, bs_len, gf.def_mod, sp);
+    bind_mod_body_lets(ast, c, bs_start, bs_len, gf.def_mod, sp);
     let midx: u32 = c.modules.len() as u32;
     if ret_ok == false { fail_with(SemaErrKind::Unsupported, "Unsupported", sp) }
     match ast.exprs.get(rex.idx as u64) {
       ModuleLit(mr) => {
-        c.modules.push(ModuleDefInfo { name: Span::slice(s.gld.name, text), self_tid: Option(TypeId)::none(), parent_mod: Option(u32)::some(gf.def_mod) });
+        c.modules.push(ModuleDefInfo { name: src_slice(c, s.gld.name), self_tid: Option(TypeId)::none(), parent_mod: Option(u32)::some(gf.def_mod) });
         let inst_i: i64 = c.insts.len() as i64;
         record_inst(c, InstKind::Module, gidx, s.base, s.count, s.hash, midx, true);
-        populate_module(ast, text, c, midx, mr, inst_i);
+        populate_module(ast, c, midx, mr, inst_i);
         c.cur_mod = saved_cm
       },
       Call(rcall) => {
         c.cur_mod = gf.def_mod;
-        let Some(sub) = callee_generic_idx(ast, text, c, rcall.callee, sp) else { fail_with(SemaErrKind::Unsupported, "Unsupported", sp) };
-        midx = instantiate_generic_module(ast, text, c, sub, rcall, sp);
+        let Some(sub) = callee_generic_idx(ast, c, rcall.callee, sp) else { fail_with(SemaErrKind::Unsupported, "Unsupported", sp) };
+        midx = instantiate_generic_module(ast, c, sub, rcall, sp);
         record_inst(c, InstKind::Module, gidx, s.base, s.count, s.hash, midx, true);
         c.cur_mod = saved_cm
       },
@@ -1538,12 +1499,11 @@ pub {
 
   let callee_generic_idx = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     ce: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } -> Option(u32) {
-    let Some(ent) = callee_type_sym(ast, text, c, ast.exprs.get(ce.idx as u64), sp) else { return Option(u32)::none() };
+    let Some(ent) = callee_type_sym(ast, c, ast.exprs.get(ce.idx as u64), sp) else { return Option(u32)::none() };
     return match ent.kind {
       GenericFn(gi) => Option(u32)::some(gi),
       _ => Option(u32)::none(),
@@ -1552,24 +1512,23 @@ pub {
 
   let resolve_module_expr = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } -> Option(u32) {
     let ex: Expr = ast.exprs.get(e.idx as u64);
     if let Call(call) = ex {
-      let Some(gidx) = callee_generic_idx(ast, text, c, call.callee, sp) else { return Option(u32)::none() };
-      return if is_module_ret_fn(ast, text, c, gidx) {
-        Option(u32)::some(instantiate_generic_module(ast, text, c, gidx, call, sp))
+      let Some(gidx) = callee_generic_idx(ast, c, call.callee, sp) else { return Option(u32)::none() };
+      return if is_module_ret_fn(ast, c, gidx) {
+        Option(u32)::some(instantiate_generic_module(ast, c, gidx, call, sp))
       } else {
         Option(u32)::none()
       }
     }
     if let Ident(nsp) = ex {
-      if sym_bound(ref_of(c.locals), Span::slice(nsp, text)) { return Option(u32)::none() }
+      if sym_bound(ref_of(c.locals), src_slice(c, nsp)) { return Option(u32)::none() }
     }
-    let Some(ent) = callee_type_sym(ast, text, c, ex, sp) else { return Option(u32)::none() };
+    let Some(ent) = callee_type_sym(ast, c, ex, sp) else { return Option(u32)::none() };
     return match ent.kind {
       ModuleDef(mi) => Option(u32)::some(mi),
       _ => Option(u32)::none(),
@@ -1578,13 +1537,12 @@ pub {
 
   let collect_effects = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     r: IdRange,
     sp: Span,
   ) !{ OomErr, SemaFail } {
     let raw: Vec(u32) = Vec(u32)::new();
-    resolve_effect_list_into(ast, text, c, r, mut_of(raw), 0, sp);
+    resolve_effect_list_into(ast, c, r, mut_of(raw), 0, sp);
     for i in 0..raw.len() {
       for j in (i + 1)..raw.len() {
         if raw.get(i) == raw.get(j) {
@@ -1683,18 +1641,17 @@ pub {
 
   let enum_of_path = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     r: IdRange,
   ) -> Option(u32) {
     if r.len < 2 { return Option(u32)::none() }
-    let cur: Option(SymEntry) = lookup_type_sym(c, Span::slice(ast.path_segs.get(r.start as u64), text));
+    let cur: Option(SymEntry) = lookup_type_sym(c, src_slice(c, ast.path_segs.get(r.start as u64)));
     let i: u64 = 1;
     while i < ((r.len as u64) - 1) {
       let next: Option(SymEntry) = Option(SymEntry)::none();
       if let Some(ent) = cur {
         if let ModuleDef(mi) = ent.kind {
-          next = mod_lookup(c, mi, Span::slice(ast.path_segs.get((r.start as u64) + i), text))
+          next = mod_lookup(c, mi, src_slice(c, ast.path_segs.get((r.start as u64) + i)))
         }
       }
       cur = next;
@@ -1703,7 +1660,7 @@ pub {
     let Some(e) = cur else { return Option(u32)::none() };
     if let EnumDef(idx) = e.kind { return Option(u32)::some(idx) }
     let ModuleDef(mi) = e.kind else { return Option(u32)::none() };
-    if mod_lookup(c, mi, path_tail_name(ast, text, r)).is_some() { return Option(u32)::none() }
+    if mod_lookup(c, mi, path_tail_name(ast, c.src_text.raw, r)).is_some() { return Option(u32)::none() }
     let sei: i64 = mod_self_enum_idx(c, mi as u64);
     return if sei >= 0 { Option(u32)::some(sei as u32) } else { Option(u32)::none() }
   };
@@ -1761,7 +1718,6 @@ pub {
   };
 
   let mod_field_or_fail = func(
-    text: Slice(u8),
     c: Mut(Ctx),
     midx: u64,
     fname: Slice(u8),
@@ -1776,7 +1732,6 @@ pub {
 
   let resolve_type_raw = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     raw_c: Mut(u8),
     eidx: u32,
     sp_s: u32,
@@ -1784,45 +1739,42 @@ pub {
   ) !{ OomErr, SemaFail } -> u32 {
     let c: Mut(Ctx) = ptr_cast(Mut(Ctx), raw_c);
     let sp: Span = Span { start: sp_s, end: sp_e, src: SourceId { idx: 0 } };
-    return resolve_type(ast, text, c, ExprId { idx: eidx }, sp).idx;
+    return resolve_type(ast, c, ExprId { idx: eidx }, sp).idx;
   };
 
   let check_module_sig = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     mi: u32,
     sig: SigDefInfo,
     self_tid: Option(TypeId),
     explain: bool,
   ) !{ OomErr, SemaFail } -> bool {
-    return check_module_sig_with(ast, text, c, mi, sig, self_tid, explain, resolve_type_raw);
+    return check_module_sig_with(ast, c, mi, sig, self_tid, explain, resolve_type_raw);
   };
 
   let module_matches_sig = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     mi: u32,
     sig: SigDefInfo,
     self_tid: Option(TypeId),
   ) !{ OomErr, SemaFail } -> bool {
-    return check_module_sig_with(ast, text, c, mi, sig, self_tid, false, resolve_type_raw);
+    return check_module_sig_with(ast, c, mi, sig, self_tid, false, resolve_type_raw);
   };
 
   let sig_index_of_expr = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
   ) !{ OomErr, SemaFail } -> Option(u32) {
     let ex: Expr = ast.exprs.get(e.idx as u64);
     let sp: Span = ast.expr_spans.get(e.idx as u64);
     if let Call(call) = ex {
-      let Some(cs) = callee_type_sym(ast, text, c, ast.exprs.get(call.callee.idx as u64), sp) else { return Option(u32)::none() };
+      let Some(cs) = callee_type_sym(ast, c, ast.exprs.get(call.callee.idx as u64), sp) else { return Option(u32)::none() };
       if let SigDef(si) = cs.kind { return Option(u32)::some(si) }
       let GenericFn(gidx) = cs.kind else { return Option(u32)::none() };
-      if generic_ret_kind(ast, text, c, gidx) != 3 { return Option(u32)::none() }
+      if generic_ret_kind(ast, c, gidx) != 3 { return Option(u32)::none() }
       let Some(gfe) = functor_fn_of(ast, c, gidx) else { return Option(u32)::none() };
       let ret_ok: bool = false;
       let re: ExprId = extract_returned_expr(ast, gfe.body, mut_of(ret_ok));
@@ -1831,13 +1783,13 @@ pub {
       let n_tp: u64 = if (gfe.params.len as u64) < (call.args.len as u64) { gfe.params.len as u64 } else { call.args.len as u64 };
       for pi in 0..n_tp {
         c.sig_tp_names.push(ast.params.get((gfe.params.start as u64) + pi).name);
-        c.sig_tp_tids.push(resolve_type(ast, text, c, ast.expr_lists.get((call.args.start as u64) + pi), sp))
+        c.sig_tp_tids.push(resolve_type(ast, c, ast.expr_lists.get((call.args.start as u64) + pi), sp))
       };
       let new_si: u32 = c.sigs.len() as u32;
       c.sigs.push(SigDefInfo { name: no_name(), items: sr, tp_start: tp_start, tp_len: (c.sig_tp_names.len() as u32) - tp_start, def_mod: 0 as u32 });
       return Option(u32)::some(new_si)
     }
-    let Some(s) = callee_type_sym(ast, text, c, ex, sp) else { return Option(u32)::none() };
+    let Some(s) = callee_type_sym(ast, c, ex, sp) else { return Option(u32)::none() };
     return match s.kind {
       SigDef(si) => Option(u32)::some(si),
       _ => Option(u32)::none(),
@@ -1846,27 +1798,25 @@ pub {
 
   let find_witness = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     sig_expr: ExprId,
     self_tid: Option(TypeId),
     ambig: Mut(bool),
   ) !{ OomErr, SemaFail } -> Option(u32) {
-    let Some(si) = sig_index_of_expr(ast, text, c, sig_expr) else { return Option(u32)::none() };
+    let Some(si) = sig_index_of_expr(ast, c, sig_expr) else { return Option(u32)::none() };
     let sig: SigDefInfo = c.sigs.get(si as u64);
-    return search_witness_mod(ast, text, c, sig, self_tid, ambig, resolve_type_raw);
+    return search_witness_mod(ast, c, sig, self_tid, ambig, resolve_type_raw);
   };
 
   let witness_target_tid = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     sig_expr: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } -> Option(TypeId) {
     let Call(cl) = ast.exprs.get(sig_expr.idx as u64) else { return Option(TypeId)::none() };
     return if cl.args.len > 0 {
-      Option(TypeId)::some(resolve_type(ast, text, c, ast.expr_lists.get(cl.args.start as u64), sp))
+      Option(TypeId)::some(resolve_type(ast, c, ast.expr_lists.get(cl.args.start as u64), sp))
     } else {
       Option(TypeId)::none()
     }
@@ -1874,7 +1824,6 @@ pub {
 
   let generic_ret_kind = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     gidx: u32,
   ) -> u8 {
@@ -1882,7 +1831,7 @@ pub {
     let Func(gfe) = ast.exprs.get(gld.init.idx as u64) else { return 0 };
     let Some(re) = gfe.ret_ty else { return 0 };
     let Ident(rsp) = ast.exprs.get(re.idx as u64) else { return 0 };
-    let rn: Slice(u8) = Span::slice(rsp, text);
+    let rn: Slice(u8) = src_slice(c, rsp);
     return match en::from_name(GenericRetKind, rn) {
       Some(rk) => rk as u8,
       None => 0,
@@ -1891,15 +1840,14 @@ pub {
 
   let sym_of_expr = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
   ) !{ OomErr, SemaFail } -> Option(SymEntry) {
     return match ast.exprs.get(e.idx as u64) {
-      Ident(nsp) => lookup_value_sym(c, Span::slice(nsp, text)),
-      Path(r) => resolve_path_sym(ast, text, c, r),
-      Field(f) => if let Some(mi) = resolve_module_expr(ast, text, c, f.base, ast.expr_spans.get(f.base.idx as u64)) {
-        mod_lookup(c, mi, Span::slice(f.field, text))
+      Ident(nsp) => lookup_value_sym(c, src_slice(c, nsp)),
+      Path(r) => resolve_path_sym(ast, c, r),
+      Field(f) => if let Some(mi) = resolve_module_expr(ast, c, f.base, ast.expr_spans.get(f.base.idx as u64)) {
+        mod_lookup(c, mi, src_slice(c, f.field))
       } else {
         Option(SymEntry)::none()
       },
@@ -1909,7 +1857,6 @@ pub {
 
   let type_entry_at = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     eo: Option(SymEntry),
     depth: u32,
@@ -1917,14 +1864,13 @@ pub {
     let Some(se) = eo else { return false };
     return match se.kind {
       BuiltinTy(_) | StructDef(_) | EnumDef(_) | ModuleDef(_) | SigDef(_) | EffectDef(_) => true,
-      ConstVal(cidx) => is_type_expr_at(ast, text, c, const_init_expr(ast, c, cidx), depth + 1),
+      ConstVal(cidx) => is_type_expr_at(ast, c, const_init_expr(ast, c, cidx), depth + 1),
       _ => false,
     };
   };
 
   let is_type_expr_at = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     depth: u32,
@@ -1933,7 +1879,7 @@ pub {
     return match ast.exprs.get(e.idx as u64) {
       Struct(_) | SigLit(_) | EffectRow(_) => true,
       Call(call) => {
-        let cn: Slice(u8) = ident_name(ast.exprs.get(call.callee.idx as u64), text);
+        let cn: Slice(u8) = ident_name(ast.exprs.get(call.callee.idx as u64), c.src_text.raw);
         let is_builtin_ctor: bool = match en::from_name(BuiltinTyCtor, cn) {
           Some(bc) => match bc {
             Closure => false,
@@ -1942,16 +1888,16 @@ pub {
           None => false,
         };
         if is_builtin_ctor { true } else {
-          match sym_of_expr(ast, text, c, call.callee) {
+          match sym_of_expr(ast, c, call.callee) {
             Some(se) => match se.kind {
-              GenericFn(gi) => generic_ret_kind(ast, text, c, gi) != 0,
+              GenericFn(gi) => generic_ret_kind(ast, c, gi) != 0,
               _ => false,
             },
             None => false,
           }
         }
       },
-      Ident(_) | Path(_) | Field(_) => type_entry_at(ast, text, c, sym_of_expr(ast, text, c, e), depth),
+      Ident(_) | Path(_) | Field(_) => type_entry_at(ast, c, sym_of_expr(ast, c, e), depth),
       _ => false,
     };
   };

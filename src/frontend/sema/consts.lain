@@ -9,7 +9,7 @@ use import("frontend::sema::hir")::{ HirModule, TypeId, HirExprId, SemaErrKind, 
 use import("frontend::sema::resolve")::{ Scope, SymEntry };
 use import("frontend::sema::comptime")::{ eval_hir_u64 };
 
-use import("frontend::sema::ctx")::{ ConstCtxEntry, ConstDecl, ContextDefInfo, Ctx, expr_ty, fail, fail_with, mk, call_check_expr };
+use import("frontend::sema::ctx")::{ ConstCtxEntry, ConstDecl, ContextDefInfo, Ctx, expr_ty, fail, fail_with, mk, call_check_expr, src_slice };
 use import("frontend::sema::type_ops")::{ intern, same_type, type_size };
 use import("frontend::sema::types")::{ resolve_type, ensure_type_laid_out, is_type_expr_at };
 
@@ -43,7 +43,7 @@ let is_zero_const_expr = func(c: Mut(Ctx), eid: HirExprId) -> bool {
   return false;
 };
 
-pub let ensure_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cidx: u32) !{ OomErr, SemaFail } {
+pub let ensure_const = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32) !{ OomErr, SemaFail } {
   let cd: ConstDecl = c.consts.get(cidx as u64);
   if cd.evaluated { return;
   }
@@ -54,9 +54,9 @@ pub let ensure_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
   cslot.evaluated = true;
   let sp: Span = ast.decl_spans.get(cd.decl_id as u64);
   if let Let(ld) = ast.decls.get(cd.decl_id as u64) {
-    if is_type_expr_at(ast, text, c, ld.init, 0) == false {
-      let want: Option(TypeId) = match ld.ty { Some(te) => Option(TypeId)::some(resolve_type(ast, text, c, te, sp)), None => Option(TypeId)::none() };
-      let init: HirExprId = call_check_expr(ast, text, c, ld.init, want);
+    if is_type_expr_at(ast, c, ld.init, 0) == false {
+      let want: Option(TypeId) = match ld.ty { Some(te) => Option(TypeId)::some(resolve_type(ast, c, te, sp)), None => Option(TypeId)::none() };
+      let init: HirExprId = call_check_expr(ast, c, ld.init, want);
       let ity: TypeId = expr_ty(c, init);
       let is_agg: bool = is_global_agg_ty(c, ity);
       let v: u64 = if is_agg == false {
@@ -66,9 +66,9 @@ pub let ensure_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
           _ => eval_hir_u64(ref_of(c.hir), init, ity, c.target_os, sp)!,
         }
       } else {
-        ensure_type_laid_out(ast, text, c, ity);
+        ensure_type_laid_out(ast, c, ity);
         let has_init: bool = if is_zero_const_expr(c, init) { false } else { true };
-        HirModule::add_global(mut_of(c.hir), HirGlobal { name: Span::slice(ld.name, text), size: type_size(c, ity), init: init, has_init: has_init })! as u64
+        HirModule::add_global(mut_of(c.hir), HirGlobal { name: src_slice(c, ld.name), size: type_size(c, ity), init: init, has_init: has_init })! as u64
       };
       let out: Mut(ConstDecl) = c.consts.get_mut(cidx as u64);
       out.ty = ity;
@@ -83,22 +83,22 @@ pub let ensure_const = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx),
   c.cur_mod = saved_cm;
 };
 
-pub let eval_all_consts = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx))
+pub let eval_all_consts = func(ast: Ref(AstModule()), c: Mut(Ctx))
 !{ OomErr, SemaFail }
 {
-  for i in 0..c.consts.len() { ensure_const(ast, text, c, i as u32);
+  for i in 0..c.consts.len() { ensure_const(ast, c, i as u32);
   };
 };
 
 
-pub let const_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), cidx: u32, sp: Span) !{ OomErr, SemaFail } -> HirExprId { ensure_const(ast, text, c, cidx);
+pub let const_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32, sp: Span) !{ OomErr, SemaFail } -> HirExprId { ensure_const(ast, c, cidx);
   let cd: ConstDecl = c.consts.get(cidx as u64);
   if cd.is_global { return mk(c, HirExprKind::Global(cd.val as u32), cd.ty, sp) }
   let k: HirExprKind = if same_type(c, cd.ty, c.bool_tid) { HirExprKind::BoolConst { cd.val != 0 } } else { HirExprKind::IntConst(cd.val as i64) };
   return mk(c, k, cd.ty, sp) };
 
 
-pub let expr_of_sym = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), ent: SymEntry, sp: Span)
+pub let expr_of_sym = func(ast: Ref(AstModule()), c: Mut(Ctx), ent: SymEntry, sp: Span)
 !{ OomErr, SemaFail } -> HirExprId
 {
   return match ent.kind {
@@ -107,7 +107,7 @@ pub let expr_of_sym = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), 
       mk(c, HirExprKind::Local { lid }, lt.ty, sp)
     },
     Func(fid) => mk(c, HirExprKind::Fn { fid }, intern(c, HirType::Fn { fid.idx }), sp),
-    ConstVal(cidx) => const_expr(ast, text, c, cidx, sp),
+    ConstVal(cidx) => const_expr(ast, c, cidx, sp),
     ContextDef(cidx) => {
       let ci_k: u64 = c.const_ctxs.len();
       while ci_k > 0 {

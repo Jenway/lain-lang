@@ -14,7 +14,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::comptime_cond")::{ is_ct_cond_fast, eval_comptime_cond };
 use import("frontend::sema::ctx")::{
   CtBind, CtField, CtFields, CtMembers, CtRange, CtSeq, CtVar, CtVariants,
-  Ctx, fail, fail_with, mk, no_name, call_check_expr
+  Ctx, fail, fail_with, mk, no_name, call_check_expr, src_slice
 };
 use import("frontend::sema::type_ops")::{ intern, struct_index, type_size };
 use import("frontend::sema::symbols")::{ lookup_type_sym, lookup_value_sym, resolve_path_sym };
@@ -32,17 +32,16 @@ pub {
 
   let ct_cond_of = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     cond: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } -> bool {
-    if is_ct_cond_fast(ast, text, cond) {
-      return eval_comptime_cond(ast, text, cond, c.target_os);
+    if is_ct_cond_fast(ast, c.src_text.raw, cond) {
+      return eval_comptime_cond(ast, c.src_text.raw, cond, c.target_os);
     }
     return eval_hir_bool(
       ref_of(c.hir),
-      call_check_expr(ast, text, c, cond, Option(TypeId)::some(c.bool_tid)),
+      call_check_expr(ast, c, cond, Option(TypeId)::some(c.bool_tid)),
       c.bool_tid,
       c.target_os,
       sp,
@@ -63,14 +62,13 @@ pub {
 
   let ct_var_bind = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
   ) -> Option(CtBind) {
     let Ident(nsp) = ast.exprs.get(e.idx as u64) else {
       return Option(CtBind)::none();
     };
-    let name: Slice(u8) = Span::slice(nsp, text);
+    let name: Slice(u8) = src_slice(c, nsp);
     if lookup_value_sym(c, name).is_some() {
       return Option(CtBind)::none();
     }
@@ -79,7 +77,6 @@ pub {
 
   let ct_field_of = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     want_name: Slice(u8),
@@ -87,10 +84,10 @@ pub {
     let Field(f) = ast.exprs.get(e.idx as u64) else {
       return Option(CtField)::none();
     };
-    if eq(Span::slice(f.field, text), want_name) == false {
+    if eq(src_slice(c, f.field), want_name) == false {
       return Option(CtField)::none();
     }
-    let Some(bv) = ct_var_bind(ast, text, c, f.base) else {
+    let Some(bv) = ct_var_bind(ast, c, f.base) else {
       return Option(CtField)::none();
     };
     return match bv {
@@ -101,12 +98,11 @@ pub {
 
   let ct_field_ty = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     want_name: Slice(u8),
   ) -> Option(TypeId) {
-    return match ct_field_of(ast, text, c, e, want_name) {
+    return match ct_field_of(ast, c, e, want_name) {
       Some(fi) => Option(TypeId)::some(fi.ty),
       None => Option(TypeId)::none(),
     };
@@ -114,14 +110,13 @@ pub {
 
   let ct_int_of = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } -> u64 {
     return eval_hir_u64(
       ref_of(c.hir),
-      call_check_expr(ast, text, c, e, Option(TypeId)::some(c.u64_tid)),
+      call_check_expr(ast, c, e, Option(TypeId)::some(c.u64_tid)),
       c.u64_tid,
       c.target_os,
       sp,
@@ -130,11 +125,10 @@ pub {
 
   let ct_str_of = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     e: ExprId,
   ) -> Option(Slice(u8)) {
-    let Some(fi) = ct_field_of(ast, text, c, e, "name") else {
+    let Some(fi) = ct_field_of(ast, c, e, "name") else {
       return Option(Slice(u8))::none();
     };
     return Option(Slice(u8))::some(fi.name);
@@ -142,21 +136,20 @@ pub {
 
   let ct_seq_of = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     seq: ExprId,
     sp: Span,
   ) !{ OomErr, SemaFail } -> CtSeq {
     return match ast.exprs.get(seq.idx as u64) {
       Range(r) => CtSeq::Range(CtRange {
-        from: ct_int_of(ast, text, c, r.from, sp),
-        to: ct_int_of(ast, text, c, r.to, sp),
+        from: ct_int_of(ast, c, r.from, sp),
+        to: ct_int_of(ast, c, r.to, sp),
       }),
       Call(cl) => {
         let cname: Slice(u8) = match ast.exprs.get(cl.callee.idx as u64) {
-          Ident(nsp) => Span::slice(nsp, text),
-          Path(_) => eff_callee_name(ast, text, cl.callee),
-          Field(fe) => Span::slice(fe.field, text),
+          Ident(nsp) => src_slice(c, nsp),
+          Path(_) => eff_callee_name(ast, c.src_text.raw, cl.callee),
+          Field(fe) => src_slice(c, fe.field),
           _ => no_name(),
         };
         let Some(sk) = en::from_name(CtSeqKind, cname) ?{ M: en::SnakeCase } else {
@@ -169,8 +162,8 @@ pub {
           MembersOf | Members => {
             let a_e: ExprId = call_arg(ast, cl, 0);
             let m_opt: Option(SymEntry) = match ast.exprs.get(a_e.idx as u64) {
-              Ident(isp) => lookup_type_sym(c, Span::slice(isp, text)),
-              Path(pr) => resolve_path_sym(ast, text, c, pr),
+              Ident(isp) => lookup_type_sym(c, src_slice(c, isp)),
+              Path(pr) => resolve_path_sym(ast, c, pr),
               _ => Option(SymEntry)::none(),
             };
             match m_opt {
@@ -195,8 +188,8 @@ pub {
             }
           },
           VariantsOf | Variants => {
-            let tid_v: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
-            ensure_type_laid_out(ast, text, c, tid_v);
+            let tid_v: TypeId = resolve_type(ast, c, call_arg(ast, cl, 0), sp);
+            ensure_type_laid_out(ast, c, tid_v);
             match HirModule::type_at(ref_of(c.hir), tid_v) {
               Enum(eidx_v) => CtSeq::Variants(CtVariants {
                 enum_idx: eidx_v,
@@ -206,8 +199,8 @@ pub {
             }
           },
           FieldsOf | Fields => {
-            let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
-            ensure_type_laid_out(ast, text, c, tid);
+            let tid: TypeId = resolve_type(ast, c, call_arg(ast, cl, 0), sp);
+            ensure_type_laid_out(ast, c, tid);
             let Some(v) = struct_index(c, tid) else {
               return fail(SemaErrKind::TypeMismatch, sp);
             };
@@ -227,10 +220,9 @@ pub {
     want: Option(TypeId),
     bv: CtBind,
     f: FieldExpr,
-    text: Slice(u8),
     sp: Span,
   ) !{ OomErr, SemaFail } -> HirExprId {
-    let fname: Slice(u8) = Span::slice(f.field, text);
+    let fname: Slice(u8) = src_slice(c, f.field);
     match bv {
       Member(mi) => {
         let Some(mf) = en::from_name(CtMemberField, fname) ?{ M: en::SnakeCase } else {
@@ -292,16 +284,15 @@ pub {
 
   let size_of_value = func(
     ast: Ref(AstModule()),
-    text: Slice(u8),
     c: Mut(Ctx),
     call: CallExpr,
     sp: Span,
   ) !{ OomErr, SemaFail } -> u64 {
-    let tid: TypeId = match ct_field_ty(ast, text, c, call_arg(ast, call, 0), "type") {
+    let tid: TypeId = match ct_field_ty(ast, c, call_arg(ast, call, 0), "type") {
       Some(tid_ct) => tid_ct,
-      None => resolve_type(ast, text, c, call_arg(ast, call, 0), sp),
+      None => resolve_type(ast, c, call_arg(ast, call, 0), sp),
     };
-    ensure_type_laid_out(ast, text, c, tid);
+    ensure_type_laid_out(ast, c, tid);
     return type_size(c, tid) as u64;
   };
 };
