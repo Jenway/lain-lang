@@ -50,6 +50,19 @@ let TypeRefRow = struct {
   kind: Slice(u8)
 };
 
+let AuditRow = struct {
+  table: Slice(u8),
+  rule: Slice(u8),
+  fn_id: u64,
+  name: Slice(u8),
+  line: u64,
+  is_pub: bool,
+  in_deg: u64,
+  out_deg: u64,
+  expr_nodes: u64,
+  target_name: Slice(u8)
+};
+
 let push_u64 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
   if v == 0 {
     out.push('0');
@@ -452,6 +465,87 @@ pub let emit_graph_jsonl = func(hir: Ref(HirModule), text: Slice(u8), out: Mut(V
     };
     emit_json_row(ref_of(row), out);
   };
+
+  // Graph quality audit: dead_root, unreachable, relay_wrapper
+  let nfn: u64 = hir.fns.len();
+  let in_deg: Vec(u32) = Vec(u32)::new();
+  let out_deg: Vec(u32) = Vec(u32)::new();
+  let last_callee: Vec(u32) = Vec(u32)::new();
+  let reachable: Vec(bool) = Vec(bool)::new();
+  let queue: Vec(u32) = Vec(u32)::new();
+  for fi in 0..nfn {
+    in_deg.push(0 as u32);
+    out_deg.push(0 as u32);
+    last_callee.push(0 as u32);
+    reachable.push(false);
+    let hf: Ref(HirFn) = hir.fns.get_ref(fi);
+    let is_entry: bool = (hf.name.len == 4) and (hf.name[0] == 'm') and (hf.name[1] == 'a') and (hf.name[2] == 'i') and (hf.name[3] == 'n');
+    if is_entry {
+      reachable.set(fi, true);
+      queue.push(fi as u32);
+    }
+  };
+  for ci in 0..calls.len() {
+    let ce: CallEdge = calls.get(ci);
+    let u: u64 = ce.caller as u64;
+    let v: u64 = ce.callee as u64;
+    if (u < nfn) and (v < nfn) {
+      out_deg.set(u, out_deg.get(u) + (1 as u32));
+      in_deg.set(v, in_deg.get(v) + (1 as u32));
+      last_callee.set(u, ce.callee);
+    }
+  };
+  let qhead: u64 = 0;
+  while qhead < queue.len() {
+    let cur: u32 = queue.get(qhead);
+    qhead = qhead + 1;
+    for ci in 0..calls.len() {
+      let ce: CallEdge = calls.get(ci);
+      if ce.caller == cur {
+        let v: u64 = ce.callee as u64;
+        if (v < nfn) and (reachable.get(v) == false) {
+          reachable.set(v, true);
+          queue.push(ce.callee);
+        }
+      }
+    };
+  };
+  for fi in 0..nfn {
+    let hf: Ref(HirFn) = hir.fns.get_ref(fi);
+    if hf.is_extern == false {
+      let st: FnStats = stats.get(fi);
+      let idg: u64 = in_deg.get(fi) as u64;
+      let odg: u64 = out_deg.get(fi) as u64;
+      let is_main: bool = (hf.name.len == 4) and (hf.name[0] == 'm') and (hf.name[1] == 'a') and (hf.name[2] == 'i') and (hf.name[3] == 'n');
+      let ln: u64 = offset_to_line(text, hf.span.start) as u64;
+      let tgt: Slice(u8) = if odg == 1 { hir.fns.get_ref(last_callee.get(fi) as u64).name } else { "" };
+      if (is_main == false) and (hf.is_gen_inst == false) and (idg == 0) {
+        let row: AuditRow = AuditRow {
+          table: "audit", rule: "dead_root", fn_id: fi, name: hf.name, line: ln,
+          is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
+        };
+        emit_json_row(ref_of(row), out);
+      } else if (is_main == false) and (reachable.get(fi) == false) {
+        let row: AuditRow = AuditRow {
+          table: "audit", rule: "unreachable", fn_id: fi, name: hf.name, line: ln,
+          is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
+        };
+        emit_json_row(ref_of(row), out);
+      }
+      if (is_main == false) and (odg == 1) and ((st.expr_nodes as u64) <= 16) {
+        let row: AuditRow = AuditRow {
+          table: "audit", rule: "relay_wrapper", fn_id: fi, name: hf.name, line: ln,
+          is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
+        };
+        emit_json_row(ref_of(row), out);
+      }
+    }
+  };
+  in_deg.drop();
+  out_deg.drop();
+  last_callee.drop();
+  reachable.drop();
+  queue.drop();
 
   stats.drop();
   calls.drop();
