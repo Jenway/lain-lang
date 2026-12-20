@@ -11,7 +11,7 @@ use import("std::str")::{ String, eq, starts_with, ends_with, contains, is_ident
 let json = import("std::json");
 use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{
-  AstModule, DeclId, ExprId, StmtId, IdRange, UseDecl, LetDecl, Param, BinOp,
+  AstModule, DeclId, ExprId, StmtId, IdRange, UseDecl, LetDecl, Param, BinOp, LitKind,
   decl_at, decl_span_at, expr_at, expr_span_at, stmt_at
 };
 use import("frontend::sema::hir")::{
@@ -22,10 +22,10 @@ use import("frontend::sema::hir")::{
 pub {
   let ExportEntry = struct { file: Slice(u8), name: Slice(u8) };
 
-  let is_std_lib_path = func(p: Slice(u8)) -> bool {
-    return starts_with(p, "std/") or starts_with(p, "std\\")
-    or contains(p, "/std/") or contains(p, "\\std\\")
-    or contains(p, "/std\\") or contains(p, "\\std/");
+  let is_std_lib_path = func(path: Slice(u8)) -> bool {
+    return starts_with(path, "std/") or starts_with(path, "std\\")
+    or contains(path, "/std/") or contains(path, "\\std\\")
+    or contains(path, "/std\\") or contains(path, "\\std/");
   };
 
   let emit_ast_tidy = func(
@@ -43,29 +43,32 @@ pub {
     let root_span: Span = Span { src: ast.src, start: 0, end: text.len as u32 };
     for i in 0..(top.len as u64) {
       let did: DeclId = ast.decl_lists.get((top.start as u64) + i);
+      let nested: IdRange = match decl_at(ast, did) {
+        Let(ld) => match expr_at(ast, ld.init) {
+          ModuleLit(decls) => decls,
+          _ => IdRange { start: 0 as u32, len: 0 as u32 },
+        },
+        _ => IdRange { start: 0 as u32, len: 0 as u32 },
+      };
+      let msp: Span = decl_span_at(ast, did);
       match decl_at(ast, did) {
         PubBlock(items) => check_pub_block(ast, text, ref_of(markers), root_file, did, items, as_json, out, count),
         Use(ud) => check_use_decl(ast, text, ref_of(markers), root_file, root_span, did, ud, as_json, out, count),
-        Let(ld) => {
-          if let ModuleLit(decls) = expr_at(ast, ld.init) {
-            let msp: Span = decl_span_at(ast, did);
-            for j in 0..(decls.len as u64) {
-              let sub: DeclId = ast.decl_lists.get((decls.start as u64) + j);
-              match decl_at(ast, sub) {
-                PubBlock(items) => check_pub_block(ast, text, ref_of(markers), root_file, sub, items, as_json, out, count),
-                Use(ud) => check_use_decl(ast, text, ref_of(markers), root_file, msp, sub, ud, as_json, out, count),
-                _ => {},
-              };
-            };
-          }
-        },
         _ => {},
+      };
+      for j in 0..(nested.len as u64) {
+        let sub: DeclId = ast.decl_lists.get((nested.start as u64) + j);
+        match decl_at(ast, sub) {
+          PubBlock(items) => check_pub_block(ast, text, ref_of(markers), root_file, sub, items, as_json, out, count),
+          Use(ud) => check_use_decl(ast, text, ref_of(markers), root_file, msp, sub, ud, as_json, out, count),
+          _ => {},
+        };
       };
     };
 
     for pi in 0..idx.syms.len() {
       let ps: PubSym = idx.syms.get(pi);
-      if (ps.used == false) {
+      if !ps.used {
         emit_issue(
           resolve_loc(ref_of(markers), text, root_file, decl_span_at(ast, ps.decl_id).start),
           "unnecessary_pub", ps.name, "pub symbol is never referenced outside its module", as_json, out
@@ -79,30 +82,33 @@ pub {
       let sp: Span = expr_span_at(ast, eid);
       match expr_at(ast, eid) {
         Lit(lk) => {
-          if let Int = lk {
-            let s: Slice(u8) = Span::slice(sp, text);
-            if is_fnv_magic_text(s) {
-              let loc: FileLoc = resolve_loc(ref_of(markers), text, root_file, sp.start);
-              if (is_std_hash_file(loc.file) == false) {
-                emit_issue(loc, "hash_magic_const", s, "hardcoded FNV-1a constant; use std::hash helpers", as_json, out);
-                deref(count) = deref(count) + 1;
-              }
+          let raw_text: Slice(u8) = Span::slice(sp, text);
+          if is_int_lit(lk) and is_fnv_magic_text(raw_text) {
+            let loc: FileLoc = resolve_loc(ref_of(markers), text, root_file, sp.start);
+            if !is_std_hash_file(loc.file) {
+              emit_issue(loc, "hash_magic_const", raw_text, "hardcoded FNV-1a constant; use std::hash helpers", as_json, out);
+              deref(count) = deref(count) + 1;
             }
           }
         },
         Call(cl) => {
-          if let Field(fe) = expr_at(ast, cl.callee) {
-            if eq(Span::slice(fe.field, text), "get") {
-              if let Field(inner) = expr_at(ast, fe.base) {
-                let vn: Slice(u8) = Span::slice(inner.field, text);
-                if is_raw_ast_vec_name(vn) {
-                  let loc: FileLoc = resolve_loc(ref_of(markers), text, root_file, sp.start);
-                  if (is_ast_model_file(loc.file) == false) {
-                    emit_issue(loc, "raw_ast_index", vn, "raw AST vector .get(); use typed decl_at/expr_at/stmt_at", as_json, out);
-                    deref(count) = deref(count) + 1;
-                  }
-                }
-              }
+          let method_name: Slice(u8) = match expr_at(ast, cl.callee) {
+            Field(fe) => Span::slice(fe.field, text),
+            _ => "",
+          };
+          let base_expr: ExprId = match expr_at(ast, cl.callee) {
+            Field(fe) => fe.base,
+            _ => cl.callee,
+          };
+          let vec_name: Slice(u8) = match expr_at(ast, base_expr) {
+            Field(inner) => Span::slice(inner.field, text),
+            _ => "",
+          };
+          if eq(method_name, "get") and is_raw_ast_vec_name(vec_name) {
+            let loc: FileLoc = resolve_loc(ref_of(markers), text, root_file, sp.start);
+            if !is_ast_model_file(loc.file) {
+              emit_issue(loc, "raw_ast_index", vec_name, "raw AST vector .get(); use typed decl_at/expr_at/stmt_at", as_json, out);
+              deref(count) = deref(count) + 1;
             }
           }
         },
@@ -147,9 +153,9 @@ pub {
         },
         Handle(hd) => {
           if (hd.arms.len as u64) == 2 {
-            let a0: ExprId = ast.handle_arms.get(hd.arms.start as u64).body;
-            let a1: ExprId = ast.handle_arms.get((hd.arms.start as u64) + 1).body;
-            if expr_returns_bool_lit(ast, a0) and expr_returns_bool_lit(ast, a1) {
+            let arm0_body: ExprId = ast.handle_arms.get(hd.arms.start as u64).body;
+            let arm1_body: ExprId = ast.handle_arms.get((hd.arms.start as u64) + 1).body;
+            if expr_returns_bool_lit(ast, arm0_body) and expr_returns_bool_lit(ast, arm1_body) {
               let loc: FileLoc = resolve_loc(ref_of(markers), text, root_file, sp.start);
               emit_issue(loc, "handle_to_bool", "handle ... with", "converting effect into bool; propagate effect or use on_abort", as_json, out);
               deref(count) = deref(count) + 1;
@@ -205,7 +211,7 @@ pub {
     for fi in 0..nfn {
       let nodes: u32 = 0 as u32;
       let hf: Ref(HirFn) = hir.fns.get_ref(fi);
-      if (hf.is_extern == false) { walk_hir_expr(hir, fi as u32, hf.body, mut_of(calls), mut_of(nodes), 0); }
+      if !hf.is_extern { walk_hir_expr(hir, fi as u32, hf.body, mut_of(calls), mut_of(nodes), 0); }
       expr_nodes.push(nodes);
       in_deg.push(0 as u32);
       out_deg.push(0 as u32);
@@ -226,7 +232,7 @@ pub {
       qhead = qhead + 1;
       for ci in 0..calls.len() {
         let ce: CallEdge = calls.get(ci);
-        if (ce.caller == cur) and ((ce.callee as u64) < nfn) and (reachable.get(ce.callee as u64) == false) {
+        if (ce.caller == cur) and ((ce.callee as u64) < nfn) and !reachable.get(ce.callee as u64) {
           reachable.set(ce.callee as u64, true);
           queue.push(ce.callee);
         }
@@ -234,15 +240,15 @@ pub {
     };
     for fi in 0..nfn {
       let hf: Ref(HirFn) = hir.fns.get_ref(fi);
-      if (hf.is_extern == false) and (eq(hf.name, "main") == false) {
+      if !hf.is_extern and !eq(hf.name, "main") {
         let loc: FileLoc = resolve_loc(ref_of(markers), text, root_file, hf.span.start);
         let idg: u64 = in_deg.get(fi) as u64;
         let odg: u64 = out_deg.get(fi) as u64;
         let nodes: u64 = expr_nodes.get(fi) as u64;
-        if (hf.is_gen_inst == false) and (idg == 0) {
+        if !hf.is_gen_inst and (idg == 0) {
           emit_issue(loc, "dead_root", hf.name, "function has no callers in this compilation unit", as_json, out);
           deref(count) = deref(count) + 1;
-        } else if (reachable.get(fi) == false) {
+        } else if !reachable.get(fi) {
           emit_issue(loc, "unreachable", hf.name, "function is unreachable from main", as_json, out);
           deref(count) = deref(count) + 1;
         }
@@ -287,7 +293,7 @@ pub {
           seen = true;
           break; }
       };
-      if (seen == false) { files_out.push(fp); }
+      if !seen { files_out.push(fp); }
     };
     for pi in 0..idx.syms.len() {
       let ps: PubSym = idx.syms.get(pi);
@@ -371,7 +377,7 @@ pub {
     header.drop();
     pubs.drop();
     privs.drop();
-    return (eq(out.as_slice(), file_text) == false);
+    return !eq(out.as_slice(), file_text);
   };
 };
 
@@ -398,12 +404,12 @@ let PubIndex = struct {
   syms: Vec(PubSym),
 };
 
-let push_u64 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
-  if v == 0 {
+let push_u64 = func(out: Mut(Vec(u8)), value: u64) !{ OomErr } {
+  if value == 0 {
     out.push('0');
     return; }
   let buf: Vec(u8) = Vec(u8)::new();
-  let cur: u64 = v;
+  let cur: u64 = value;
   while cur > 0 {
     buf.push(('0' as u8) + ((cur % 10) as u8));
     cur = cur / 10;
@@ -421,12 +427,12 @@ let is_bundled_mod_name = func(name: Slice(u8)) -> bool {
   return starts_with(name, "__imp_");
 };
 
-let is_std_hash_file = func(p: Slice(u8)) -> bool {
-  return ends_with(p, "std/hash.lain") or ends_with(p, "std\\hash.lain");
+let is_std_hash_file = func(path: Slice(u8)) -> bool {
+  return ends_with(path, "std/hash.lain") or ends_with(path, "std\\hash.lain");
 };
 
-let is_ast_model_file = func(p: Slice(u8)) -> bool {
-  return ends_with(p, "ast/model.lain") or ends_with(p, "ast\\model.lain");
+let is_ast_model_file = func(path: Slice(u8)) -> bool {
+  return ends_with(path, "ast/model.lain") or ends_with(path, "ast\\model.lain");
 };
 
 let scan_file_markers = func(text: Slice(u8), root_file: Slice(u8), out: Mut(Vec(FileMarker))) !{ OomErr } {
@@ -546,7 +552,7 @@ let mark_used_name = func(syms: Mut(Vec(PubSym)), cur_mod: i64, name: Slice(u8))
   let fb: u8 = name[0];
   for i in 0..syms.len() {
     let ps: PubSym = syms.get(i);
-    if (ps.used == false) and (ps.name.len == name.len) and (ps.name[0] == fb)
+    if !ps.used and (ps.name.len == name.len) and (ps.name[0] == fb)
     and ((ps.mod_idx as i64) != cur_mod) and eq(ps.name, name) {
       syms.set(i, PubSym { mod_idx: ps.mod_idx, decl_id: ps.decl_id, name: ps.name, used: true });
     }
@@ -575,7 +581,7 @@ let build_pub_index = func(
           let msp: Span = decl_span_at(ast, did);
           let first_sub: DeclId = ast.decl_lists.get(decls.start as u64);
           let loc: FileLoc = resolve_loc(markers, text, root_file, decl_span_at(ast, first_sub).start);
-          if (skip_std == false) or (is_std_lib_path(loc.file) == false) {
+          if (!skip_std) or !is_std_lib_path(loc.file) {
             let midx: u32 = idx.mod_spans.len() as u32;
             idx.mod_spans.push(msp);
             idx.mod_files.push(loc.file);
@@ -658,7 +664,7 @@ let check_use_decl = func(
   for i in 0..(ud.names.len as u64) {
     let nsp: Span = ast.path_segs.get((ud.names.start as u64) + i);
     let nm: Slice(u8) = Span::slice(nsp, text);
-    if (nm.len > 0) and (is_name_used_in_span(text, scope_span, skip, nm) == false) {
+    if (nm.len > 0) and !is_name_used_in_span(text, scope_span, skip, nm) {
       emit_issue(
         resolve_loc(markers, text, root_file, nsp.start),
         "unused_import", nm, "imported symbol is never referenced in this module", as_json, out
@@ -682,7 +688,7 @@ let is_threaded_context_ty = func(ty_text: Slice(u8)) -> bool {
 
 let is_allowed_short_name = func(name: Slice(u8)) -> bool {
   return eq(name, "_") or eq(name, "i") or eq(name, "j") or eq(name, "k")
-    or eq(name, "n") or eq(name, "x") or eq(name, "y") or eq(name, "z");
+  or eq(name, "n") or eq(name, "x") or eq(name, "y") or eq(name, "z");
 };
 
 let is_cryptic_var_name = func(name: Slice(u8)) -> bool {
@@ -699,6 +705,10 @@ let is_cryptic_var_name = func(name: Slice(u8)) -> bool {
     return true;
   }
   return false;
+};
+
+let is_int_lit = func(lk: LitKind) -> bool {
+  return match lk { Int => true, _ => false };
 };
 
 let is_bool_lit_expr = func(ast: Ref(AstModule()), eid: ExprId) -> bool {
@@ -959,7 +969,7 @@ let push_decl_slice = func(
       ls = ls + 4;
     }
     let blank: bool = (le <= ls) or (((le - ls) == 1) and (raw[ls] == '\r'));
-    if indent_two and (blank == false) {
+    if indent_two and !blank {
       out.push(' ');
       out.push(' '); }
     for k in ls..le { out.push(raw[k]); };
