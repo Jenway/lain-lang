@@ -1,0 +1,66 @@
+// Generic type slot unification (split from types.lain).
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend::syntax::span")::{ Span };
+use import("frontend::ast::model")::{ AstModule, ExprId, FuncExpr, Param, CallExpr };
+use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, SemaErrKind, SemaFail, HirType, HirFn };
+
+use import("frontend::sema::ctx")::{ Ctx, fail_sema, FnPtrInfo, ident_name, same_type, sema_note, TypeIdVec, void_t, wrap_tag };
+use import("frontend::sema::types")::{ find_tuple_info, slice_ptr_elem };
+
+let tp_index = func(names: Ref(Vec(Slice(u8))), nm: Slice(u8)) -> i64 { for i in 0..names.len() { if eq(names.get(i), nm) { return i as i64 } };
+    return -1 as i64 };
+
+let bind_tp = func(text: Slice(u8), c: Mut(Ctx), tids: Mut(TypeIdVec), bound: Mut(Vec(bool)), idx: u64, atid: TypeId, sp: Span) !{ OomErr, SemaFail } { if bound.get(idx) { if same_type(c, tids.get(idx), atid) == false { sema_note(c, "WitnessTypeConflict");
+        fail_sema(c, SemaErrKind::TypeMismatch, sp) } }
+    else { bound.set(idx, true);
+      tids.set(idx, atid);
+    } };
+
+pub let unify_type_slot = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), te: ExprId, atid: TypeId, names: Ref(Vec(Slice(u8))), tids: Mut(TypeIdVec), bound: Mut(Vec(bool)), sp: Span) !{ OomErr, SemaFail } { match ast.exprs.get(te.idx as u64) {
+      Ident(n) => { let idx: i64 = tp_index(names, Span::slice(n, text));
+        if idx >= 0 { bind_tp(text, c, tids, bound, idx as u64, atid, sp) } },
+      Call(ce) => unify_call_slot(ast, text, c, ce, atid, names, tids, bound, sp),
+      Func(fe) => unify_fn_slot(ast, text, c, fe, atid, names, tids, bound, sp),
+      Tuple(er) => { let Some(ti) = find_tuple_info(ref_of(deref(c)), atid) else { return };
+        if ti.elem_len != er.len { return }
+        for i in 0..(er.len as u64) { unify_type_slot(ast, text, c, ast.expr_lists.get((er.start as u64) + i), c.tuple_elems.get((ti.elem_start as u64) + i), names, tids, bound, sp) } },
+      _ => {},
+    } };
+
+pub let unify_call_slot = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), ce: CallExpr, atid: TypeId, names: Ref(Vec(Slice(u8))), tids: Mut(TypeIdVec), bound: Mut(Vec(bool)), sp: Span) !{ OomErr, SemaFail } { let cname: Slice(u8) = ident_name(ast.exprs.get(ce.callee.idx as u64), text);
+    let at: HirType = HirModule::type_at(ref_of(c.hir), atid);
+    let tag: u8 = wrap_tag(cname);
+    let wm: Option(TypeId) = if (tag != 0) and (ce.args.len == 1) { match at { Ref(x) => if tag == 1 { Option(TypeId)::some(x) } else { Option(TypeId)::none() }, Mut(x) => if tag == 2 { Option(TypeId)::some(x) } else { Option(TypeId)::none() }, Opaque(x) => if tag == 4 { Option(TypeId)::some(x) } else { Option(TypeId)::none() }, _ => Option(TypeId)::none() } }
+    else if (eq(cname, "Slice") or eq(cname, "MutSlice")) and (ce.args.len == 1) { slice_ptr_elem(c, atid) }
+    else if eq(cname, "Array") and (ce.args.len == 2) { let Array(ain) = at else { return };
+      Option(TypeId)::some(ain.elem) }
+    else { Option(TypeId)::none() };
+    if let Some(x) = wm { unify_type_slot(ast, text, c, ast.expr_lists.get(ce.args.start as u64), x, names, tids, bound, sp) } };
+
+pub let unify_fn_slot = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fe: FuncExpr, atid: TypeId, names: Ref(Vec(Slice(u8))), tids: Mut(TypeIdVec), bound: Mut(Vec(bool)), sp: Span) !{ OomErr, SemaFail } { let at: HirType = HirModule::type_at(ref_of(c.hir), atid);
+    let plen: u64 = 0;
+    let pstart: u32 = 0;
+    let ret: TypeId = void_t();
+    let is_fp: bool = false;
+    match at {
+      FnPtr(fpi) => { let fp: FnPtrInfo = c.fn_ptrs.get(fpi as u64);
+        plen = fp.params.len as u64;
+        pstart = fp.params.start;
+        ret = fp.ret;
+        is_fp = true },
+      Fn(fidx) => { let hf: HirFn = HirModule::fn_at(ref_of(c.hir), HirFnId { idx: fidx });
+        plen = hf.params.len as u64;
+        pstart = hf.params.start;
+        ret = hf.ret_ty },
+      _ => { return },
+    };
+    if plen != (fe.params.len as u64) { return }
+    for pi in 0..plen { let dp: Param = ast.params.get((fe.params.start as u64) + pi);
+      let ap: TypeId = if is_fp { c.fn_ptr_params.get((pstart as u64) + pi) } else { HirModule::param_at(ref_of(c.hir), pstart + (pi as u32)).ty };
+      unify_type_slot(ast, text, c, dp.ty, ap, names, tids, bound, sp) };
+    if let Some(re) = fe.ret_ty { unify_type_slot(ast, text, c, re, ret, names, tids, bound, sp) } };
+
