@@ -1,0 +1,188 @@
+// Automatic unused-import pruner for Lain-Lang.
+// Usage:
+//   lainimports <file.lain> [--write] [--check]
+// Scans top-level `use import("...")::{ ... };` lists and removes any symbol
+// that never appears as an identifier token in the rest of the file.
+
+let io = import("std::io");
+let fs = import("std::fs");
+let cli = import("std::cli");
+let str = import("std::str");
+use cli::{ cli_env };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+
+let is_ident_char = func(c: u8) -> bool {
+  return ((c >= 'a') and (c <= 'z'))
+    or ((c >= 'A') and (c <= 'Z'))
+    or ((c >= '0') and (c <= '9'))
+    or (c == '_');
+};
+
+let trim_range = func(s: Slice(u8), a: u64, b: u64) -> Slice(u8) {
+  let lo: u64 = a;
+  let hi: u64 = b;
+  while (lo < hi) and ((s[lo] == ' ') or (s[lo] == '\t') or (s[lo] == '\r') or (s[lo] == '\n')) {
+    lo = lo + 1;
+  };
+  while (hi > lo) and ((s[hi - 1] == ' ') or (s[hi - 1] == '\t') or (s[hi - 1] == '\r') or (s[hi - 1] == '\n')) {
+    hi = hi - 1;
+  };
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(s[0]) + lo), hi - lo);
+};
+
+let has_ident_word = func(hay: Slice(u8), needle: Slice(u8)) -> bool {
+  if (needle.len == 0) or (hay.len < needle.len) { return false; }
+  let limit: u64 = hay.len - needle.len;
+  let i: u64 = 0;
+  while i <= limit {
+    let ok: bool = true;
+    if (i > 0) and is_ident_char(hay[i - 1]) { ok = false; }
+    if ok and ((i + needle.len) < hay.len) and is_ident_char(hay[i + needle.len]) { ok = false; }
+    if ok {
+      let k: u64 = 0;
+      while k < needle.len {
+        if hay[i + k] != needle[k] { ok = false; break; }
+        k = k + 1;
+      };
+      if ok { return true; }
+    }
+    i = i + 1;
+  };
+  return false;
+};
+
+let find_header_end = func(src: Slice(u8)) -> u64 {
+  let i: u64 = 0;
+  let in_use: bool = false;
+  let body_start: u64 = 0;
+  while i < src.len {
+    let line_start: u64 = i;
+    while (i < src.len) and (src[i] != '\n') { i = i + 1; };
+    let line_end: u64 = i;
+    if (i < src.len) and (src[i] == '\n') { i = i + 1; }
+    let tr: Slice(u8) = trim_range(src, line_start, line_end);
+    if in_use {
+      if (tr.len > 0) and (tr[tr.len - 1] == ';') {
+        in_use = false;
+        body_start = i;
+      }
+    } else if str::starts_with(tr, "use import(") {
+      if (tr.len > 0) and (tr[tr.len - 1] == ';') {
+        body_start = i;
+      } else {
+        in_use = true;
+      }
+    } else if (tr.len == 0) or str::starts_with(tr, "//") {
+      continue;
+    } else if str::starts_with(tr, "let ") and str::contains(tr, "import(") {
+      body_start = i;
+    } else {
+      break;
+    }
+  };
+  return body_start;
+};
+
+let prune_file = func(src: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> u64 {
+  let h_end: u64 = find_header_end(src);
+  let body: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(src[0]) + h_end), src.len - h_end);
+  let removed: u64 = 0;
+  let i: u64 = 0;
+  while i < h_end {
+    let p: u64 = i;
+    while (p < h_end) and ((src[p] == ' ') or (src[p] == '\t') or (src[p] == '\r') or (src[p] == '\n')) {
+      p = p + 1;
+    };
+    let rem: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(src[0]) + p), h_end - p);
+    if str::starts_with(rem, "use import(") {
+      // Find `::{` and `};`
+      let brace_open: u64 = p;
+      while (brace_open < h_end) and (src[brace_open] != '{') { brace_open = brace_open + 1; };
+      let brace_close: u64 = brace_open + 1;
+      while (brace_close < h_end) and (src[brace_close] != '}') { brace_close = brace_close + 1; };
+      let semi: u64 = brace_close + 1;
+      if (brace_close < h_end) and (semi < h_end) and (src[semi] == ';') {
+        let prefix: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(src[0]) + p), (brace_open + 1) - p);
+        let kept: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+        let c: u64 = brace_open + 1;
+        while c < brace_close {
+          let s0: u64 = c;
+          while (c < brace_close) and (src[c] != ',') { c = c + 1; };
+          let sym: Slice(u8) = trim_range(src, s0, c);
+          if sym.len > 0 {
+            if has_ident_word(body, sym) {
+              kept.push(sym);
+            } else {
+              removed = removed + 1;
+            }
+          }
+          c = c + 1;
+        };
+        if kept.len() > 0 {
+          out.extend_slice(prefix);
+          out.push(' ');
+          for ki in 0..kept.len() {
+            if ki > 0 { out.extend_slice(", "); }
+            out.extend_slice(kept.get(ki));
+          };
+          out.extend_slice(" };\n");
+        }
+        kept.drop();
+        i = semi + 1;
+        if (i < h_end) and (src[i] == '\r') { i = i + 1; }
+        if (i < h_end) and (src[i] == '\n') { i = i + 1; }
+        continue;
+      }
+    }
+    let line_start: u64 = i;
+    while (i < h_end) and (src[i] != '\n') { i = i + 1; };
+    if (i < h_end) and (src[i] == '\n') { i = i + 1; }
+    let ln: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), ptr_of(src[0]) + line_start), i - line_start);
+    out.extend_slice(ln);
+  };
+  out.extend_slice(body);
+  return removed;
+};
+
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    let av: Slice(Slice(u8)) = cli::args();
+    let path: Slice(u8) = "";
+    let want_write: bool = false;
+    let want_check: bool = false;
+    for i in 0..av.len {
+      let s: Slice(u8) = av[i];
+      if str::eq(s, "--write") { want_write = true; }
+      else if str::eq(s, "--check") { want_check = true; }
+      else if path.len == 0 { path = s; }
+    };
+    if path.len == 0 {
+      io.eprint("usage: lainimports <file.lain> [--write] [--check]\n");
+      return 1;
+    }
+    let src: Vec(u8) = Vec(u8)::new();
+    let ok_r: bool = handle fs::read_all_file(path, mut_of(src)) with { return(v) => v, oom(_) => false };
+    if ok_r == false {
+      io.eprint(f"error: cannot read {path}\n");
+      src.drop();
+      return 1;
+    }
+    let out: Vec(u8) = Vec(u8)::new();
+    let removed: u64 = handle prune_file(src.as_slice(), mut_of(out)) with { return(v) => v, oom(_) => 0 };
+    if want_write and (removed > 0) {
+      let _w: bool = fs::write_bytes(path, out.as_slice());
+      io::println(f"{path}: pruned {removed} unused imports");
+    } else if want_check and (removed > 0) {
+      io.eprint(f"{path}: {removed} unused imports (run lainimports --write)\n");
+      src.drop();
+      out.drop();
+      return 1;
+    } else {
+      io::println(f"{path}: {removed} unused imports");
+    }
+    src.drop();
+    out.drop();
+    0
+  };
+};
