@@ -1,0 +1,202 @@
+// Signature conformance checking and witness search helpers (split from types.lain).
+
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend::syntax::span")::{ Span, SourceId };
+use import("frontend::ast::model")::{ AstModule, Expr, ExprId, FieldDef };
+use import("frontend::sema::hir")::{ TypeId, SemaFail };
+use import("frontend::sema::resolve")::{ Scope, SymKind };
+use import("frontend::sema::ctx")::{
+  ActiveMod, ConstDecl, Ctx, SigDefInfo, const_init_expr, is_type_param_expr, sema_note
+};
+use import("frontend::sema::type_ops")::{ assign_compat, fn_matches_ptr, same_type };
+use import("frontend::sema::symbols")::{ mod_lookup };
+
+pub {
+  let mod_self_opt = func(c: Mut(Ctx), mi: u32) -> Option(TypeId) {
+    return c.modules.get(mi as u64).self_tid;
+  };
+
+  let pop_type_params_and_witnesses = func(c: Mut(Ctx), wcount: u64) {
+    for _i in (0 as u64)..wcount { c.active_mods.pop() };
+    Scope::pop_scope(mut_of(c.type_params));
+  };
+
+  let sig_declares_self = func(ast: Ref(AstModule()), text: Slice(u8), sig: SigDefInfo) -> bool {
+    for i in 0..(sig.items.len as u64) {
+      if eq(Span::slice(ast.fields.get((sig.items.start as u64) + i).name, text), "Self") { return true }
+    };
+    return false;
+  };
+
+  // Record diagnostic pair when signature conformance fails.
+  let sig_note = func(c: Mut(Ctx), explain: bool, nm: Slice(u8), why: Slice(u8)) -> bool {
+    if explain {
+      sema_note(c, nm);
+      sema_note(c, why);
+    }
+    return false;
+  };
+
+  let check_sig_member = func(
+    ast: Ref(AstModule()),
+    text: Slice(u8),
+    c: Mut(Ctx),
+    mi: u32,
+    fd: FieldDef,
+    has_bound_self: bool,
+    explain: bool,
+    rt_cb: Fn((Ref(AstModule()), Slice(u8), Mut(u8), u32, u32, u32) -> u32 !{ OomErr, SemaFail }),
+  ) !{ OomErr, SemaFail } -> bool {
+    if is_type_param_expr(ast, text, fd.ty) == false { return true }
+    let nm: Slice(u8) = Span::slice(fd.name, text);
+    let Some(sym) = mod_lookup(c, mi, nm) else { return sig_note(c, explain, nm, "SigMismatch: missing member") };
+    if (eq(nm, "Self") and has_bound_self) and (explain == false) { return true }
+    match sym.kind {
+      BuiltinTy(_) | StructDef(_) | EnumDef(_) | SigDef(_) | EffectDef(_) | ModuleDef(_) => {
+        Scope::define(mut_of(c.type_params), nm, sym.kind, fd.name);
+      },
+      ConstVal(ci) => {
+        let ce_id: ExprId = const_init_expr(ast, c, ci);
+        let ce_ex: Expr = ast.exprs.get(ce_id.idx as u64);
+        let is_er_decl: bool = match ast.exprs.get(fd.ty.idx as u64) {
+          Ident(tsp) => eq(Span::slice(tsp, text), "EffectRow"),
+          _ => false,
+        };
+        if is_er_decl {
+          if match ce_ex { EffectRow(_) => false, _ => true } { return sig_note(c, explain, nm, "SigMismatch: expected EffectRow") }
+          Scope::define(mut_of(c.type_params), nm, SymKind::ConstVal(ci), fd.name);
+          return true;
+        }
+        let bad_const: bool = match ce_ex { Lit(_) => true, EffectRow(_) => true, _ => false };
+        if bad_const and (explain == false) { return false }
+        let raw_c: Mut(u8) = ptr_cast(Mut(u8), mut_of(deref(c)));
+        let rtid: TypeId = TypeId { idx: rt_cb(ast, text, raw_c, ce_id.idx, fd.span.start, fd.span.end) };
+        Scope::define(mut_of(c.type_params), nm, SymKind::BuiltinTy(rtid), fd.name);
+      },
+      _ => { return sig_note(c, explain, nm, "SigMismatch: invalid type member") },
+    };
+    return true;
+  };
+
+  let check_sig_type = func(
+    ast: Ref(AstModule()),
+    text: Slice(u8),
+    c: Mut(Ctx),
+    mi: u32,
+    fd: FieldDef,
+    sig_mod: u32,
+    explain: bool,
+    rt_cb: Fn((Ref(AstModule()), Slice(u8), Mut(u8), u32, u32, u32) -> u32 !{ OomErr, SemaFail }),
+  ) !{ OomErr, SemaFail } -> bool {
+    if is_type_param_expr(ast, text, fd.ty) { return true }
+    let nm: Slice(u8) = Span::slice(fd.name, text);
+    let saved_cm: u32 = c.cur_mod;
+    c.cur_mod = sig_mod;
+    let raw_c: Mut(u8) = ptr_cast(Mut(u8), mut_of(deref(c)));
+    let want_tid: TypeId = TypeId { idx: rt_cb(ast, text, raw_c, fd.ty.idx, fd.span.start, fd.span.end) };
+    c.cur_mod = saved_cm;
+    let Some(sym) = mod_lookup(c, mi, nm) else { return false };
+    match sym.kind {
+      Func(fid) => {
+        let FnPtr(fpi) = c.hir.types.get(want_tid.idx as u64) else { return sig_note(c, explain, nm, "SigMismatch: expected fn") };
+        if fn_matches_ptr(c, fid.idx, fpi) { return true }
+        return sig_note(c, explain, nm, "SigMismatch: fn signature or effects mismatch");
+      },
+      ConstVal(ci) => {
+        let cv: ConstDecl = c.consts.get(ci as u64);
+        if assign_compat(c, want_tid, cv.ty) { return true }
+        return sig_note(c, explain, nm, "SigMismatch: const type mismatch");
+      },
+      GenericFn(_) => { return true },
+      _ => { return sig_note(c, explain, nm, "SigMismatch: member kind mismatch") },
+    }
+  };
+
+  let check_module_sig_with = func(
+    ast: Ref(AstModule()),
+    text: Slice(u8),
+    c: Mut(Ctx),
+    mi: u32,
+    sig: SigDefInfo,
+    self_tid: Option(TypeId),
+    explain: bool,
+    rt_cb: Fn((Ref(AstModule()), Slice(u8), Mut(u8), u32, u32, u32) -> u32 !{ OomErr, SemaFail }),
+  ) !{ OomErr, SemaFail } -> bool {
+    if sig_declares_self(ast, text, sig) {
+      if let Some(st) = self_tid {
+        let Some(mst) = mod_self_opt(c, mi) else { return false };
+        if same_type(c, mst, st) == false { return false }
+      }
+    }
+    Scope::push_scope(mut_of(c.type_params));
+    for stp_i in (0 as u32)..sig.tp_len {
+      let sp_nm: Span = c.sig_tp_names.get((sig.tp_start + stp_i) as u64);
+      Scope::define(mut_of(c.type_params), Span::slice(sp_nm, text), SymKind::BuiltinTy(c.sig_tp_tids.get((sig.tp_start + stp_i) as u64)), sp_nm);
+    };
+    let has_bound_self: bool = false;
+    if let Some(mst) = mod_self_opt(c, mi) {
+      Scope::define(mut_of(c.type_params), "Self", SymKind::BuiltinTy(mst), Span::empty(SourceId { idx: 0 }, 0 as u32));
+      has_bound_self = true;
+    }
+    let ok: bool = true;
+    for i in 0..(sig.items.len as u64) {
+      if check_sig_member(ast, text, c, mi, ast.fields.get((sig.items.start as u64) + i), has_bound_self, explain, rt_cb) == false { ok = false }
+    };
+    if ok or explain {
+      for j in 0..(sig.items.len as u64) {
+        if check_sig_type(ast, text, c, mi, ast.fields.get((sig.items.start as u64) + j), sig.def_mod, explain, rt_cb) == false { ok = false }
+      }
+    }
+    Scope::pop_scope(mut_of(c.type_params));
+    return ok;
+  };
+
+  let search_witness_mod = func(
+    ast: Ref(AstModule()),
+    text: Slice(u8),
+    c: Mut(Ctx),
+    sig: SigDefInfo,
+    self_tid: Option(TypeId),
+    ambig: Mut(bool),
+    rt_cb: Fn((Ref(AstModule()), Slice(u8), Mut(u8), u32, u32, u32) -> u32 !{ OomErr, SemaFail }),
+  ) !{ OomErr, SemaFail } -> Option(u32) {
+    let best: i64 = -1 as i64;
+    let best_mi: u32 = 0;
+    let cands: u64 = 0;
+    let ci: i64 = (c.active_mods.len() as i64) - 1;
+    while ci >= 0 {
+      let am: ActiveMod = c.active_mods.get(ci as u64);
+      if check_module_sig_with(ast, text, c, am.mi, sig, self_tid, false, rt_cb) {
+        let ad: i64 = am.depth as i64;
+        if (best < 0) or (ad < best) {
+          best = ad;
+          best_mi = am.mi;
+          cands = 1;
+        } else if (ad == best) and (am.mi != best_mi) {
+          cands = cands + 1;
+        }
+      }
+      ci = ci - 1;
+    };
+    if cands > 1 {
+      deref(ambig) = true;
+      return Option(u32)::none();
+    }
+    if cands == 1 { return Option(u32)::some(best_mi) }
+    let mcands: u64 = 0;
+    let mbest: u32 = 0;
+    for mi in 0..deref(c).modules.len() {
+      if check_module_sig_with(ast, text, c, mi as u32, sig, self_tid, false, rt_cb) {
+        mbest = mi as u32;
+        mcands = mcands + 1;
+      }
+    };
+    if mcands > 1 {
+      deref(ambig) = true;
+      return Option(u32)::none();
+    }
+    return if mcands == 1 { Option(u32)::some(mbest) } else { Option(u32)::none() };
+  };
+};

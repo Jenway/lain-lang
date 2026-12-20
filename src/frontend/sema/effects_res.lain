@@ -1,0 +1,110 @@
+// Effect symbol resolution, effect-row checks, and inference helpers (split from types.lain).
+
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+let en = import("std::enum");
+use import("frontend::syntax::span")::{ Span };
+use import("frontend::ast::model")::{ AstModule, IdRange, ExprId, FuncExpr };
+use import("frontend::sema::hir")::{ HirRange, SemaFail };
+use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
+use import("frontend::sema::ctx")::{
+  ConstDecl, Ctx, extract_returned_expr, no_name, void_t
+};
+use import("frontend::sema::symbols")::{ lookup_type_sym, mod_lookup, resolve_path_sym };
+
+pub {
+  let BuiltinEff = enum(u8) { Trap, OomErr, OomOf };
+
+  let eff_callee_name = func(ast: Ref(AstModule()), text: Slice(u8), e: ExprId) -> Slice(u8) {
+    return match ast.exprs.get(e.idx as u64) {
+      Ident(nsp) => Span::slice(nsp, text),
+      Path(p) => if p.len == 0 { no_name() } else { Span::slice(ast.path_segs.get((p.start as u64) + (p.len as u64) - 1), text) },
+      _ => no_name(),
+    };
+  };
+
+  let functor_fn_of = func(ast: Ref(AstModule()), c: Mut(Ctx), gidx: u32) -> Option(FuncExpr) {
+    let Let(x) = ast.decls.get(c.generic_fns.get(gidx as u64).decl_id as u64) else { return Option(FuncExpr)::none() };
+    return match ast.exprs.get(x.init.idx as u64) {
+      Func(fe) => Option(FuncExpr)::some(fe),
+      _ => Option(FuncExpr)::none(),
+    };
+  };
+
+  let functor_ops_of = func(ast: Ref(AstModule()), c: Mut(Ctx), gidx: u32) -> Option(IdRange) {
+    let Some(fe) = functor_fn_of(ast, c, gidx) else { return Option(IdRange)::none() };
+    let ok: bool = false;
+    let rex: ExprId = extract_returned_expr(ast, fe.body, mut_of(ok));
+    if ok == false { return Option(IdRange)::none() }
+    return match ast.exprs.get(rex.idx as u64) {
+      EffectLit(r) => Option(IdRange)::some(r),
+      _ => Option(IdRange)::none(),
+    };
+  };
+
+  let effect_sym_of = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId) -> Option(SymEntry) {
+    return match ast.exprs.get(e.idx as u64) {
+      Ident(nsp) => lookup_type_sym(c, Span::slice(nsp, text)),
+      Path(r) => resolve_path_sym(ast, text, c, r),
+      Field(f) => if let Some(be) = effect_sym_of(ast, text, c, f.base) {
+        match be.kind {
+          ModuleDef(mi) => mod_lookup(c, mi, Span::slice(f.field, text)),
+          _ => Option(SymEntry)::none(),
+        }
+      } else {
+        Option(SymEntry)::none()
+      },
+      _ => Option(SymEntry)::none(),
+    };
+  };
+
+  let eff_allowed = func(c: Mut(Ctx), eidx: u32) !{ OomErr } -> bool {
+    let ename: Slice(u8) = c.effects.get(eidx as u64).name;
+    if en::from_name(BuiltinEff, ename).is_some() { return true }
+    for hi in 0..c.handled_effs.len() {
+      if c.handled_effs.get(hi) == eidx {
+        c.used_handle_effs.push(eidx);
+        return true;
+      }
+    };
+    for ci in 0..c.cur_effs.len() {
+      if c.cur_effs.get(ci) == eidx { return true }
+    };
+    if c.open_effs {
+      c.cur_effs.push(eidx);
+      return true;
+    }
+    return false;
+  };
+
+  let absorb_inferred_effs = func(c: Mut(Ctx), fidx: u32, ebase: u64) !{ OomErr } {
+    if (fidx as u64) >= c.fn_eff_ranges.len() { return }
+    let start: u32 = c.fn_effs.len() as u32;
+    for i in ebase..c.cur_effs.len() {
+      let e: u32 = c.cur_effs.get(i);
+      let seen: bool = false;
+      for j in (start as u64)..c.fn_effs.len() {
+        if c.fn_effs.get(j) == e { seen = true }
+      };
+      if seen == false { c.fn_effs.push(e) }
+    };
+    c.fn_eff_ranges.set(fidx as u64, HirRange { start: start, len: (c.fn_effs.len() as u32) - start });
+  };
+
+  let is_effect_row_expr = func(ast: Ref(AstModule()), text: Slice(u8), e: ExprId) -> bool {
+    return match ast.exprs.get(e.idx as u64) {
+      Ident(sp) => eq(Span::slice(sp, text), "EffectRow"),
+      _ => false,
+    };
+  };
+
+  let bind_effect_row_const = func(c: Mut(Ctx), name: Slice(u8), estart: u32, elen: u32, sp: Span) !{ OomErr, SemaFail } {
+    let cidx: u32 = c.consts.len() as u32;
+    c.consts.push(ConstDecl {
+      decl_id: 0, is_pub: false, evaluated: false, is_global: false,
+      has_effs: true, eff_start: estart, eff_len: elen, ty: void_t(), val: 0, mod_idx: 0 as u32
+    });
+    Scope::define(mut_of(c.type_params), name, SymKind::ConstVal { cidx }, sp);
+  };
+};
