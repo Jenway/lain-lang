@@ -64,33 +64,33 @@ let lib_table_new = func() -> LibCacheTable {
   };
 };
 
-let lib_table_deinit = func(t: Mut(LibCacheTable)) {
-  t.syms.drop();
-  t.sym_hashes.drop();
-  t.archives.drop();
-  t.links.drop();
-  for i in 0..t.raw_bufs.len() {
-    let b: Mut(Vec(u8)) = t.raw_bufs.get_mut(i);
-    b.drop();
+let lib_table_deinit = func(tbl: Mut(LibCacheTable)) {
+  tbl.syms.drop();
+  tbl.sym_hashes.drop();
+  tbl.archives.drop();
+  tbl.links.drop();
+  for i in 0..tbl.raw_bufs.len() {
+    let buf: Mut(Vec(u8)) = tbl.raw_bufs.get_mut(i);
+    buf.drop();
   };
-  t.raw_bufs.drop();
+  tbl.raw_bufs.drop();
 };
 
-let fnv1a_bytes = func(h_in: u64, s: Slice(u8)) -> u64 {
-  let h: u64 = h_in;
-  for i in 0..s.len {
-    h = h ^ (s[i] as u64);
-    h = h * 1099511628211;
+let fnv1a_bytes = func(h_in: u64, text: Slice(u8)) -> u64 {
+  let hash: u64 = h_in;
+  for i in 0..text.len {
+    hash = hash ^ (text[i] as u64);
+    hash = hash * 1099511628211;
   };
-  return h;
+  return hash;
 };
 
-let push_hex8 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+let push_hex8 = func(out: Mut(Vec(u8)), val: u64) !{ OomErr } {
   let hex: Slice(u8) = "0123456789abcdef";
   let i: u64 = 8;
   while i > 0 {
     i = i - 1;
-    let nib: u64 = (v >> (i * 4)) & 15;
+    let nib: u64 = (val >> (i * 4)) & 15;
     out.push(hex[nib]);
   };
 };
@@ -98,17 +98,17 @@ let push_hex8 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
 let normalize_file_path = func(raw: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
   out.clear();
   for i in 0..raw.len {
-    let b: u8 = raw[i];
-    out.push(if b == '\\' { '/' } else { b });
+    let ch: u8 = raw[i];
+    out.push(if ch == '\\' { '/' } else { ch });
   };
   // If path contains "/std/", normalize to "std/..." so cache is portable across workspaces
-  let s: Slice(u8) = out.as_slice();
-  if s.len >= 5 {
+  let cleaned: Slice(u8) = out.as_slice();
+  if cleaned.len >= 5 {
     let k: u64 = 0;
-    while (k + 5) <= s.len {
-      if (s[k] == '/') and (s[k + 1] == 's') and (s[k + 2] == 't') and (s[k + 3] == 'd') and (s[k + 4] == '/') {
+    while (k + 5) <= cleaned.len {
+      if (cleaned[k] == '/') and (cleaned[k + 1] == 's') and (cleaned[k + 2] == 't') and (cleaned[k + 3] == 'd') and (cleaned[k + 4] == '/') {
         let trimmed: Vec(u8) = Vec(u8)::new();
-        for j in (k + 1)..s.len { trimmed.push(s[j]); };
+        for j in (k + 1)..cleaned.len { trimmed.push(cleaned[j]); };
         out.clear();
         for j in 0..trimmed.len() { out.push(trimmed.get(j)); };
         trimmed.drop();
@@ -131,6 +131,33 @@ let find_marker_for = func(markers: Ref(Vec(FileMarker)), pos: u64) -> Slice(u8)
   return markers.get(lo - 1).norm_path;
 };
 
+let push_fn_lib_sym = func(
+  hir_fn: Ref(HirFn), fpath: Slice(u8), seen_hashes: Mut(Vec(u64)),
+  out_syms: Mut(Vec(Slice(u8))), sym_pool: Mut(Vec(u8)), tmp: Mut(Vec(u8))
+) !{ OomErr } {
+  let hash: u64 = 14695981039346656037;
+  hash = fnv1a_bytes(hash, fpath);
+  hash = fnv1a_bytes(hash, "::");
+  hash = fnv1a_bytes(hash, hir_fn.name);
+  // Check for duplicate (e.g. same fn name in two submodules of same file) -> skip ambiguous
+  for si in 0..seen_hashes.len() {
+    if seen_hashes.get(si) == hash {
+      out_syms.push("");
+      return;
+    }
+  };
+  seen_hashes.push(hash);
+  tmp.clear();
+  let pfx: Slice(u8) = "lain__lib__";
+  for k in 0..pfx.len { tmp.push(pfx[k]); };
+  for k in 0..hir_fn.name.len { tmp.push(hir_fn.name[k]); };
+  tmp.push('_');
+  push_hex8(tmp, hash & 4294967295);
+  let ps: u64 = sym_pool.len();
+  for k in 0..tmp.len() { sym_pool.push(tmp.get(k)); };
+  out_syms.push(make_slice(Slice(u8), ptr_offset(sym_pool.as_slice().ptr, ps), tmp.len()));
+};
+
 let build_fn_lib_syms = func(hir: Ref(HirModule), exp_text: Slice(u8), out_syms: Mut(Vec(Slice(u8))), sym_pool: Mut(Vec(u8))) !{ OomErr } {
   let markers: Vec(FileMarker) = Vec(FileMarker)::new();
   let m_pool: Vec(u8) = Vec(u8)::new();
@@ -139,35 +166,11 @@ let build_fn_lib_syms = func(hir: Ref(HirModule), exp_text: Slice(u8), out_syms:
   let tmp: Vec(u8) = Vec(u8)::new();
   let seen_hashes: Vec(u64) = Vec(u64)::new();
   for i in 0..n {
-    let f: HirFn = hir.fn_at(HirFnId { idx: i as u32 });
-    if (f.is_gen_inst == false) and (f.is_extern == false) and (f.link_name.len == 0) and (f.name.len > 0) and (str::starts_with(f.name, "__") == false) {
-      let fpath: Slice(u8) = find_marker_for(ref_of(markers), f.span.start as u64);
+    let hir_fn: HirFn = hir.fn_at(HirFnId { idx: i as u32 });
+    if (!hir_fn.is_gen_inst) and (!hir_fn.is_extern) and (hir_fn.link_name.len == 0) and (hir_fn.name.len > 0) and (!str::starts_with(hir_fn.name, "__")) {
+      let fpath: Slice(u8) = find_marker_for(ref_of(markers), hir_fn.span.start as u64);
       if fpath.len > 0 {
-        let h: u64 = 14695981039346656037;
-        h = fnv1a_bytes(h, fpath);
-        h = fnv1a_bytes(h, "::");
-        h = fnv1a_bytes(h, f.name);
-        // Check for duplicate (e.g. same fn name in two submodules of same file) -> skip ambiguous
-        let dup: bool = false;
-        for si in 0..seen_hashes.len() {
-          if seen_hashes.get(si) == h {
-            dup = true;
-            break; }
-        };
-        if dup == false {
-          seen_hashes.push(h);
-          tmp.clear();
-          let pfx: Slice(u8) = "lain__lib__";
-          for k in 0..pfx.len { tmp.push(pfx[k]); };
-          for k in 0..f.name.len { tmp.push(f.name[k]); };
-          tmp.push('_');
-          push_hex8(mut_of(tmp), h & 4294967295);
-          let ps: u64 = sym_pool.len();
-          for k in 0..tmp.len() { sym_pool.push(tmp.get(k)); };
-          out_syms.push(make_slice(Slice(u8), ptr_offset(sym_pool.as_slice().ptr, ps), tmp.len()));
-        } else {
-          out_syms.push("");
-        }
+        push_fn_lib_sym(ref_of(hir_fn), fpath, mut_of(seen_hashes), out_syms, sym_pool, mut_of(tmp));
       } else {
         out_syms.push("");
       }
@@ -181,15 +184,15 @@ let build_fn_lib_syms = func(hir: Ref(HirModule), exp_text: Slice(u8), out_syms:
   m_pool.drop();
 };
 
-let proc_is_lib_exportable = func(m: Ref(IrModule), p: Ref(Proc)) -> bool {
-  for pc in 0..p.insts.len() {
-    let ins: Ref(Inst) = p.insts.get_ref(pc);
+let proc_is_lib_exportable = func(ir: Ref(IrModule), proc: Ref(Proc)) -> bool {
+  for pc in 0..proc.insts.len() {
+    let ins: Ref(Inst) = proc.insts.get_ref(pc);
     if (ins.op == Op::SymAddr) and (ins.aux == 0) {
       return false;
     }
     if ins.op == Op::Call {
-      if ins.a < m.procs.len() {
-        let callee: Ref(Proc) = m.procs.get_ref(ins.a);
+      if ins.a < ir.procs.len() {
+        let callee: Ref(Proc) = ir.procs.get_ref(ins.a);
         if callee.is_extern and (str::starts_with(callee.link_name, "__cap_") or str::starts_with(callee.link_name, "lain_vm_")) {
           return false;
         }
@@ -201,7 +204,7 @@ let proc_is_lib_exportable = func(m: Ref(IrModule), p: Ref(Proc)) -> bool {
 
 let load_lmeta_file = func(path: Slice(u8), tbl: Mut(LibCacheTable)) !{ OomErr } -> bool {
   let buf: Vec(u8) = Vec(u8)::new();
-  if fs::read_all_file(path, mut_of(buf)) == false {
+  if !fs::read_all_file(path, mut_of(buf)) {
     buf.drop();
     return false;
   }
@@ -234,11 +237,11 @@ let load_lmeta_file = func(path: Slice(u8), tbl: Mut(LibCacheTable)) !{ OomErr }
 
 let lib_table_find_sym = func(tbl: Ref(LibCacheTable), sym: Slice(u8)) -> Slice(u8) {
   if sym.len == 0 { return ""; }
-  let h: u64 = fnv1a_bytes(14695981039346656037, sym);
+  let hash: u64 = fnv1a_bytes(14695981039346656037, sym);
   for i in 0..tbl.sym_hashes.len() {
-    if tbl.sym_hashes.get(i) == h {
-      let s: Slice(u8) = tbl.syms.get(i);
-      if str::eq(s, sym) { return s; }
+    if tbl.sym_hashes.get(i) == hash {
+      let found: Slice(u8) = tbl.syms.get(i);
+      if str::eq(found, sym) { return found; }
     }
   };
   return "";
@@ -262,11 +265,11 @@ let write_lmeta_file = func(path: Slice(u8), archive_path: Slice(u8), ir: Ref(Ir
     out.push('\n');
   };
   for pi in 0..ir.procs.len() {
-    let p: Ref(Proc) = ir.procs.get_ref(pi);
-    if (p.is_extern == false) and str::starts_with(p.link_name, "lain__lib__") {
+    let proc: Ref(Proc) = ir.procs.get_ref(pi);
+    if (!proc.is_extern) and str::starts_with(proc.link_name, "lain__lib__") {
       let fp: Slice(u8) = "FN ";
       for k in 0..fp.len { out.push(fp[k]); };
-      for k in 0..p.link_name.len { out.push(p.link_name[k]); };
+      for k in 0..proc.link_name.len { out.push(proc.link_name[k]); };
       out.push('\n');
     }
   };

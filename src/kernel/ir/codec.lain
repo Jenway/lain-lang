@@ -5,29 +5,29 @@ let simd = import("std::simd");
 use mem::{ OomErr };
 use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, MemAxiom, IrMeta, find_proc };
 
-let push_var = func(buf: Mut(Vec(u8)), v_in: u64) !{ OomErr } {
-  let v: u64 = v_in;
-  while v >= 128 {
-    buf.push(((v & 127) | 128) as u8);
-    v = v >> 7;
+let push_var = func(buf: Mut(Vec(u8)), value_in: u64) !{ OomErr } {
+  let value: u64 = value_in;
+  while value >= 128 {
+    buf.push(((value & 127) | 128) as u8);
+    value = value >> 7;
   };
-  buf.push(v as u8);
+  buf.push(value as u8);
 };
 
-let push_u32 = func(buf: Mut(Vec(u8)), v: u32) !{ OomErr } {
-  buf.push((v & 255) as u8);
-  buf.push(((v >> 8) & 255) as u8);
-  buf.push(((v >> 16) & 255) as u8);
-  buf.push(((v >> 24) & 255) as u8);
+let push_u32 = func(buf: Mut(Vec(u8)), word: u32) !{ OomErr } {
+  buf.push((word & 255) as u8);
+  buf.push(((word >> 8) & 255) as u8);
+  buf.push(((word >> 16) & 255) as u8);
+  buf.push(((word >> 24) & 255) as u8);
 };
 
-let push_bytes = func(buf: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
-  push_var(buf, s.len);
-  for i in 0..s.len { buf.push(s[i]); };
+let push_bytes = func(buf: Mut(Vec(u8)), bytes: Slice(u8)) !{ OomErr } {
+  push_var(buf, bytes.len);
+  for i in 0..bytes.len { buf.push(bytes[i]); };
 };
 
-let push_ty = func(buf: Mut(Vec(u8)), t: Ty) !{ OomErr } {
-  match t {
+let push_ty = func(buf: Mut(Vec(u8)), ty: Ty) !{ OomErr } {
+  match ty {
     Void => { buf.push(0); },
     Bits(n) => {
       if n == 1 { buf.push(5); }
@@ -56,6 +56,39 @@ let push_ty = func(buf: Mut(Vec(u8)), t: Ty) !{ OomErr } {
   };
 };
 
+let lz_match_len = func(src: Slice(u8), pos: u64, prev: u64, max_len: u64) -> u64 {
+  let limit: u64 = if max_len > 18 { 18 } else { max_len };
+
+  let ml: u64 = 0;
+  if (pos + 16) > src.len {
+    while (ml < limit) and (src[pos + ml] == src[prev + ml]) {
+      ml = ml + 1;
+    };
+    return ml;
+  };
+
+  let va: Simd(u8, 16) = simd.load_u8x16(src.ptr + pos);
+  let vb: Simd(u8, 16) = simd.load_u8x16(src.ptr + prev);
+  let mask: u32 = simd.eq_mask_u8x16(va, vb);
+  if mask != (65535 as u32) {
+    ml = simd.ctz_u32(mask ^ (65535 as u32)) as u64;
+    return if ml > limit { limit } else { ml };
+  };
+  ml = if limit < 16 { limit } else { 16 };
+  while (ml < limit) and (src[pos + ml] == src[prev + ml]) {
+    ml = ml + 1;
+  };
+  return ml;
+};
+
+let lz_candidate_len = func(src: Slice(u8), pos: u64, prev: u64, max_len: u64) -> u64 {
+  if prev >= pos { return 0; }
+  if (pos - prev) > 4096 { return 0; }
+  let ml: u64 = lz_match_len(src, pos, prev, max_len);
+  if ml < 3 { return 0; }
+  return ml;
+};
+
 let lz_compress = func(src: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
   let n: u64 = src.len;
   let ht: Vec(i64) = Vec(i64)::filled(4096, -1 as i64);
@@ -69,43 +102,19 @@ let lz_compress = func(src: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
       let best_len: u64 = 0;
       let best_off: u64 = 0;
       if (pos + 3) <= n {
-        let h: u64 = (((src[pos] as u64) * 2654435761) ^ ((src[pos + 1] as u64) << 8) ^ (src[pos + 2] as u64)) & 4095;
-        let prev: i64 = ht.get(h);
-        ht.set(h, pos as i64);
-        if (prev >= 0) and ((pos - (prev as u64)) <= 4096) and (pos > (prev as u64)) {
-          let off: u64 = pos - (prev as u64);
-          let maxl: u64 = n - pos;
-          if maxl > 18 { maxl = 18; }
-          let ml: u64 = 0;
-          if (pos + 16) <= n {
-            let va: Simd(u8, 16) = simd.load_u8x16(src.ptr + pos);
-            let vb: Simd(u8, 16) = simd.load_u8x16(src.ptr + (prev as u64));
-            let mm: u32 = simd.eq_mask_u8x16(va, vb);
-            if mm != (65535 as u32) {
-              ml = simd.ctz_u32(mm ^ (65535 as u32)) as u64;
-              if ml > maxl { ml = maxl; }
-            } else {
-              ml = if maxl < 16 { maxl } else { 16 };
-              while (ml < maxl) and (src[pos + ml] == src[(prev as u64) + ml]) {
-                ml = ml + 1;
-              };
-            }
-          } else {
-            while (ml < maxl) and (src[pos + ml] == src[(prev as u64) + ml]) {
-              ml = ml + 1;
-            };
-          }
-          if ml >= 3 {
-            best_len = ml;
-            best_off = off;
-          }
+        let hash: u64 = (((src[pos] as u64) * 2654435761) ^ ((src[pos + 1] as u64) << 8) ^ (src[pos + 2] as u64)) & 4095;
+        let prev: i64 = ht.get(hash);
+        ht.set(hash, pos as i64);
+        if prev >= 0 {
+          best_len = lz_candidate_len(src, pos, prev as u64, n - pos);
+          best_off = pos - (prev as u64);
         }
       }
       if best_len >= 3 {
         tag = tag | ((1 << bit) as u8);
-        let w: u64 = ((best_off - 1) << 4) | (best_len - 3);
-        blk.push((w & 255) as u8);
-        blk.push(((w >> 8) & 255) as u8);
+        let word: u64 = ((best_off - 1) << 4) | (best_len - 3);
+        blk.push((word & 255) as u8);
+        blk.push(((word >> 8) & 255) as u8);
         pos = pos + best_len;
       } else {
         blk.push(src[pos]);
@@ -140,19 +149,19 @@ let encode_lir = func(ir: Ref(IrModule), entry: Slice(u8), out: Mut(Vec(u8))) !{
   let nprocs: u64 = ir.procs.len();
   push_var(mut_of(raw), nprocs);
   for pi in 0..nprocs {
-    let p: Ref(Proc) = ir.procs.get_ref(pi);
-    push_bytes(mut_of(raw), p.name);
-    push_bytes(mut_of(raw), p.link_name);
-    raw.push(if p.is_extern { 1 } else { 0 });
-    push_ty(mut_of(raw), p.ret_ty);
-    push_var(mut_of(raw), p.val_count);
-    let np: u64 = p.params.len();
+    let proc: Ref(Proc) = ir.procs.get_ref(pi);
+    push_bytes(mut_of(raw), proc.name);
+    push_bytes(mut_of(raw), proc.link_name);
+    raw.push(if proc.is_extern { 1 } else { 0 });
+    push_ty(mut_of(raw), proc.ret_ty);
+    push_var(mut_of(raw), proc.val_count);
+    let np: u64 = proc.params.len();
     push_var(mut_of(raw), np);
-    for k in 0..np { push_ty(mut_of(raw), p.params.get(k)); };
-    let ni: u64 = p.insts.len();
+    for k in 0..np { push_ty(mut_of(raw), proc.params.get(k)); };
+    let ni: u64 = proc.insts.len();
     push_var(mut_of(raw), ni);
     for ii in 0..ni {
-      let ins: Ref(Inst) = p.insts.get_ref(ii);
+      let ins: Ref(Inst) = proc.insts.get_ref(ii);
       raw.push((ins.op as u64) as u8);
       let has_ty: bool = ins.ty != Ty::Void;
       let flags: u8 = 0;
@@ -172,9 +181,9 @@ let encode_lir = func(ir: Ref(IrModule), entry: Slice(u8), out: Mut(Vec(u8))) !{
       if ins.imm != 0 { push_var(mut_of(raw), ins.imm); }
       if ins.aux != 0 { push_var(mut_of(raw), ins.aux); }
     };
-    let nca: u64 = p.call_args.len();
+    let nca: u64 = proc.call_args.len();
     push_var(mut_of(raw), nca);
-    for ci in 0..nca { push_var(mut_of(raw), p.call_args.get(ci)); };
+    for ci in 0..nca { push_var(mut_of(raw), proc.call_args.get(ci)); };
   };
 
   let nlibs: u64 = ir.link_libs.len();
@@ -195,10 +204,10 @@ let encode_lir = func(ir: Ref(IrModule), entry: Slice(u8), out: Mut(Vec(u8))) !{
 };
 
 let rd_u8 = func(buf: Slice(u8), pos: Mut(u64)) -> u8 {
-  let p: u64 = deref(pos);
-  if p >= buf.len { return 0; }
-  deref(pos) = p + 1;
-  return buf[p];
+  let at: u64 = deref(pos);
+  if at >= buf.len { return 0; }
+  deref(pos) = at + 1;
+  return buf[at];
 };
 
 let rd_u16 = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
@@ -208,54 +217,54 @@ let rd_u16 = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
 };
 
 let rd_u32 = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
-  let b0: u64 = rd_u8(buf, pos) as u64;
-  let b1: u64 = rd_u8(buf, pos) as u64;
-  let b2: u64 = rd_u8(buf, pos) as u64;
-  let b3: u64 = rd_u8(buf, pos) as u64;
-  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  let byte0: u64 = rd_u8(buf, pos) as u64;
+  let byte1: u64 = rd_u8(buf, pos) as u64;
+  let byte2: u64 = rd_u8(buf, pos) as u64;
+  let byte3: u64 = rd_u8(buf, pos) as u64;
+  return byte0 | (byte1 << 8) | (byte2 << 16) | (byte3 << 24);
 };
 
 let rd_var = func(buf: Slice(u8), pos: Mut(u64)) -> u64 {
-  let v: u64 = 0;
+  let value: u64 = 0;
   let sh: u64 = 0;
   while deref(pos) < buf.len {
-    let b: u8 = rd_u8(buf, pos);
-    v = v | (((b & 127) as u64) << sh);
-    if (b & 128) == 0 { return v; }
+    let byte: u8 = rd_u8(buf, pos);
+    value = value | (((byte & 127) as u64) << sh);
+    if (byte & 128) == 0 { return value; }
     sh = sh + 7;
   };
-  return v;
+  return value;
 };
 
 let rd_str = func(buf: Slice(u8), pos: Mut(u64)) !{ OomErr } -> Slice(u8) {
   let n: u64 = rd_var(buf, pos);
   if n == 0 { return ""; }
   let ms: MutSlice(u8) = mem::alloc_slice(n);
-  let p: u64 = deref(pos);
-  let avail: u64 = if (p + n) <= buf.len { n } else { if p < buf.len { buf.len - p } else { 0 } };
+  let at: u64 = deref(pos);
+  let avail: u64 = if (at + n) <= buf.len { n } else { if at < buf.len { buf.len - at } else { 0 } };
   if avail > 0 {
-    mem::copy_bytes(ms.ptr, ptr_cast(Ref(u8), (buf.ptr as u64) + p), avail);
+    mem::copy_bytes(ms.ptr, ptr_cast(Ref(u8), (buf.ptr as u64) + at), avail);
   }
-  deref(pos) = p + avail;
+  deref(pos) = at + avail;
   return make_slice(Slice(u8), ptr_cast(Ref(u8), ms.ptr), avail);
 };
 
 let rd_ty = func(buf: Slice(u8), pos: Mut(u64)) -> Ty {
-  let t: u8 = rd_u8(buf, pos);
-  if t == 0 { return Ty::Void; }
-  if t == 4 { return Ty::Addr; }
-  if t == 5 { return Ty::Bits(1); }
-  if t == 6 { return Ty::Bits(8); }
-  if t == 7 { return Ty::Bits(16); }
-  if t == 8 { return Ty::Bits(32); }
-  if t == 9 { return Ty::Bits(64); }
-  if t == 10 { return Ty::Float(32); }
-  if t == 11 { return Ty::Float(64); }
-  if t == 12 { return Ty::Vec(128); }
+  let tag: u8 = rd_u8(buf, pos);
+  if tag == 0 { return Ty::Void; }
+  if tag == 4 { return Ty::Addr; }
+  if tag == 5 { return Ty::Bits(1); }
+  if tag == 6 { return Ty::Bits(8); }
+  if tag == 7 { return Ty::Bits(16); }
+  if tag == 8 { return Ty::Bits(32); }
+  if tag == 9 { return Ty::Bits(64); }
+  if tag == 10 { return Ty::Float(32); }
+  if tag == 11 { return Ty::Float(64); }
+  if tag == 12 { return Ty::Vec(128); }
   let bits: u64 = rd_var(buf, pos);
-  if t == 1 { return Ty::Bits(bits as u8); }
-  if t == 2 { return Ty::Float(bits as u8); }
-  if t == 3 { return Ty::Vec(bits as u16); }
+  if tag == 1 { return Ty::Bits(bits as u8); }
+  if tag == 2 { return Ty::Float(bits as u8); }
+  if tag == 3 { return Ty::Vec(bits as u16); }
   return Ty::Void;
 };
 
@@ -267,15 +276,24 @@ let lz_decompress = func(src: Slice(u8), start_pos: u64, raw_len: u64, out: Mut(
     let bit: u64 = 0;
     while (bit < 8) and (pos < src.len) and (out.len() < raw_len) {
       if (tag & ((1 << bit) as u8)) != 0 {
-        let w: u64 = rd_u16(src, mut_of(pos));
-        let len: u64 = (w & 15) + 3;
-        let off: u64 = (w >> 4) + 1;
-        for _k in 0..len {
-          if out.len() < raw_len {
-            let cur_len: u64 = out.len();
-            let b: u8 = if cur_len >= off { out.get(cur_len - off) } else { 0 };
-            out.push(b);
-          }
+        let word: u64 = rd_u16(src, mut_of(pos));
+        let len: u64 = (word & 15) + 3;
+        let off: u64 = (word >> 4) + 1;
+        let cur_len: u64 = out.len();
+        let remaining: u64 = raw_len - cur_len;
+        let count: u64 = if len < remaining { len } else { remaining };
+        let missing: u64 = if off > cur_len { off - cur_len } else { 0 };
+        let zero_count: u64 = if missing < count { missing } else { count };
+        let zeroed: u64 = 0;
+        while zeroed < zero_count {
+          out.push(0 as u8);
+          zeroed = zeroed + 1;
+        };
+        let copied: u64 = zero_count;
+        while copied < count {
+          let clen: u64 = out.len();
+          out.push(out.get(clen - off));
+          copied = copied + 1;
         };
       } else {
         out.push(src[pos]);
@@ -335,12 +353,12 @@ let decode_lir_with_entry = func(src: Slice(u8), out_ir: Mut(IrModule), out_entr
       let fl: u8 = rd_u8(buf, mut_of(pos));
       let ty: Ty = if (fl & 1) != 0 { rd_ty(buf, mut_of(pos)) } else { Ty::Void };
       let dst: u64 = if (fl & 2) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
-      let a: u64 = if (fl & 4) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
-      let b: u64 = if (fl & 8) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
-      let c: u64 = if (fl & 16) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let field_a: u64 = if (fl & 4) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let field_b: u64 = if (fl & 8) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
+      let field_c: u64 = if (fl & 16) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
       let imm: u64 = if (fl & 32) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
       let aux: u64 = if (fl & 64) != 0 { rd_var(buf, mut_of(pos)) } else { 0 };
-      insts.push(Inst { op: op_u as Op, ty: ty, dst: dst, a: a, b: b, c: c, imm: imm, aux: aux });
+      insts.push(Inst { op: op_u as Op, ty: ty, dst: dst, a: field_a, b: field_b, c: field_c, imm: imm, aux: aux });
     };
     let nca: u64 = rd_var(buf, mut_of(pos));
     let call_args: Vec(u64) = Vec(u64)::new();
