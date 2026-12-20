@@ -1,0 +1,565 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("./store")::{ GraphStore, RegionRec, NodeRec, PortRec, WireRec, NodeKind, Polarity, TypeKind, CallRef };
+
+pub let ErrCode = enum {
+  ERR_OK
+  ERR_BAD_PORT
+  ERR_BAD_REGION
+  ERR_REGION_MISMATCH
+  ERR_POLARITY
+  ERR_PORT_OCCUPIED
+  ERR_TYPE_MISMATCH
+  ERR_LINEAR_VIOLATION
+  ERR_CYCLE
+  ERR_DANGLING_PORT
+  ERR_EFFECT_FIREWALL
+  ERR_NOT_COMMITTED
+};
+
+pub let VerifyDiag = struct {
+  code: ErrCode,
+  region: u64,
+  src: u64,
+  dst: u64,
+  node_id: u64,
+  src_ty: TypeKind,
+  dst_ty: TypeKind,
+  required_effects: u64,
+  allowed_effects: u64,
+  cycle: Vec(u64),
+  ports: Vec(u64)
+};
+
+pub let diag_empty = func(code: ErrCode) -> VerifyDiag {
+  return VerifyDiag {
+    code: code,
+    region: 0,
+    src: 0,
+    dst: 0,
+    node_id: 0,
+    src_ty: TypeKind::Void,
+    dst_ty: TypeKind::Void,
+    required_effects: 0,
+    allowed_effects: 0,
+    cycle: Vec(u64)::new(),
+    ports: Vec(u64)::new()
+  };
+};
+
+pub let diag_drop = func(d: Mut(VerifyDiag)) {
+  d.cycle.drop();
+  d.ports.drop();
+};
+
+let code_to_u64 = func(code: ErrCode) -> u64 {
+  return match code {
+    ErrCode::ERR_OK => 0,
+    ErrCode::ERR_BAD_PORT => 1,
+    ErrCode::ERR_BAD_REGION => 2,
+    ErrCode::ERR_REGION_MISMATCH => 3,
+    ErrCode::ERR_POLARITY => 4,
+    ErrCode::ERR_PORT_OCCUPIED => 5,
+    ErrCode::ERR_TYPE_MISMATCH => 6,
+    ErrCode::ERR_LINEAR_VIOLATION => 7,
+    ErrCode::ERR_CYCLE => 8,
+    ErrCode::ERR_DANGLING_PORT => 9,
+    ErrCode::ERR_EFFECT_FIREWALL => 10,
+    ErrCode::ERR_NOT_COMMITTED => 11,
+  };
+};
+
+let code_from_u64 = func(v: u64) -> ErrCode {
+  if v == 0 { return ErrCode::ERR_OK; }
+  if v == 1 { return ErrCode::ERR_BAD_PORT; }
+  if v == 2 { return ErrCode::ERR_BAD_REGION; }
+  if v == 3 { return ErrCode::ERR_REGION_MISMATCH; }
+  if v == 4 { return ErrCode::ERR_POLARITY; }
+  if v == 5 { return ErrCode::ERR_PORT_OCCUPIED; }
+  if v == 6 { return ErrCode::ERR_TYPE_MISMATCH; }
+  if v == 7 { return ErrCode::ERR_LINEAR_VIOLATION; }
+  if v == 8 { return ErrCode::ERR_CYCLE; }
+  if v == 9 { return ErrCode::ERR_DANGLING_PORT; }
+  if v == 10 { return ErrCode::ERR_EFFECT_FIREWALL; }
+  if v == 11 { return ErrCode::ERR_NOT_COMMITTED; }
+  return ErrCode::ERR_OK;
+};
+
+pub let reset_last_diag = func(m: Mut(GraphStore)) {
+  m.last_diag_valid = false;
+  m.last_diag_code = 0;
+  m.last_diag_region = 0;
+  m.last_diag_src = 0;
+  m.last_diag_dst = 0;
+  m.last_diag_node = 0;
+  m.last_diag_src_ty = TypeKind::Void;
+  m.last_diag_dst_ty = TypeKind::Void;
+  m.last_diag_required = 0;
+  m.last_diag_allowed = 0;
+  m.last_diag_ports.clear();
+  m.last_diag_cycle.clear();
+};
+
+pub let has_last_diag = func(m: Ref(GraphStore)) -> bool {
+  return m.last_diag_valid;
+};
+
+let record_diag = func(m: Mut(GraphStore), d: Ref(VerifyDiag)) !{ OomErr } {
+  m.last_diag_valid = true;
+  m.last_diag_code = code_to_u64(d.code);
+  m.last_diag_region = d.region;
+  m.last_diag_src = d.src;
+  m.last_diag_dst = d.dst;
+  m.last_diag_node = d.node_id;
+  m.last_diag_src_ty = d.src_ty;
+  m.last_diag_dst_ty = d.dst_ty;
+  m.last_diag_required = d.required_effects;
+  m.last_diag_allowed = d.allowed_effects;
+  m.last_diag_ports.clear();
+  let pi: u64 = 0;
+  while pi < d.ports.len() {
+    m.last_diag_ports.push(d.ports.get(pi));
+    pi = pi + 1;
+  };
+  m.last_diag_cycle.clear();
+  let ci: u64 = 0;
+  while ci < d.cycle.len() {
+    m.last_diag_cycle.push(d.cycle.get(ci));
+    ci = ci + 1;
+  };
+};
+
+pub let last_diag = func(m: Ref(GraphStore)) !{ OomErr } -> VerifyDiag {
+  let d: VerifyDiag = VerifyDiag {
+    code: code_from_u64(m.last_diag_code),
+    region: m.last_diag_region,
+    src: m.last_diag_src,
+    dst: m.last_diag_dst,
+    node_id: m.last_diag_node,
+    src_ty: m.last_diag_src_ty,
+    dst_ty: m.last_diag_dst_ty,
+    required_effects: m.last_diag_required,
+    allowed_effects: m.last_diag_allowed,
+    cycle: Vec(u64)::new(),
+    ports: Vec(u64)::new()
+  };
+  let pi: u64 = 0;
+  while pi < m.last_diag_ports.len() {
+    d.ports.push(m.last_diag_ports.get(pi));
+    pi = pi + 1;
+  };
+  let ci: u64 = 0;
+  while ci < m.last_diag_cycle.len() {
+    d.cycle.push(m.last_diag_cycle.get(ci));
+    ci = ci + 1;
+  };
+  return d;
+};
+
+let region_in_subtree = func(m: Ref(GraphStore), rid: u64, ancestor: u64) -> bool {
+  let cur: u64 = rid;
+  let steps: u64 = m.regions.len() + 2;
+  let i: u64 = 0;
+  while i < steps {
+    if cur == ancestor { return true; }
+    if cur >= m.regions.len() { return false; }
+    let reg: RegionRec = m.regions.get(cur);
+    let par: u64 = reg.parent;
+    if (par == cur) or (par >= m.regions.len()) { return false; }
+    cur = par;
+    i = i + 1;
+  };
+  return false;
+};
+
+pub let wire_checked_diag = func(m: Mut(GraphStore), region_id: u64, src_port: u64, dst_port: u64) !{ OomErr } -> VerifyDiag {
+  if (src_port >= m.ports.len()) or (dst_port >= m.ports.len()) {
+    let d: VerifyDiag = diag_empty(ErrCode::ERR_BAD_PORT);
+    d.region = region_id;
+    d.src = src_port;
+    d.dst = dst_port;
+    record_diag(m, ref_of(d));
+    return d;
+  };
+  let sp: PortRec = m.ports.get(src_port);
+  let dp: PortRec = m.ports.get(dst_port);
+  if (sp.region != region_id) or (dp.region != region_id) or (sp.region != dp.region) {
+    let d1: VerifyDiag = diag_empty(ErrCode::ERR_REGION_MISMATCH);
+    d1.region = region_id;
+    d1.src = src_port;
+    d1.dst = dst_port;
+    d1.node_id = dp.node;
+    d1.src_ty = sp.ty;
+    d1.dst_ty = dp.ty;
+    record_diag(m, ref_of(d1));
+    return d1;
+  };
+  if (sp.polarity != Polarity::Out) or (dp.polarity != Polarity::In) {
+    let d2: VerifyDiag = diag_empty(ErrCode::ERR_POLARITY);
+    d2.region = region_id;
+    d2.src = src_port;
+    d2.dst = dst_port;
+    d2.node_id = dp.node;
+    d2.src_ty = sp.ty;
+    d2.dst_ty = dp.ty;
+    record_diag(m, ref_of(d2));
+    return d2;
+  };
+  if sp.wired or dp.wired {
+    let d3: VerifyDiag = diag_empty(ErrCode::ERR_PORT_OCCUPIED);
+    d3.region = region_id;
+    d3.src = src_port;
+    d3.dst = dst_port;
+    d3.node_id = dp.node;
+    d3.src_ty = sp.ty;
+    d3.dst_ty = dp.ty;
+    record_diag(m, ref_of(d3));
+    return d3;
+  };
+  if sp.ty != dp.ty {
+    let d4: VerifyDiag = diag_empty(ErrCode::ERR_TYPE_MISMATCH);
+    d4.region = region_id;
+    d4.src = src_port;
+    d4.dst = dst_port;
+    d4.node_id = dp.node;
+    d4.src_ty = sp.ty;
+    d4.dst_ty = dp.ty;
+    record_diag(m, ref_of(d4));
+    return d4;
+  };
+  let is_linear: bool = match sp.ty {
+    TypeKind::LinearState(_) => true,
+    _ => false,
+  };
+  if is_linear {
+    let dn: NodeRec = m.nodes.get(dp.node);
+    let forbidden: bool = match dn.kind {
+      NodeKind::Dup => true,
+      NodeKind::Drop => true,
+      _ => false,
+    };
+    if forbidden {
+      let d5: VerifyDiag = diag_empty(ErrCode::ERR_LINEAR_VIOLATION);
+      d5.region = region_id;
+      d5.src = src_port;
+      d5.dst = dst_port;
+      d5.node_id = dp.node;
+      d5.src_ty = sp.ty;
+      d5.dst_ty = dp.ty;
+      record_diag(m, ref_of(d5));
+      return d5;
+    }
+  };
+  let src_node: u64 = sp.node;
+  let dst_node: u64 = dp.node;
+  if src_node == dst_node {
+    let d6: VerifyDiag = diag_empty(ErrCode::ERR_CYCLE);
+    d6.region = region_id;
+    d6.src = src_port;
+    d6.dst = dst_port;
+    d6.node_id = dst_node;
+    d6.src_ty = sp.ty;
+    d6.dst_ty = dp.ty;
+    d6.cycle.push(src_node);
+    d6.cycle.push(src_node);
+    record_diag(m, ref_of(d6));
+    return d6;
+  };
+  let n_nodes: u64 = m.nodes.len();
+  let seen: Vec(bool) = Vec(bool)::filled(n_nodes, false);
+  let queue: Vec(u64) = Vec(u64)::new();
+  let parent: Vec(u64) = Vec(u64)::filled(n_nodes, 0);
+  seen.set(dst_node, true);
+  parent.set(dst_node, dst_node);
+  queue.push(dst_node);
+  let cycle_found: bool = false;
+  let hit_cur: u64 = 0;
+  while (queue.len() > 0) and (cycle_found == false) {
+    let cur_opt = queue.pop();
+    let cur: u64 = match cur_opt {
+      Some(v) => v,
+      None => 0,
+    };
+    let wi: u64 = 0;
+    let wn: u64 = m.wires.len();
+    while (wi < wn) and (cycle_found == false) {
+      let w: WireRec = m.wires.get(wi);
+      let wsp: PortRec = m.ports.get(w.src_port);
+      if wsp.node == cur {
+        let wdp: PortRec = m.ports.get(w.dst_port);
+        let tgt: u64 = wdp.node;
+        if tgt == src_node {
+          cycle_found = true;
+          hit_cur = cur;
+        } else if seen.get(tgt) == false {
+          seen.set(tgt, true);
+          parent.set(tgt, cur);
+          queue.push(tgt);
+        }
+      }
+      wi = wi + 1;
+    };
+  };
+  queue.drop();
+  seen.drop();
+  if cycle_found {
+    let d7: VerifyDiag = diag_empty(ErrCode::ERR_CYCLE);
+    d7.region = region_id;
+    d7.src = src_port;
+    d7.dst = dst_port;
+    d7.node_id = dst_node;
+    d7.src_ty = sp.ty;
+    d7.dst_ty = dp.ty;
+    let path: Vec(u64) = Vec(u64)::new();
+    let c: u64 = hit_cur;
+    let searching: bool = true;
+    let guard: u64 = n_nodes + 2;
+    while searching and (guard > 0) {
+      path.push(c);
+      if c == dst_node {
+        searching = false;
+      } else {
+        c = parent.get(c);
+      }
+      guard = guard - 1;
+    };
+    d7.cycle.push(src_node);
+    let pi: u64 = path.len();
+    while pi > 0 {
+      pi = pi - 1;
+      d7.cycle.push(path.get(pi));
+    };
+    d7.cycle.push(src_node);
+    path.drop();
+    parent.drop();
+    record_diag(m, ref_of(d7));
+    return d7;
+  };
+  parent.drop();
+  let _wid: u64 = m.wires.len();
+  m.wires.push(WireRec { src_port: src_port, dst_port: dst_port });
+  let spm: Mut(PortRec) = m.ports.get_mut(src_port);
+  spm.wired = true;
+  let dpm: Mut(PortRec) = m.ports.get_mut(dst_port);
+  dpm.wired = true;
+  return diag_empty(ErrCode::ERR_OK);
+};
+
+pub let wire_checked = func(m: Mut(GraphStore), region_id: u64, src_port: u64, dst_port: u64) !{ OomErr } -> ErrCode {
+  let d: VerifyDiag = wire_checked_diag(m, region_id, src_port, dst_port);
+  let code: ErrCode = d.code;
+  let dm: Mut(VerifyDiag) = mut_of(d);
+  diag_drop(dm);
+  return code;
+};
+
+let collect_boundary = func(m: Ref(GraphStore), rid: u64, ins: Mut(Vec(TypeKind)), outs: Mut(Vec(TypeKind))) !{ OomErr } {
+  let i: u64 = 0;
+  let n: u64 = m.nodes.len();
+  while i < n {
+    let nd: NodeRec = m.nodes.get(i);
+    if nd.region == rid {
+      let is_in: bool = match nd.kind { NodeKind::RegionEntry => true, _ => false };
+      let is_out: bool = match nd.kind { NodeKind::RegionExit => true, _ => false };
+      if is_in or is_out {
+        let pi: u64 = 0;
+        while pi < nd.port_len {
+          let pr: PortRec = m.ports.get(nd.port_start + pi);
+          if is_in and (pr.polarity == Polarity::Out) { ins.push(pr.ty); }
+          if is_out and (pr.polarity == Polarity::In) { outs.push(pr.ty); }
+          pi = pi + 1;
+        };
+      }
+    }
+    i = i + 1;
+  };
+};
+
+let validate_call_nodes = func(m: Ref(GraphStore), region_id: u64) !{ OomErr } -> VerifyDiag {
+  let ni: u64 = 0;
+  let nn: u64 = m.nodes.len();
+  while ni < nn {
+    let nd: NodeRec = m.nodes.get(ni);
+    if region_in_subtree(m, nd.region, region_id) {
+      let is_call: bool = match nd.kind { NodeKind::CallRegion(_) => true, _ => false };
+      if is_call {
+        let call: CallRef = match nd.kind { NodeKind::CallRegion(c) => c, _ => CallRef { target: 0, mask: 0 } };
+        if (call.target >= m.regions.len()) or (m.regions.get(call.target).committed == false) {
+          let cd: VerifyDiag = diag_empty(ErrCode::ERR_NOT_COMMITTED);
+          cd.region = call.target;
+          cd.node_id = ni;
+          return cd;
+        };
+        let tins: Vec(TypeKind) = Vec(TypeKind)::new();
+        let touts: Vec(TypeKind) = Vec(TypeKind)::new();
+        collect_boundary(m, call.target, mut_of(tins), mut_of(touts));
+        let nins: Vec(TypeKind) = Vec(TypeKind)::new();
+        let nouts: Vec(TypeKind) = Vec(TypeKind)::new();
+        let pi: u64 = 0;
+        while pi < nd.port_len {
+          let pr: PortRec = m.ports.get(nd.port_start + pi);
+          if pr.polarity == Polarity::In { nins.push(pr.ty); } else { nouts.push(pr.ty); }
+          pi = pi + 1;
+        };
+        let mismatch: bool = (nins.len() != tins.len()) or (nouts.len() != touts.len());
+        let mi: u64 = 0;
+        while (mi < nins.len()) and (mi < tins.len()) {
+          if nins.get(mi) != tins.get(mi) { mismatch = true; }
+          mi = mi + 1;
+        };
+        let mo: u64 = 0;
+        while (mo < nouts.len()) and (mo < touts.len()) {
+          if nouts.get(mo) != touts.get(mo) { mismatch = true; }
+          mo = mo + 1;
+        };
+        if mismatch {
+          let cd2: VerifyDiag = diag_empty(ErrCode::ERR_TYPE_MISMATCH);
+          cd2.region = region_id;
+          cd2.node_id = ni;
+          if (nins.len() > 0) and (tins.len() > 0) {
+            cd2.src_ty = nins.get(0);
+            cd2.dst_ty = tins.get(0);
+          };
+          nins.drop();
+          nouts.drop();
+          tins.drop();
+          touts.drop();
+          return cd2;
+        };
+        nins.drop();
+        nouts.drop();
+        tins.drop();
+        touts.drop();
+        let callee_eff: u64 = m.regions.get(call.target).required_effects;
+        let allowed: u64 = call.mask;
+        let forbidden: u64 = callee_eff & ((18446744073709551615 as u64) ^ allowed);
+        if forbidden != 0 {
+          let cd3: VerifyDiag = diag_empty(ErrCode::ERR_EFFECT_FIREWALL);
+          cd3.region = region_id;
+          cd3.node_id = ni;
+          cd3.required_effects = callee_eff;
+          cd3.allowed_effects = allowed;
+          return cd3;
+        };
+      }
+    }
+    ni = ni + 1;
+  };
+  return diag_empty(ErrCode::ERR_OK);
+};
+
+pub let tx_commit_diag = func(m: Mut(GraphStore), region_id: u64) !{ OomErr } -> VerifyDiag {
+  if region_id >= m.regions.len() {
+    let d0: VerifyDiag = diag_empty(ErrCode::ERR_BAD_REGION);
+    d0.region = region_id;
+    record_diag(m, ref_of(d0));
+    return d0;
+  };
+  let pref = ref_of(deref(m));
+  let call_diag: VerifyDiag = validate_call_nodes(pref, region_id);
+  if call_diag.code != ErrCode::ERR_OK {
+    record_diag(m, ref_of(call_diag));
+    return call_diag;
+  };
+  let cdm: Mut(VerifyDiag) = mut_of(call_diag);
+  diag_drop(cdm);
+  let d: VerifyDiag = diag_empty(ErrCode::ERR_DANGLING_PORT);
+  d.region = region_id;
+  let pi: u64 = 0;
+  let pn: u64 = m.ports.len();
+  while pi < pn {
+    let p: PortRec = m.ports.get(pi);
+    if region_in_subtree(pref, p.region, region_id) and (p.wired == false) {
+      d.ports.push(pi);
+    };
+    pi = pi + 1;
+  };
+  if d.ports.len() > 0 {
+    let dm: Mut(VerifyDiag) = mut_of(d);
+    record_diag(m, ref_of(deref(dm)));
+    return d;
+  };
+  d.code = ErrCode::ERR_OK;
+  let rn: u64 = m.regions.len();
+  let ri: u64 = 0;
+  while ri < rn {
+    if region_in_subtree(pref, ri, region_id) {
+      let rm: Mut(RegionRec) = m.regions.get_mut(ri);
+      rm.required_effects = 0;
+    };
+    ri = ri + 1;
+  };
+  let idx: u64 = rn;
+  while idx > 0 {
+    idx = idx - 1;
+    let eff: u64 = m.regions.get(idx).required_effects;
+    let ni: u64 = 0;
+    let nn: u64 = m.nodes.len();
+    while ni < nn {
+      let nd: NodeRec = m.nodes.get(ni);
+      if nd.region == idx {
+        match nd.kind {
+          NodeKind::Perform(bit) => {
+            eff = eff | ((1 as u64) << (bit & 63));
+          },
+          NodeKind::CallRegion(call) => {
+            if call.target < rn {
+              eff = eff | m.regions.get(call.target).required_effects;
+            }
+          },
+          _ => {},
+        }
+      }
+      ni = ni + 1;
+    };
+    let rm2: Mut(RegionRec) = m.regions.get_mut(idx);
+    rm2.required_effects = eff;
+    if idx > 0 {
+      let par: u64 = rm2.parent;
+      if (par != idx) and (par < rn) {
+        let pm: Mut(RegionRec) = m.regions.get_mut(par);
+        pm.required_effects = pm.required_effects | eff;
+      }
+    }
+  };
+  let ci: u64 = 0;
+  while ci < rn {
+    if region_in_subtree(pref, ci, region_id) {
+      let rm3: Mut(RegionRec) = m.regions.get_mut(ci);
+      rm3.committed = true;
+    };
+    ci = ci + 1;
+  };
+  m.tx_active = false;
+  return d;
+};
+
+pub let tx_commit = func(m: Mut(GraphStore), region_id: u64) !{ OomErr } -> ErrCode {
+  let d: VerifyDiag = tx_commit_diag(m, region_id);
+  let code: ErrCode = d.code;
+  let dm: Mut(VerifyDiag) = mut_of(d);
+  diag_drop(dm);
+  return code;
+};
+
+pub let region_effects = func(m: Ref(GraphStore), region_id: u64) -> u64 {
+  if region_id >= m.regions.len() { return 0; }
+  return m.regions.get(region_id).required_effects;
+};
+
+pub let err_name = func(code: ErrCode) -> Slice(u8) {
+  return match code {
+    ErrCode::ERR_OK => "ERR_OK",
+    ErrCode::ERR_BAD_PORT => "ERR_BAD_PORT",
+    ErrCode::ERR_BAD_REGION => "ERR_BAD_REGION",
+    ErrCode::ERR_REGION_MISMATCH => "ERR_REGION_MISMATCH",
+    ErrCode::ERR_POLARITY => "ERR_POLARITY",
+    ErrCode::ERR_PORT_OCCUPIED => "ERR_PORT_OCCUPIED",
+    ErrCode::ERR_TYPE_MISMATCH => "ERR_TYPE_MISMATCH",
+    ErrCode::ERR_LINEAR_VIOLATION => "ERR_LINEAR_VIOLATION",
+    ErrCode::ERR_CYCLE => "ERR_CYCLE",
+    ErrCode::ERR_DANGLING_PORT => "ERR_DANGLING_PORT",
+    ErrCode::ERR_EFFECT_FIREWALL => "ERR_EFFECT_FIREWALL",
+    ErrCode::ERR_NOT_COMMITTED => "ERR_NOT_COMMITTED",
+  };
+};

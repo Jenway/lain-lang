@@ -1,0 +1,352 @@
+let io = import("std::io");
+let str = import("std::str");
+let json = import("std::json");
+let mem = import("std::mem");
+let commands = import("../frontend/commands");
+let cli = import("std::cli");
+use cli::{ cli_env };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+
+let jv = func(addr: u64) -> Ref(json::JsonVal) {
+  return ptr_cast(Ref(json::JsonVal), addr);
+};
+
+let jget = func(obj_addr: u64, key: Slice(u8)) -> u64 {
+  if obj_addr == 0 { return 0; }
+  let obj: Ref(json::JsonVal) = jv(obj_addr);
+  let cur: u64 = obj.child;
+  while cur != 0 {
+    let c: Ref(json::JsonVal) = jv(cur);
+    if str::eq(c.key, key) { return cur; }
+    cur = c.next;
+  };
+  return 0;
+};
+
+let field_str = func(obj_addr: u64, key: Slice(u8)) -> Slice(u8) {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return ""; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 4 { return v.str_val; }
+  return "";
+};
+
+let append_dec = func(out: Mut(Vec(u8)), v: i64) {
+  if v == 0 {
+    out.push('0');
+    return;
+  };
+  let n: u64 = if v < 0 { (0 - v) as u64 } else { v as u64 };
+  if v < 0 { out.push('-'); };
+  let digits: Array(u8, 32) = [0; 32];
+  let d: u64 = 0;
+  while n > 0 {
+    digits[d] = (48 + (n % 10)) as u8;
+    n = n / 10;
+    d = d + 1;
+  };
+  while d > 0 {
+    d = d - 1;
+    out.push(digits[d]);
+  };
+};
+
+let append_escaped = func(out: Mut(Vec(u8)), s: Slice(u8)) {
+  out.push(34);
+  let i: u64 = 0;
+  while i < s.len {
+    let ch: u8 = s[i];
+    if ch == 34 {
+      out.push(92);
+      out.push(34);
+    } else if ch == 92 {
+      out.push(92);
+      out.push(92);
+    } else if ch == 10 {
+      out.push(92);
+      out.push(110);
+    } else if ch == 13 {
+      out.push(92);
+      out.push(114);
+    } else if ch == 9 {
+      out.push(92);
+      out.push(116);
+    } else if ch < 32 {
+      out.push(32);
+    } else {
+      out.push(ch);
+    };
+    i = i + 1;
+  };
+  out.push(34);
+};
+
+let emit_id = func(out: Mut(Vec(u8)), id_addr: u64) {
+  if id_addr == 0 {
+    out.extend_slice("null");
+    return;
+  };
+  let v: Ref(json::JsonVal) = jv(id_addr);
+  if v.kind == 3 {
+    append_dec(out, v.num);
+  } else if v.kind == 4 {
+    append_escaped(out, v.str_val);
+  } else {
+    out.extend_slice("null");
+  };
+};
+
+let emit_result = func(out: Mut(Vec(u8)), id_addr: u64, body: Slice(u8)) {
+  out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+  emit_id(out, id_addr);
+  out.extend_slice(",\"result\":");
+  out.extend_slice(body);
+  out.extend_slice("}");
+};
+
+let emit_error = func(out: Mut(Vec(u8)), id_addr: u64, code: i64, msg: Slice(u8)) {
+  out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+  emit_id(out, id_addr);
+  out.extend_slice(",\"error\":{\"code\":");
+  append_dec(out, code);
+  out.extend_slice(",\"message\":");
+  append_escaped(out, msg);
+  out.extend_slice("}}");
+};
+
+let INIT_RESULT: Slice(u8) = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"wired_mcp\",\"version\":\"0.7.0\"}}";
+
+let TOOLS_RESULT: Slice(u8) = "{\"tools\":[{\"name\":\"wired_command\",\"description\":\"Execute a Wired graph command on the in-memory store. Prefer high-level ops: catalog (self-describing node/port schema), build_region (atomic declarative region/theta/gamma builder using symbolic node.port handles and auto_dup_drop for pure i64/bool; linear:* is never auto dup/drop; print_i64 defaults to linear:true with tok_in/tok_out). Low-level ops: region_new, tx_begin, tx_rollback, tx_commit, add_node, wire, splice, inspect, emit_c99, reduce, pkg_init, pkg_publish, pkg_list, pkg_pack, pkg_load, quit.\",\"inputSchema\":{\"type\":\"object\",\"description\":\"Wired command object. Call {op:'catalog'} first for exact port names.\",\"properties\":{\"op\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"region_id\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"array\"},\"outputs\":{\"type\":\"array\"},\"nodes\":{\"type\":\"array\"},\"wires\":{\"type\":\"array\"},\"auto_dup_drop\":{\"type\":\"boolean\"},\"commit\":{\"type\":\"boolean\"},\"out_path\":{\"type\":\"string\"},\"fuel\":{\"type\":\"integer\"}},\"required\":[\"op\"],\"additionalProperties\":true}}]}";
+
+let handle_call = func(st: Mut(commands::RpcState), id_addr: u64, params_addr: u64, out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let name: Slice(u8) = field_str(params_addr, "name");
+  if str::eq(name, "wired_command") == false {
+    out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+    emit_id(out, id_addr);
+    out.extend_slice(",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"unknown tool\"}]}}");
+    return true;
+  };
+  let args_addr: u64 = jget(params_addr, "arguments");
+  if args_addr == 0 {
+    out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+    emit_id(out, id_addr);
+    out.extend_slice(",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"missing arguments\"}]}}");
+    return true;
+  };
+  let av: Ref(json::JsonVal) = jv(args_addr);
+  if av.kind != 6 {
+    out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+    emit_id(out, id_addr);
+    out.extend_slice(",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"arguments must be an object\"}]}}");
+    return true;
+  };
+  let cap: u64 = 1048576;
+  let base: u64 = mem::alloc_bytes(cap);
+  if base == 0 {
+    out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+    emit_id(out, id_addr);
+    out.extend_slice(",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"out of memory\"}]}}");
+    return false;
+  };
+  let ms: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), base), cap);
+  let pos: u64 = 0;
+  let ser_ok: bool = json.stringify(av, ms, mut_of(pos));
+  if ser_ok == false {
+    mem::free_bytes(base);
+    out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+    emit_id(out, id_addr);
+    out.extend_slice(",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"arguments serialization overflow\"}]}}");
+    return true;
+  };
+  let line_s: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), base), pos);
+  let cmd_out: Vec(u8) = Vec(u8)::new();
+  let _quit: bool = commands::handle_line(st, line_s, mut_of(cmd_out));
+  mem::free_bytes(base);
+  let trimmed: Slice(u8) = str::trim(cmd_out.as_slice());
+  let is_err: bool = str::starts_with(trimmed, "{\"ok\":false");
+  out.extend_slice("{\"jsonrpc\":\"2.0\",\"id\":");
+  emit_id(out, id_addr);
+  out.extend_slice(",\"result\":{");
+  if is_err { out.extend_slice("\"isError\":true,"); };
+  out.extend_slice("\"content\":[{\"type\":\"text\",\"text\":");
+  append_escaped(out, trimmed);
+  out.extend_slice("}]}}");
+  cmd_out.drop();
+  return true;
+};
+
+let mcp_handle_line = func(st: Mut(commands::RpcState), line: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let arena_bytes: u64 = 1048576;
+  let arena_base: u64 = mem::alloc_bytes(arena_bytes);
+  if arena_base == 0 {
+    return false;
+  };
+  let arena0: mem.BumpArena.Arena = mem.BumpArena.over(arena_base, arena_bytes);
+  let arena: Mut(mem.BumpArena.Arena) = mut_of(arena0);
+  let root0: json.JsonVal = json.JsonVal { kind: 0, num: 0, str_val: "", key: "", child: 0, next: 0, tail: 0, count: 0 };
+  let root: Mut(json.JsonVal) = mut_of(root0);
+  let parsed: bool = json.parse(arena, line, root);
+  if parsed == false {
+    emit_error(out, 0, -32700, "parse error");
+    mem::free_bytes(arena_base);
+    return false;
+  };
+  let root_addr: u64 = root as u64;
+  let id_addr: u64 = jget(root_addr, "id");
+  let method: Slice(u8) = field_str(root_addr, "method");
+  let params_addr: u64 = jget(root_addr, "params");
+  let quit: bool = str::eq(method, "tools/call") and str::eq(field_str(jget(params_addr, "arguments"), "op"), "quit");
+  if method.len == 0 {
+    if id_addr != 0 {
+      emit_error(out, id_addr, -32600, "invalid request");
+    };
+  } else if str::starts_with(method, "notifications/") {
+    if id_addr != 0 {
+      emit_result(out, id_addr, "{}");
+    };
+  } else if str::eq(method, "initialize") {
+    emit_result(out, id_addr, INIT_RESULT);
+  } else if str::eq(method, "ping") {
+    emit_result(out, id_addr, "{}");
+  } else if str::eq(method, "tools/list") {
+    emit_result(out, id_addr, TOOLS_RESULT);
+  } else if str::eq(method, "tools/call") {
+    let _hc = handle_call(st, id_addr, params_addr, out);
+  } else {
+    if id_addr != 0 {
+      emit_error(out, id_addr, -32601, "method not found");
+    };
+  };
+  mem::free_bytes(arena_base);
+  return quit;
+};
+
+let run_stdio = func() !{ OomErr } -> i64 {
+  let st0 = commands::rpc_new();
+  let st = mut_of(st0);
+  let line: Vec(u8) = Vec(u8)::new();
+  let out: Vec(u8) = Vec(u8)::new();
+  let chunk: Array(u8, 4096) = [0; 4096];
+  let quit: bool = false;
+  let eof: bool = false;
+  while (quit == false) and (eof == false) {
+    let ms: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(chunk)), 4096);
+    let stream = io::StdinStream();
+    let n: u64 = (stream.read_fn)(ms);
+    if n == 0 {
+      eof = true;
+    } else {
+      let i: u64 = 0;
+      while (i < n) and (quit == false) {
+        let ch: u8 = chunk[i];
+        if ch == 10 {
+          out.clear();
+          let q = mcp_handle_line(st, line.as_slice(), mut_of(out));
+          if out.len() > 0 {
+            io::write_str(out.as_slice());
+            io::write_str("\n");
+            let _fl = io::flush();
+          };
+          line.clear();
+          if q { quit = true; };
+        } else if ch != 13 {
+          line.push(ch);
+        };
+        i = i + 1;
+      };
+    };
+  };
+  if (quit == false) and (eof == true) and (line.len() > 0) {
+    out.clear();
+    let _q2 = mcp_handle_line(st, line.as_slice(), mut_of(out));
+    if out.len() > 0 {
+      io::write_str(out.as_slice());
+      io::write_str("\n");
+      let _fl2 = io::flush();
+    };
+    line.clear();
+  };
+  line.drop();
+  out.drop();
+  commands::rpc_drop(st);
+  return 0;
+};
+
+let self_test = func() !{ OomErr } -> bool {
+  let st0 = commands::rpc_new();
+  let st = mut_of(st0);
+  let out: Vec(u8) = Vec(u8)::new();
+  out.clear();
+  let _q1 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", mut_of(out));
+  let c1: bool = str::contains(out.as_slice(), "protocolVersion");
+  out.clear();
+  let _q2 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", mut_of(out));
+  let c2: bool = str::contains(out.as_slice(), "wired_command");
+  out.clear();
+  let _q3 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wired_command\",\"arguments\":{\"op\":\"region_new\"}}}", mut_of(out));
+  let c3: bool = str::contains(out.as_slice(), "region_id") and str::contains(out.as_slice(), "\\\"ok\\\":true");
+  out.clear();
+  let _q4 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wired_command\",\"arguments\":{\"op\":\"tx_commit\",\"region_id\":0}}}", mut_of(out));
+  let c4: bool = str::contains(out.as_slice(), "\\\"required_effects\\\"") and str::contains(out.as_slice(), "\\\"ok\\\":true");
+  out.clear();
+  let _q5 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"bogus\"}", mut_of(out));
+  let c5: bool = str::contains(out.as_slice(), "-32601");
+  out.clear();
+  let _q6 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"wired_command\",\"arguments\":{\"op\":\"catalog\"}}}", mut_of(out));
+  let c6: bool = str::contains(out.as_slice(), "build_region") and str::contains(out.as_slice(), "tok_in");
+  out.clear();
+  let _q7 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wired_command\",\"arguments\":{\"op\":\"build_region\",\"name\":\"br_add\",\"inputs\":[{\"name\":\"io\",\"ty\":\"linear:0\"}],\"outputs\":[{\"name\":\"io\",\"ty\":\"linear:0\"}],\"nodes\":[{\"id\":\"c3\",\"kind\":\"const_i64\",\"value\":3},{\"id\":\"c4\",\"kind\":\"const_i64\",\"value\":4},{\"id\":\"sum\",\"kind\":\"prim\",\"prim\":\"add\"},{\"id\":\"pr\",\"kind\":\"prim\",\"prim\":\"print_i64\"}],\"wires\":[[\"c3.out\",\"sum.lhs\"],[\"c4.out\",\"sum.rhs\"],[\"sum.out\",\"pr.val\"],[\"entry.io\",\"pr.tok_in\"],[\"pr.tok_out\",\"exit.io\"]]}}}", mut_of(out));
+  let c7: bool = str::contains(out.as_slice(), "\\\"ok\\\":true") and str::contains(out.as_slice(), "br_add");
+  out.clear();
+  let _q8 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"wired_command\",\"arguments\":{\"op\":\"reduce\",\"region_name\":\"br_add\",\"fuel\":200}}}", mut_of(out));
+  let c8: bool = str::contains(out.as_slice(), "\\\"ok\\\":true") and str::contains(out.as_slice(), "370a");
+  out.clear();
+  let _q9 = mcp_handle_line(st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"wired_command\",\"arguments\":{\"op\":\"build_region\",\"name\":\"br_bad\",\"inputs\":[{\"name\":\"tok\",\"ty\":\"linear:1\"}],\"outputs\":[{\"name\":\"tok\",\"ty\":\"linear:1\"}],\"nodes\":[{\"id\":\"d\",\"kind\":\"dup\",\"ty\":\"linear:1\",\"outs\":2}],\"wires\":[[\"entry.tok\",\"d.in\"],[\"d.out0\",\"exit.tok\"]]}}}", mut_of(out));
+  let c9: bool = str::contains(out.as_slice(), "ERR_LINEAR_VIOLATION");
+  out.drop();
+  commands::rpc_drop(st);
+  return c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8 and c9;
+};
+
+let run_main = func() @{ cli_env } -> i64 {
+  let av = cli::args();
+  let want_test: bool = false;
+  let want_version: bool = false;
+  let i: u64 = 0;
+  while i < av.len {
+    if str::eq(av[i], "--self-test") { want_test = true; }
+    else if str::eq(av[i], "--version") { want_version = true; };
+    i = i + 1;
+  };
+  if want_version {
+    io::println("wired_mcp 0.7.0 (libwired)");
+    return 0;
+  };
+  if want_test {
+    let ok: bool = handle self_test() with {
+      return(v) => v,
+      oom(_) => false
+    };
+    if ok {
+      io::println("PASS [mcp 1] initialize + tools/list + catalog + build_region + linear rollback + reverse-invoke");
+      return 0;
+    };
+    io::eprintln("FAIL [mcp 1]");
+    return 1;
+  };
+  return handle run_stdio() with {
+    return(v) => v,
+    oom(_) => {
+      io::eprintln("wired_mcp: out of memory");
+      1
+    }
+  };
+};
+
+@root
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    run_main()
+  };
+};

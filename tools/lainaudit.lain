@@ -1,0 +1,597 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let cli = import("std::cli");
+let str = import("std::str");
+let bytes = import("std::bytes");
+let mem = import("std::mem");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr, Allocator, ChunkArena };
+use import("std::target")::{ is_windows };
+use import("std::io")::{ SliceCursor };
+use import("frontend::syntax::span")::{ SourceId, Span };
+use import("frontend::syntax::raw_ast")::{ RawAst, SyntaxFail };
+use import("frontend::syntax::reader")::{ read };
+use import("frontend::ast::model")::{ AstModule, Decl, Stmt, Expr, FuncExpr, IdRange, ExprId, StmtId, DeclId };
+use import("frontend::ast::parser")::{ parse, ParseFail };
+use cli::{ cli_env };
+
+comptime if is_windows() {
+  @extern(abi = "C", link = "FindFirstFileA")
+  let w_find_first = func(pat: Ref(u8), data: Mut(u8)) -> rawptr;
+
+  @extern(abi = "C", link = "FindNextFileA")
+  let w_find_next = func(h: rawptr, data: Mut(u8)) -> c_int;
+
+  @extern(abi = "C", link = "FindClose")
+  let w_find_close = func(h: rawptr) -> c_int;
+} else {
+  @extern(abi = "C", link = "opendir")
+  let p_opendir = func(path: Ref(u8)) -> rawptr;
+
+  @extern(abi = "C", link = "readdir")
+  let p_readdir = func(d: rawptr) -> rawptr;
+
+  @extern(abi = "C", link = "closedir")
+  let p_closedir = func(d: rawptr) -> c_int;
+}
+
+let FuncStat = struct {
+  file_s: u64,
+  file_l: u64,
+  name_s: u64,
+  name_l: u64,
+  lines: u64,
+  params: u64,
+  branches: u64,
+  nodes: u64,
+  ctx_fields: u64,
+};
+
+let FileSummary = struct {
+  path_s: u64,
+  path_l: u64,
+  lines: u64,
+  fn_count: u64,
+  max_fn_lines: u64,
+  max_fn_s: u64,
+  max_fn_l: u64,
+  imports: u64,
+  branches: u64,
+};
+
+let CtxFieldHit = struct {
+  file_s: u64,
+  file_l: u64,
+  fld_s: u64,
+  fld_l: u64,
+  fn_count: u64,
+  total_hits: u64,
+};
+
+let StrPool = struct {
+  buf: Vec(u8),
+};
+
+let pool_intern = func(p: Mut(StrPool), s: Slice(u8)) !{ OomErr } -> (u64, u64) {
+  let st: u64 = p.buf.len();
+  bytes::push_bytes(mut_of(p.buf), s);
+  return (st, s.len);
+};
+
+let pool_get = func(p: Ref(StrPool), s: u64, l: u64) -> Slice(u8) {
+  if l == 0 { return ""; }
+  return make_slice(Slice(u8), ptr_offset(p.buf.as_slice().ptr, s), l);
+};
+
+let ends_with = func(s: Slice(u8), suf: Slice(u8)) -> bool {
+  if s.len < suf.len { return false; }
+  let off: u64 = s.len - suf.len;
+  for i in 0..suf.len {
+    if s[off + i] != suf[i] { return false; }
+  };
+  return true;
+};
+
+let line_of_pos = func(text: Slice(u8), pos: u32) -> u64 {
+  let lim: u64 = if (pos as u64) < text.len { pos as u64 } else { text.len };
+  let ln: u64 = 1;
+  for i in 0..lim {
+    if text[i] == '\n' { ln = ln + 1; }
+  };
+  return ln;
+};
+
+let WalkState = struct {
+  branches: u64,
+  nodes: u64,
+  ctx_hits: Vec(u64), // pairs (off, len) into pool
+  pool: Mut(StrPool),
+};
+
+let add_ctx_field = func(ws: Mut(WalkState), fld: Slice(u8)) !{ OomErr } {
+  let n: u64 = ws.ctx_hits.len() / 2;
+  for i in 0..n {
+    let es: u64 = ws.ctx_hits.get(i * 2);
+    let el: u64 = ws.ctx_hits.get(i * 2 + 1);
+    if str::eq(pool_get(ref_of(deref(ws.pool)), es, el), fld) { return; }
+  };
+  let (ns, nl) = pool_intern(ws.pool, fld)!;
+  ws.ctx_hits.push(ns)!;
+  ws.ctx_hits.push(nl)!;
+};
+
+let walk_expr = func(ast: Ref(AstModule()), text: Slice(u8), eid: ExprId, ws: Mut(WalkState)) !{ OomErr } {
+  if eid.idx == 0 and (ast.exprs.len() == 0) { return; }
+  if (eid.idx as u64) >= ast.exprs.len() { return; }
+  ws.nodes = ws.nodes + 1;
+  let ex: Expr = ast.exprs.get(eid.idx as u64);
+  match ex {
+    Unary(u) => walk_expr(ast, text, u.operand, ws)!,
+    Binary(b) => {
+      walk_expr(ast, text, b.lhs, ws)!;
+      walk_expr(ast, text, b.rhs, ws)!;
+    },
+    Field(f) => {
+      let base: Expr = ast.exprs.get(f.base.idx as u64);
+      if let Ident(bsp) = base {
+        let bn: Slice(u8) = Span::slice(bsp, text);
+        if str::eq(bn, "c") or str::eq(bn, "ctx") {
+          add_ctx_field(ws, Span::slice(f.field, text))!;
+        }
+      }
+      walk_expr(ast, text, f.base, ws)!;
+    },
+    Index(ix) => {
+      walk_expr(ast, text, ix.base, ws)!;
+      walk_expr(ast, text, ix.index, ws)!;
+    },
+    Range(rg) => {
+      walk_expr(ast, text, rg.from, ws)!;
+      walk_expr(ast, text, rg.to, ws)!;
+    },
+    Call(cl) => {
+      walk_expr(ast, text, cl.callee, ws)!;
+      for ai in 0..(cl.args.len as u64) {
+        walk_expr(ast, text, ast.expr_lists.get((cl.args.start as u64) + ai), ws)!;
+      };
+    },
+    Cast(ca) => walk_expr(ast, text, ca.expr, ws)!,
+    Reloc(re) => walk_expr(ast, text, re, ws)!,
+    ArrayRepeat(ar) => walk_expr(ast, text, ar.elem, ws)!,
+    ArrayLit(rng) | Tuple(rng) => {
+      for i in 0..(rng.len as u64) {
+        walk_expr(ast, text, ast.expr_lists.get((rng.start as u64) + i), ws)!;
+      };
+    },
+    If(ife) => {
+      ws.branches = ws.branches + 1;
+      walk_expr(ast, text, ife.cond, ws)!;
+      walk_expr(ast, text, ife.then_block, ws)!;
+      if let Some(eb) = ife.else_expr { walk_expr(ast, text, eb, ws)!; }
+    },
+    Match(me) => {
+      walk_expr(ast, text, me.scrutinee, ws)!;
+      for ai in 0..(me.arms.len as u64) {
+        ws.branches = ws.branches + 1;
+        let arm = ast.match_arms.get((me.arms.start as u64) + ai);
+        walk_expr(ast, text, arm.body, ws)!;
+      };
+    },
+    Block(be) => {
+      for si in 0..(be.stmts.len as u64) {
+        walk_stmt(ast, text, ast.stmt_lists.get((be.stmts.start as u64) + si), ws)!;
+      };
+      if let Some(te) = be.tail { walk_expr(ast, text, te, ws)!; }
+    },
+    Loop(le) => {
+      ws.branches = ws.branches + 1;
+      walk_expr(ast, text, le.body, ws)!;
+    },
+    StructLit(sl) => {
+      for ii in 0..(sl.inits.len as u64) {
+        let ini = ast.inits.get((sl.inits.start as u64) + ii);
+        walk_expr(ast, text, ini.val, ws)!;
+      };
+    },
+    Handle(he) => {
+      walk_expr(ast, text, he.body, ws)!;
+      for ai in 0..(he.arms.len as u64) {
+        ws.branches = ws.branches + 1;
+        let arm = ast.handle_arms.get((he.arms.start as u64) + ai);
+        walk_expr(ast, text, arm.body, ws)!;
+      };
+    },
+    Func(fe) => {
+      walk_expr(ast, text, fe.body, ws)!;
+    },
+    _ => {},
+  };
+};
+
+let walk_stmt = func(ast: Ref(AstModule()), text: Slice(u8), sid: StmtId, ws: Mut(WalkState)) !{ OomErr } {
+  if (sid.idx as u64) >= ast.stmts.len() { return; }
+  let st: Stmt = ast.stmts.get(sid.idx as u64);
+  match st {
+    Let(ls) => walk_expr(ast, text, ls.init, ws)!,
+    TupleLet(tl) => walk_expr(ast, text, tl.init, ws)!,
+    Assign(asg) => {
+      walk_expr(ast, text, asg.target, ws)!;
+      walk_expr(ast, text, asg.val, ws)!;
+    },
+    Expr(e) => walk_expr(ast, text, e, ws)!,
+    Return(oe) => { if let Some(e) = oe { walk_expr(ast, text, e, ws)!; } },
+    While(wh) => {
+      ws.branches = ws.branches + 1;
+      walk_expr(ast, text, wh.cond, ws)!;
+      walk_expr(ast, text, wh.body, ws)!;
+    },
+    For(fr) => {
+      ws.branches = ws.branches + 1;
+      walk_expr(ast, text, fr.from, ws)!;
+      walk_expr(ast, text, fr.to, ws)!;
+      walk_expr(ast, text, fr.body, ws)!;
+    },
+    ComptimeIf(ci) => {
+      walk_expr(ast, text, ci.cond, ws)!;
+      walk_expr(ast, text, ci.then_block, ws)!;
+      if let Some(eb) = ci.else_expr { walk_expr(ast, text, eb, ws)!; }
+    },
+    ComptimeFor(cf) => {
+      walk_expr(ast, text, cf.seq, ws)!;
+      for si in 0..(cf.body.len as u64) {
+        walk_stmt(ast, text, ast.stmt_lists.get((cf.body.start as u64) + si), ws)!;
+      };
+    },
+    _ => {},
+  };
+};
+
+let collect_files = func(dir: Slice(u8), pool: Mut(StrPool), files: Mut(Vec(u64))) !{ OomErr } {
+  comptime if is_windows() {
+    let pat_b: Vec(u8) = Vec(u8)::new();
+    bytes::push_bytes(mut_of(pat_b), dir);
+    bytes::push_bytes(mut_of(pat_b), "\\*");
+    pat_b.push(0)!;
+    let wfd: Vec(u8) = Vec(u8)::new();
+    for _i in 0..592 { wfd.push(0)!; };
+    let h: rawptr = w_find_first(pat_b.as_slice().ptr, wfd.as_slice().ptr as Mut(u8));
+    if (h as i64) != -1 {
+      loop {
+        let attr: u32 = deref(ptr_cast(Ref(u32), wfd.as_slice().ptr));
+        let name_p: Ref(u8) = ptr_offset(wfd.as_slice().ptr, 44);
+        let nlen: u64 = 0;
+        while deref(ptr_offset(name_p, nlen)) != 0 { nlen = nlen + 1; };
+        let nm: Slice(u8) = make_slice(Slice(u8), name_p, nlen);
+        if (str::eq(nm, ".") == false) and (str::eq(nm, "..") == false) {
+          let sub: Vec(u8) = Vec(u8)::new();
+          bytes::push_bytes(mut_of(sub), dir);
+          sub.push('/');
+          bytes::push_bytes(mut_of(sub), nm);
+          if (attr & 16) != 0 {
+            collect_files(sub.as_slice(), pool, files)!;
+          } else if ends_with(nm, ".lain") {
+            let (ps, pl) = pool_intern(pool, sub.as_slice())!;
+            files.push(ps)!;
+            files.push(pl)!;
+          }
+          sub.drop();
+        }
+        if w_find_next(h, wfd.as_slice().ptr as Mut(u8)) == 0 { break; }
+      };
+      let _ = w_find_close(h);
+    }
+    wfd.drop();
+    pat_b.drop();
+  } else {
+    let db: Vec(u8) = Vec(u8)::new();
+    bytes::push_bytes(mut_of(db), dir);
+    db.push(0)!;
+    let d: rawptr = p_opendir(db.as_slice().ptr);
+    db.drop();
+    if (d as u64) != 0 {
+      loop {
+        let ent: rawptr = p_readdir(d);
+        if (ent as u64) == 0 { break; }
+        let name_p: Ref(u8) = ptr_offset(ptr_cast(Ref(u8), ent), 19);
+        let nlen: u64 = 0;
+        while deref(ptr_offset(name_p, nlen)) != 0 { nlen = nlen + 1; };
+        let nm: Slice(u8) = make_slice(Slice(u8), name_p, nlen);
+        if (str::eq(nm, ".") == false) and (str::eq(nm, "..") == false) {
+          let sub: Vec(u8) = Vec(u8)::new();
+          bytes::push_bytes(mut_of(sub), dir);
+          sub.push('/');
+          bytes::push_bytes(mut_of(sub), nm);
+          if ends_with(nm, ".lain") {
+            let (ps, pl) = pool_intern(pool, sub.as_slice())!;
+            files.push(ps)!;
+            files.push(pl)!;
+          } else {
+            collect_files(sub.as_slice(), pool, files)!;
+          }
+          sub.drop();
+        }
+      };
+      let _ = p_closedir(d);
+    }
+  }
+};
+
+let record_ctx_hits = func(
+  pool: Mut(StrPool), fs_s: u64, fs_l: u64, ws: Ref(WalkState), hits: Mut(Vec(CtxFieldHit))
+) !{ OomErr } {
+  let n: u64 = ws.ctx_hits.len() / 2;
+  let fpath: Slice(u8) = pool_get(ref_of(deref(pool)), fs_s, fs_l);
+  for i in 0..n {
+    let fs2: u64 = ws.ctx_hits.get(i * 2);
+    let fl2: u64 = ws.ctx_hits.get(i * 2 + 1);
+    let fname: Slice(u8) = pool_get(ref_of(deref(pool)), fs2, fl2);
+    let found: i64 = -1;
+    for hi in 0..hits.len() {
+      let hr: Ref(CtxFieldHit) = hits.get_ref(hi);
+      if str::eq(pool_get(ref_of(deref(pool)), hr.file_s, hr.file_l), fpath)
+        and str::eq(pool_get(ref_of(deref(pool)), hr.fld_s, hr.fld_l), fname) {
+        found = hi as i64;
+        break;
+      }
+    };
+    if found >= 0 {
+      let hm: Mut(CtxFieldHit) = hits.get_mut(found as u64);
+      hm.fn_count = hm.fn_count + 1;
+      hm.total_hits = hm.total_hits + 1;
+    } else {
+      hits.push(CtxFieldHit { file_s: fs_s, file_l: fs_l, fld_s: fs2, fld_l: fl2, fn_count: 1, total_hits: 1 })!;
+    }
+  };
+};
+
+let analyze_decl = func(
+  ast: Ref(AstModule()), text: Slice(u8), did: DeclId, fs_s: u64, fs_l: u64,
+  pool: Mut(StrPool), funcs: Mut(Vec(FuncStat)), ctx_hits: Mut(Vec(CtxFieldHit)),
+  fsum: Mut(FileSummary)
+) !{ OomErr } {
+  if (did.idx as u64) >= ast.decls.len() { return; }
+  let d: Decl = ast.decls.get(did.idx as u64);
+  match d {
+    PubBlock(rng) => {
+      for i in 0..(rng.len as u64) {
+        analyze_decl(ast, text, ast.decl_lists.get((rng.start as u64) + i), fs_s, fs_l, pool, funcs, ctx_hits, fsum)!;
+      };
+    },
+    Use(_) => { fsum.imports = fsum.imports + 1; },
+    Let(ld) => {
+      if (ld.init.idx as u64) < ast.exprs.len() {
+        let ex: Expr = ast.exprs.get(ld.init.idx as u64);
+        match ex {
+          Call(cl) => {
+            if let Ident(isp) = ast.exprs.get(cl.callee.idx as u64) {
+              if str::eq(Span::slice(isp, text), "import") { fsum.imports = fsum.imports + 1; }
+            }
+          },
+          Func(fe) => {
+            let sp: Span = ast.decl_spans.get(did.idx as u64);
+            let l1: u64 = line_of_pos(text, sp.start);
+            let l2: u64 = line_of_pos(text, sp.end);
+            let flines: u64 = if l2 >= l1 { l2 - l1 + 1 } else { 1 };
+            let ws: WalkState = WalkState { branches: 0, nodes: 0, ctx_hits: Vec(u64)::new(), pool: pool };
+            walk_expr(ast, text, fe.body, mut_of(ws))!;
+            let nm: Slice(u8) = Span::slice(ld.name, text);
+            let (ns, nl) = pool_intern(pool, nm)!;
+            let cf_cnt: u64 = ws.ctx_hits.len() / 2;
+            funcs.push(FuncStat {
+              file_s: fs_s, file_l: fs_l, name_s: ns, name_l: nl,
+              lines: flines, params: fe.params.len as u64, branches: ws.branches,
+              nodes: ws.nodes, ctx_fields: cf_cnt
+            })!;
+            record_ctx_hits(pool, fs_s, fs_l, ref_of(ws), ctx_hits)!;
+            fsum.fn_count = fsum.fn_count + 1;
+            fsum.branches = fsum.branches + ws.branches;
+            if flines > fsum.max_fn_lines {
+              fsum.max_fn_lines = flines;
+              fsum.max_fn_s = ns;
+              fsum.max_fn_l = nl;
+            }
+            ws.ctx_hits.drop();
+          },
+          _ => {},
+        };
+      }
+    },
+    _ => {},
+  };
+};
+
+let print_pad_str = func(s: Slice(u8), width: u64) {
+  io::print(s);
+  if s.len < width {
+    for _i in 0..(width - s.len) { io::print(" "); };
+  }
+};
+
+let print_pad_u64 = func(v: u64, width: u64) !{ OomErr } {
+  let b: Vec(u8) = Vec(u8)::new();
+  bytes::push_u64_dec(mut_of(b), v);
+  if b.len() < width {
+    for _i in 0..(width - b.len()) { io::print(" "); };
+  }
+  io::print(b.as_slice());
+  b.drop();
+};
+
+let try_parse_file = func(
+  fi: u64, ps: u64, pl: u64, text: Slice(u8), alloc: Allocator::Self,
+  pool: Mut(StrPool), funcs: Mut(Vec(FuncStat)), ctx_hits: Mut(Vec(CtxFieldHit)),
+  fsum: Mut(FileSummary)
+) !{ OomErr, SyntaxFail, ParseFail } -> bool {
+  let cur: SliceCursor = SliceCursor::new(text);
+  let raw: RawAst() = read(SourceId { idx: fi as u32 }, mut_of(cur), alloc)!;
+  let ast: AstModule() = parse(ref_of(raw), text, alloc)!;
+  for di in 0..(ast.top_decls.len as u64) {
+    let did: DeclId = ast.decl_lists.get((ast.top_decls.start as u64) + di);
+    analyze_decl(ref_of(ast), text, did, ps, pl, pool, funcs, ctx_hits, fsum)!;
+  };
+  return true;
+};
+
+let audit_file_inner = func(
+  fi: u64, ps: u64, pl: u64, alloc: Allocator::Self,
+  pool: Mut(StrPool), funcs: Mut(Vec(FuncStat)), ctx_hits: Mut(Vec(CtxFieldHit)),
+  summaries: Mut(Vec(FileSummary))
+) !{ OomErr } {
+  let path: Slice(u8) = pool_get(ref_of(deref(pool)), ps, pl);
+  let s: Vec(u8) = Vec(u8)::new();
+  if fs::read_all_file(path, mut_of(s)) {
+    let fsum: FileSummary = FileSummary {
+      path_s: ps, path_l: pl, lines: line_of_pos(s.as_slice(), s.as_slice().len as u32),
+      fn_count: 0, max_fn_lines: 0, max_fn_s: 0, max_fn_l: 0, imports: 0, branches: 0
+    };
+    let ok_parse: bool = handle try_parse_file(fi, ps, pl, s.as_slice(), alloc, pool, funcs, ctx_hits, mut_of(fsum)) with {
+      return(v) => v, fail(_) => false, oom(_) => false
+    };
+    if ok_parse {
+      summaries.push(fsum)!;
+    }
+  }
+  s.drop();
+};
+
+let audit_file = func(
+  fi: u64, ps: u64, pl: u64, alloc: Allocator::Self,
+  pool: Mut(StrPool), funcs: Mut(Vec(FuncStat)), ctx_hits: Mut(Vec(CtxFieldHit)),
+  summaries: Mut(Vec(FileSummary))
+) {
+  let _ = handle audit_file_inner(fi, ps, pl, alloc, pool, funcs, ctx_hits, summaries) with {
+    return(_) => 0, fail(_) => 1, oom(_) => 2
+  };
+};
+
+let run_audit = func(av: Slice(Slice(u8))) !{ OomErr } -> u64 {
+  let dir: Slice(u8) = if av.len >= 2 { av[1] } else { "src" };
+  let pool: StrPool = StrPool { buf: Vec(u8)::new() };
+  let files: Vec(u64) = Vec(u64)::new();
+  let funcs: Vec(FuncStat) = Vec(FuncStat)::new();
+  let summaries: Vec(FileSummary) = Vec(FileSummary)::new();
+  let ctx_hits: Vec(CtxFieldHit) = Vec(CtxFieldHit)::new();
+
+  let rc: u64 = handle {
+    collect_files(dir, mut_of(pool), mut_of(files))!;
+    let arena: ChunkArena::Self = ChunkArena::new();
+    let alloc: Allocator::Self = ChunkArena::allocator(mut_of(arena));
+    let nfiles: u64 = files.len() / 2;
+    for fi in 0..nfiles {
+      let ps: u64 = files.get(fi * 2);
+      let pl: u64 = files.get(fi * 2 + 1);
+      audit_file(fi, ps, pl, alloc, mut_of(pool), mut_of(funcs), mut_of(ctx_hits), mut_of(summaries))!;
+    };
+
+    // Sort summaries by max_fn_lines desc (insertion sort)
+    for i in 1..summaries.len() {
+      let j: u64 = i;
+      while j > 0 {
+        if summaries.get_ref(j - 1).max_fn_lines < summaries.get_ref(j).max_fn_lines {
+          let tmp: FileSummary = summaries.get(j);
+          summaries.set(j, summaries.get(j - 1));
+          summaries.set(j - 1, tmp);
+          j = j - 1;
+        } else { break; }
+      };
+    };
+
+    // Sort funcs by lines desc
+    for i in 1..funcs.len() {
+      let j: u64 = i;
+      while j > 0 {
+        if funcs.get_ref(j - 1).lines < funcs.get_ref(j).lines {
+          let tmp: FuncStat = funcs.get(j);
+          funcs.set(j, funcs.get(j - 1));
+          funcs.set(j - 1, tmp);
+          j = j - 1;
+        } else { break; }
+      };
+    };
+
+    // Sort ctx_hits by fn_count desc
+    for i in 1..ctx_hits.len() {
+      let j: u64 = i;
+      while j > 0 {
+        if ctx_hits.get_ref(j - 1).fn_count < ctx_hits.get_ref(j).fn_count {
+          let tmp: CtxFieldHit = ctx_hits.get(j);
+          ctx_hits.set(j, ctx_hits.get(j - 1));
+          ctx_hits.set(j - 1, tmp);
+          j = j - 1;
+        } else { break; }
+      };
+    };
+
+    io::println("=== 1. TOP 15 LARGEST / MOST COMPLEX FUNCTIONS ===");
+    print_pad_str("File:Func", 46);
+    print_pad_u64(0, 0)!;
+    io::println("   Lines  Params  Branch   Nodes  CtxFlds");
+    let top_f: u64 = if funcs.len() < 15 { funcs.len() } else { 15 };
+    for i in 0..top_f {
+      let f: Ref(FuncStat) = funcs.get_ref(i);
+      let label: Vec(u8) = Vec(u8)::new();
+      bytes::push_bytes(mut_of(label), pool_get(ref_of(pool), f.file_s, f.file_l));
+      label.push(':');
+      bytes::push_bytes(mut_of(label), pool_get(ref_of(pool), f.name_s, f.name_l));
+      print_pad_str(label.as_slice(), 46);
+      label.drop();
+      print_pad_u64(f.lines, 8)!;
+      print_pad_u64(f.params, 8)!;
+      print_pad_u64(f.branches, 8)!;
+      print_pad_u64(f.nodes, 8)!;
+      print_pad_u64(f.ctx_fields, 9)!;
+      io::println("");
+    };
+
+    io::println("");
+    io::println("=== 2. TOP 15 SHARED STATE HOTSPOTS (c.<field> / ctx.<field>) ===");
+    print_pad_str("File:c.<field>", 46);
+    io::println("  FuncsTouching");
+    let top_c: u64 = if ctx_hits.len() < 15 { ctx_hits.len() } else { 15 };
+    for i in 0..top_c {
+      let h: Ref(CtxFieldHit) = ctx_hits.get_ref(i);
+      let label: Vec(u8) = Vec(u8)::new();
+      bytes::push_bytes(mut_of(label), pool_get(ref_of(pool), h.file_s, h.file_l));
+      bytes::push_bytes(mut_of(label), ":c.");
+      bytes::push_bytes(mut_of(label), pool_get(ref_of(pool), h.fld_s, h.fld_l));
+      print_pad_str(label.as_slice(), 46);
+      label.drop();
+      print_pad_u64(h.fn_count, 15)!;
+      io::println("");
+    };
+
+    io::println("");
+    io::println("=== 3. TOP 15 FILES BY MAX FUNCTION SIZE ===");
+    print_pad_str("File", 34);
+    io::println("  Lines   Fns  Imps  Brnch  MaxFn (Lines)");
+    let top_s: u64 = if summaries.len() < 15 { summaries.len() } else { 15 };
+    for i in 0..top_s {
+      let sm: Ref(FileSummary) = summaries.get_ref(i);
+      print_pad_str(pool_get(ref_of(pool), sm.path_s, sm.path_l), 34);
+      print_pad_u64(sm.lines, 7)!;
+      print_pad_u64(sm.fn_count, 6)!;
+      print_pad_u64(sm.imports, 6)!;
+      print_pad_u64(sm.branches, 7)!;
+      io::print("  ");
+      io::print(pool_get(ref_of(pool), sm.max_fn_s, sm.max_fn_l));
+      io::print(" (");
+      print_pad_u64(sm.max_fn_lines, 1)!;
+      io::println(")");
+    };
+    arena.drop();
+    0
+  } with { return(v) => v, fail(_) => 1, oom(_) => 2 };
+
+  pool.buf.drop();
+  files.drop();
+  funcs.drop();
+  summaries.drop();
+  ctx_hits.drop();
+  return rc;
+};
+
+pub let main = func() -> u64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    handle run_audit(cli::args()) with { return(v) => v, oom(_) => 1 }
+  };
+};

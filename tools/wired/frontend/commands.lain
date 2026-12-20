@@ -1,0 +1,1663 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let str = import("std::str");
+use import("std::option")::{ Option };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("wired::store")::{
+  GraphStore, TypeKind, Polarity, PrimOp, NodeKind, RegionKind,
+  RegionRec, NodeRec, PortRec, WireRec,
+  store_new, store_drop, add_region, add_node, add_port, remove_wire,
+  tx_begin, tx_rollback, label_slice, prim_op_name, type_name_slice,
+  find_region_by_name, set_region_name, BUF_TAG
+};
+use import("wired::verify")::{
+  ErrCode, wire_checked, wire_checked_diag, VerifyDiag, diag_drop, tx_commit, tx_commit_diag,
+  region_effects, err_name, reset_last_diag, has_last_diag, last_diag
+};
+use import("wired::lower")::{ LowerStatus, lower_and_emit };
+let reduce_mod = import("wired::reduce");
+let pkg = import("wired::pkg");
+let builder = import("./builder");
+
+pub let RpcState = struct {
+  store: GraphStore,
+  pkg_dir: Vec(u8),
+  tx_id: u64,
+  tx_region: u64,
+  has_tx_region: bool,
+  last_region: u64,
+  has_last_region: bool
+};
+
+pub let rpc_new = func() -> RpcState {
+  let pd: Vec(u8) = Vec(u8)::new();
+  pd.extend_slice("build/wired_pkgs");
+  return RpcState {
+    store: store_new(),
+    pkg_dir: reloc(pd),
+    tx_id: 0,
+    tx_region: 0,
+    has_tx_region: false,
+    last_region: 0,
+    has_last_region: false
+  };
+};
+
+pub let rpc_drop = func(st: Mut(RpcState)) {
+  store_drop(mut_of(st.store));
+  st.pkg_dir.drop();
+};
+
+let JsonCur = struct { s: Slice(u8), pos: u64 };
+
+let jc_skip_ws = func(c: Mut(JsonCur)) {
+  let more: bool = true;
+  while more and (c.pos < c.s.len) {
+    let ch: u8 = c.s[c.pos];
+    if (ch == 32) or (ch == 9) or (ch == 13) or (ch == 10) {
+      c.pos = c.pos + 1;
+    } else {
+      more = false;
+    }
+  };
+};
+
+let jc_string = func(c: Mut(JsonCur)) -> Option(Slice(u8)) {
+  jc_skip_ws(c);
+  if c.pos >= c.s.len { return Option(Slice(u8))::none(); }
+  if c.s[c.pos] != '"' { return Option(Slice(u8))::none(); }
+  c.pos = c.pos + 1;
+  let start: u64 = c.pos;
+  let done: bool = false;
+  let bad: bool = false;
+  while done == false and bad == false {
+    if c.pos >= c.s.len {
+      bad = true;
+    } else {
+      let ch: u8 = c.s[c.pos];
+      if ch == '\\' {
+        c.pos = c.pos + 2;
+      } else if ch == '"' {
+        done = true;
+      } else {
+        c.pos = c.pos + 1;
+      }
+    }
+  };
+  if bad { return Option(Slice(u8))::none(); }
+  let end: u64 = c.pos;
+  if c.pos < c.s.len { c.pos = c.pos + 1; }
+  return Option(Slice(u8))::some(str::sub(c.s, start, end));
+};
+
+let jc_int = func(c: Mut(JsonCur)) -> Option(i64) {
+  jc_skip_ws(c);
+  if c.pos >= c.s.len { return Option(i64)::none(); }
+  let start: u64 = c.pos;
+  let ch0: u8 = c.s[c.pos];
+  if ch0 == '-' { c.pos = c.pos + 1; }
+  let dstart: u64 = c.pos;
+  while (c.pos < c.s.len) and (c.s[c.pos] >= 48) and (c.s[c.pos] <= 57) {
+    c.pos = c.pos + 1;
+  };
+  if c.pos == dstart { return Option(i64)::none(); }
+  let tok: Slice(u8) = str::sub(c.s, start, c.pos);
+  return str::parse_i64(tok);
+};
+
+let jc_u64 = func(c: Mut(JsonCur)) -> Option(u64) {
+  let o = jc_int(c);
+  return match o {
+    Some(v) => if v >= 0 { Option(u64)::some(v as u64) } else { Option(u64)::none() },
+    None => Option(u64)::none(),
+  };
+};
+
+let jc_bool = func(c: Mut(JsonCur)) -> Option(bool) {
+  jc_skip_ws(c);
+  if ((c.pos + 4) <= c.s.len) and (c.s[c.pos] == 116) and (c.s[c.pos + 1] == 114) and (c.s[c.pos + 2] == 117) and (c.s[c.pos + 3] == 101) {
+    c.pos = c.pos + 4;
+    return Option(bool)::some(true);
+  };
+  if ((c.pos + 5) <= c.s.len) and (c.s[c.pos] == 102) and (c.s[c.pos + 1] == 97) and (c.s[c.pos + 2] == 108) and (c.s[c.pos + 3] == 115) and (c.s[c.pos + 4] == 101) {
+    c.pos = c.pos + 5;
+    return Option(bool)::some(false);
+  };
+  return Option(bool)::none();
+};
+
+let jc_skip_value = func(c: Mut(JsonCur)) -> bool {
+  jc_skip_ws(c);
+  if c.pos >= c.s.len { return false; }
+  let ch: u8 = c.s[c.pos];
+  if ch == '"' {
+    return match jc_string(c) { Some(_) => true, None => false };
+  };
+  if ch == '{' {
+    c.pos = c.pos + 1;
+    jc_skip_ws(c);
+    if (c.pos < c.s.len) and (c.s[c.pos] == '}') {
+      c.pos = c.pos + 1;
+      return true;
+    };
+    let ok: bool = true;
+    while ok {
+      let ko = jc_string(c);
+      if ko.is_none() { return false; }
+      jc_skip_ws(c);
+      if (c.pos >= c.s.len) or (c.s[c.pos] != ':') { return false; }
+      c.pos = c.pos + 1;
+      if jc_skip_value(c) == false { return false; }
+      jc_skip_ws(c);
+      if c.pos >= c.s.len { return false; }
+      if c.s[c.pos] == ',' {
+        c.pos = c.pos + 1;
+      } else if c.s[c.pos] == '}' {
+        c.pos = c.pos + 1;
+        return true;
+      } else {
+        return false;
+      }
+    };
+    return ok;
+  };
+  if ch == '[' {
+    c.pos = c.pos + 1;
+    jc_skip_ws(c);
+    if (c.pos < c.s.len) and (c.s[c.pos] == ']') {
+      c.pos = c.pos + 1;
+      return true;
+    };
+    let ok2: bool = true;
+    while ok2 {
+      if jc_skip_value(c) == false { return false; }
+      jc_skip_ws(c);
+      if c.pos >= c.s.len { return false; }
+      if c.s[c.pos] == ',' {
+        c.pos = c.pos + 1;
+      } else if c.s[c.pos] == ']' {
+        c.pos = c.pos + 1;
+        return true;
+      } else {
+        return false;
+      }
+    };
+    return ok2;
+  };
+  if (ch == 't') or (ch == 'f') or (ch == 'n') {
+    while (c.pos < c.s.len) and (((c.s[c.pos] >= 97) and (c.s[c.pos] <= 122)) or ((c.s[c.pos] >= 65) and (c.s[c.pos] <= 90))) {
+      c.pos = c.pos + 1;
+    };
+    return true;
+  };
+  let io_v = jc_int(c);
+  return match io_v { Some(_) => true, None => false };
+};
+
+let parse_type_str = func(t: Slice(u8)) -> Option(TypeKind) {
+  let tv: Slice(u8) = str::trim(t);
+  if str::eq(tv, "i64") { return Option(TypeKind)::some(TypeKind::I64); }
+  if str::eq(tv, "bool") { return Option(TypeKind)::some(TypeKind::Bool); }
+  if str::eq(tv, "void") { return Option(TypeKind)::some(TypeKind::Void); }
+  if str::eq(tv, "linear") or str::eq(tv, "state") { return Option(TypeKind)::some(TypeKind::LinearState(0)); }
+  if str::eq(tv, "linear:buf") or str::eq(tv, "state:buf") { return Option(TypeKind)::some(TypeKind::LinearState(BUF_TAG)); }
+  if str::starts_with(tv, "linear:") {
+    let tail: Slice(u8) = str::sub(tv, 7, tv.len);
+    return match str::parse_i64(tail) {
+      Some(v) => if v >= 0 { Option(TypeKind)::some(TypeKind::LinearState(v as u64)) } else { Option(TypeKind)::none() },
+      None => Option(TypeKind)::none(),
+    };
+  };
+  if str::starts_with(tv, "state:") {
+    let tail2: Slice(u8) = str::sub(tv, 6, tv.len);
+    return match str::parse_i64(tail2) {
+      Some(v) => if v >= 0 { Option(TypeKind)::some(TypeKind::LinearState(v as u64)) } else { Option(TypeKind)::none() },
+      None => Option(TypeKind)::none(),
+    };
+  };
+  return Option(TypeKind)::none();
+};
+
+let parse_type_array = func(c: Mut(JsonCur), out: Mut(Vec(TypeKind))) !{ OomErr } -> bool {
+  jc_skip_ws(c);
+  if c.pos >= c.s.len { return false; }
+  if c.s[c.pos] != '[' { return false; }
+  c.pos = c.pos + 1;
+  jc_skip_ws(c);
+  if (c.pos < c.s.len) and (c.s[c.pos] == ']') {
+    c.pos = c.pos + 1;
+    return true;
+  };
+  let more: bool = true;
+  while more {
+    jc_skip_ws(c);
+    let so = jc_string(c);
+    let Some(ts) = so else { return false; };
+    let to = parse_type_str(ts);
+    let Some(ty) = to else { return false; };
+    out.push(ty);
+    jc_skip_ws(c);
+    if c.pos >= c.s.len { return false; }
+    let ch: u8 = c.s[c.pos];
+    if ch == ',' {
+      c.pos = c.pos + 1;
+    } else if ch == ']' {
+      c.pos = c.pos + 1;
+      return true;
+    } else {
+      return false;
+    }
+  };
+  return more;
+};
+
+let parse_string_array = func(c: Mut(JsonCur), out: Mut(Vec(Slice(u8)))) -> bool {
+  jc_skip_ws(c);
+  if c.pos >= c.s.len { return false; }
+  if c.s[c.pos] != '[' { return false; }
+  c.pos = c.pos + 1;
+  jc_skip_ws(c);
+  if (c.pos < c.s.len) and (c.s[c.pos] == ']') {
+    c.pos = c.pos + 1;
+    return true;
+  };
+  let more: bool = true;
+  while more {
+    jc_skip_ws(c);
+    let so = jc_string(c);
+    let Some(ss) = so else { return false; };
+    out.push(ss);
+    jc_skip_ws(c);
+    if c.pos >= c.s.len { return false; }
+    let ch: u8 = c.s[c.pos];
+    if ch == ',' {
+      c.pos = c.pos + 1;
+    } else if ch == ']' {
+      c.pos = c.pos + 1;
+      return true;
+    } else {
+      return false;
+    };
+  };
+  return more;
+};
+
+let RpcReq = struct {
+  op: Slice(u8),
+  has_region: bool,
+  region: u64,
+  src_num: u64,
+  dst: u64,
+  has_parent: bool,
+  parent: u64,
+  has_value: bool,
+  value: i64,
+  kind: Slice(u8),
+  prim: Slice(u8),
+  has_ty: bool,
+  ty: Slice(u8),
+  has_outs: bool,
+  outs: u64,
+  eff_bit: u64,
+  wire_id: u64,
+  node_id: u64,
+  in_port: u64,
+  out_port: u64,
+  depth: u64,
+  out_path: Slice(u8),
+  name: Slice(u8),
+  src: Slice(u8),
+  dir: Slice(u8),
+  macro: Slice(u8),
+  region_name: Slice(u8),
+  macros: Vec(Slice(u8)),
+  fuel: u64,
+  fuel_hint: u64,
+  only_if_faster: bool,
+  candidate_fuel: u64,
+  inputs: Vec(TypeKind),
+  outputs: Vec(TypeKind),
+  captures: Vec(TypeKind),
+  states: Vec(TypeKind)
+};
+
+let req_new = func() -> RpcReq {
+  return RpcReq {
+    op: "",
+    has_region: false,
+    region: 0,
+    src_num: 0,
+    dst: 0,
+    has_parent: false,
+    parent: 0,
+    has_value: false,
+    value: 0,
+    kind: "",
+    prim: "",
+    has_ty: false,
+    ty: "",
+    has_outs: false,
+    outs: 0,
+    eff_bit: 0,
+    wire_id: 0,
+    node_id: 0,
+    in_port: 0,
+    out_port: 0,
+    depth: 1,
+    out_path: "",
+    name: "",
+    src: "",
+    dir: "",
+    macro: "",
+    region_name: "",
+    macros: Vec(Slice(u8))::new(),
+    fuel: 0,
+    fuel_hint: 0,
+    only_if_faster: false,
+    candidate_fuel: 0,
+    inputs: Vec(TypeKind)::new(),
+    outputs: Vec(TypeKind)::new(),
+    captures: Vec(TypeKind)::new(),
+    states: Vec(TypeKind)::new()
+  };
+};
+
+let req_drop = func(r: Mut(RpcReq)) {
+  r.inputs.drop();
+  r.outputs.drop();
+  r.captures.drop();
+  r.states.drop();
+  r.macros.drop();
+};
+
+let parse_req = func(line: Slice(u8), req: Mut(RpcReq)) !{ OomErr } -> bool {
+  let c0: JsonCur = JsonCur { s: line, pos: 0 };
+  let c: Mut(JsonCur) = mut_of(c0);
+  jc_skip_ws(c);
+  if c.pos >= c.s.len { return false; }
+  if c.s[c.pos] != '{' { return false; }
+  c.pos = c.pos + 1;
+  jc_skip_ws(c);
+  if (c.pos < c.s.len) and (c.s[c.pos] == '}') {
+    c.pos = c.pos + 1;
+    return true;
+  };
+  let more: bool = true;
+  while more {
+    jc_skip_ws(c);
+    if c.pos >= c.s.len { return false; }
+    let ko = jc_string(c);
+    let Some(key) = ko else { return false; };
+    jc_skip_ws(c);
+    if (c.pos >= c.s.len) or (c.s[c.pos] != ':') { return false; }
+    c.pos = c.pos + 1;
+    jc_skip_ws(c);
+    if str::eq(key, "op") {
+      let vo = jc_string(c);
+      let Some(v) = vo else { return false; };
+      req.op = v;
+    } else if str::eq(key, "region") {
+      let vo2 = jc_u64(c);
+      let Some(v2) = vo2 else { return false; };
+      req.has_region = true;
+      req.region = v2;
+    } else if str::eq(key, "region_name") {
+      let vo2n = jc_string(c);
+      let Some(v2n) = vo2n else { return false; };
+      req.region_name = v2n;
+    } else if str::eq(key, "src") {
+      jc_skip_ws(c);
+      if (c.pos < c.s.len) and (c.s[c.pos] == '"') {
+        let vso_s = jc_string(c);
+        let Some(vs_s) = vso_s else { return false; };
+        req.src = vs_s;
+      } else {
+        let vso = jc_u64(c);
+        let Some(vs) = vso else { return false; };
+        req.src_num = vs;
+      }
+    } else if str::eq(key, "dst") {
+      let vdo = jc_u64(c);
+      let Some(vd) = vdo else { return false; };
+      req.dst = vd;
+    } else if str::eq(key, "parent") {
+      let vo3 = jc_u64(c);
+      let Some(v3) = vo3 else { return false; };
+      req.has_parent = true;
+      req.parent = v3;
+    } else if str::eq(key, "value") {
+      let vo4 = jc_int(c);
+      let Some(v4) = vo4 else { return false; };
+      req.has_value = true;
+      req.value = v4;
+    } else if str::eq(key, "kind") {
+      let vo5 = jc_string(c);
+      let Some(v5) = vo5 else { return false; };
+      req.kind = v5;
+    } else if str::eq(key, "prim") {
+      let vo6 = jc_string(c);
+      let Some(v6) = vo6 else { return false; };
+      req.prim = v6;
+    } else if str::eq(key, "ty") {
+      let vo7 = jc_string(c);
+      let Some(v7) = vo7 else { return false; };
+      req.has_ty = true;
+      req.ty = v7;
+    } else if str::eq(key, "outs") {
+      let vo8 = jc_u64(c);
+      let Some(v8) = vo8 else { return false; };
+      req.has_outs = true;
+      req.outs = v8;
+    } else if str::eq(key, "eff_bit") {
+      let vo9 = jc_u64(c);
+      let Some(v9) = vo9 else { return false; };
+      req.eff_bit = v9;
+    } else if str::eq(key, "wire_id") {
+      let vo10 = jc_u64(c);
+      let Some(v10) = vo10 else { return false; };
+      req.wire_id = v10;
+    } else if str::eq(key, "node_id") {
+      let vo11 = jc_u64(c);
+      let Some(v11) = vo11 else { return false; };
+      req.node_id = v11;
+    } else if str::eq(key, "in_port") {
+      let vo12 = jc_u64(c);
+      let Some(v12) = vo12 else { return false; };
+      req.in_port = v12;
+    } else if str::eq(key, "out_port") {
+      let vo13 = jc_u64(c);
+      let Some(v13) = vo13 else { return false; };
+      req.out_port = v13;
+    } else if str::eq(key, "depth") {
+      let vo14 = jc_u64(c);
+      let Some(v14) = vo14 else { return false; };
+      req.depth = v14;
+    } else if str::eq(key, "fuel") {
+      let vfo = jc_u64(c);
+      let Some(vf) = vfo else { return false; };
+      req.fuel = vf;
+    } else if str::eq(key, "out_path") {
+      let vo15 = jc_string(c);
+      let Some(v15) = vo15 else { return false; };
+      req.out_path = v15;
+    } else if str::eq(key, "name") {
+      let vo16 = jc_string(c);
+      let Some(v16) = vo16 else { return false; };
+      req.name = v16;
+    } else if str::eq(key, "dir") {
+      let vo17 = jc_string(c);
+      let Some(v17) = vo17 else { return false; };
+      req.dir = v17;
+    } else if str::eq(key, "macro") {
+      let vo18 = jc_string(c);
+      let Some(v18) = vo18 else { return false; };
+      req.macro = v18;
+    } else if str::eq(key, "fuel_hint") {
+      let vo19 = jc_u64(c);
+      let Some(v19) = vo19 else { return false; };
+      req.fuel_hint = v19;
+    } else if str::eq(key, "only_if_faster") {
+      let vo19b = jc_bool(c);
+      let Some(v19b) = vo19b else { return false; };
+      req.only_if_faster = v19b;
+    } else if str::eq(key, "candidate_fuel") {
+      let vo19c = jc_u64(c);
+      let Some(v19c) = vo19c else { return false; };
+      req.candidate_fuel = v19c;
+    } else if str::eq(key, "macros") {
+      req.macros.clear();
+      if parse_string_array(c, mut_of(req.macros)) == false { return false; }
+    } else if str::eq(key, "inputs") {
+      req.inputs.clear();
+      if parse_type_array(c, mut_of(req.inputs)) == false { return false; }
+    } else if str::eq(key, "outputs") {
+      req.outputs.clear();
+      if parse_type_array(c, mut_of(req.outputs)) == false { return false; }
+    } else if str::eq(key, "captures") {
+      req.captures.clear();
+      if parse_type_array(c, mut_of(req.captures)) == false { return false; }
+    } else if str::eq(key, "states") {
+      req.states.clear();
+      if parse_type_array(c, mut_of(req.states)) == false { return false; }
+    } else {
+      if jc_skip_value(c) == false { return false; }
+    };
+    jc_skip_ws(c);
+    if c.pos >= c.s.len { return false; }
+    if c.s[c.pos] == ',' {
+      c.pos = c.pos + 1;
+    } else if c.s[c.pos] == '}' {
+      c.pos = c.pos + 1;
+      return true;
+    } else {
+      return false;
+    }
+  };
+  return more;
+};
+
+let out_lit = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  out.extend_slice(s);
+};
+
+let out_u64 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+  if v == 0 {
+    out.push('0');
+    return;
+  };
+  let buf: Array(u8, 24) = [0; 24];
+  let n: u64 = 0;
+  let cur: u64 = v;
+  while cur > 0 {
+    buf[n] = (48 + (cur % 10)) as u8;
+    n = n + 1;
+    cur = cur / 10;
+  };
+  let i: u64 = n;
+  while i > 0 {
+    i = i - 1;
+    out.push(buf[i]);
+  };
+};
+
+let out_i64 = func(out: Mut(Vec(u8)), v: i64) !{ OomErr } {
+  if v < 0 {
+    out.push('-');
+    out_u64(out, (0 as u64) - (v as u64));
+  } else {
+    out_u64(out, v as u64);
+  }
+};
+
+let out_json_str = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  out.push('"');
+  let i: u64 = 0;
+  while i < s.len {
+    let ch: u8 = s[i];
+    if ch == '"' {
+      out.push('\\');
+      out.push('"');
+    } else if ch == '\\' {
+      out.push('\\');
+      out.push('\\');
+    } else if ch == 10 {
+      out.push('\\');
+      out.push('n');
+    } else if ch == 13 {
+      out.push('\\');
+      out.push('r');
+    } else if ch == 9 {
+      out.push('\\');
+      out.push('t');
+    } else {
+      out.push(ch);
+    }
+    i = i + 1;
+  };
+  out.push('"');
+};
+
+let out_key_str = func(out: Mut(Vec(u8)), key: Slice(u8), val: Slice(u8)) !{ OomErr } {
+  out.push(',');
+  out_json_str(out, key);
+  out.push(':');
+  out_json_str(out, val);
+};
+
+let out_key_u64 = func(out: Mut(Vec(u8)), key: Slice(u8), val: u64) !{ OomErr } {
+  out.push(',');
+  out_json_str(out, key);
+  out.push(':');
+  out_u64(out, val);
+};
+
+let out_key_i64 = func(out: Mut(Vec(u8)), key: Slice(u8), val: i64) !{ OomErr } {
+  out.push(',');
+  out_json_str(out, key);
+  out.push(':');
+  out_i64(out, val);
+};
+
+let out_key_bool = func(out: Mut(Vec(u8)), key: Slice(u8), val: bool) !{ OomErr } {
+  out.push(',');
+  out_json_str(out, key);
+  out.push(':');
+  out_lit(out, if val { "true" } else { "false" });
+};
+
+let out_key_type = func(out: Mut(Vec(u8)), key: Slice(u8), t: TypeKind) !{ OomErr } {
+  out.push(',');
+  out_json_str(out, key);
+  out.push(':');
+  out_type_json(out, t);
+};
+
+let out_hex_bytes = func(out: Mut(Vec(u8)), raw: Slice(u8)) !{ OomErr } {
+  let hex: Slice(u8) = "0123456789abcdef";
+  let i: u64 = 0;
+  while i < raw.len {
+    let b: u8 = raw[i];
+    out.push(hex[(b >> 4) as u64]);
+    out.push(hex[(b & 15) as u64]);
+    i = i + 1;
+  };
+};
+
+let out_err = func(out: Mut(Vec(u8)), code: Slice(u8)) !{ OomErr } {
+  out_lit(out, "{\"ok\":false,\"err\":");
+  out_json_str(out, code);
+  out_lit(out, "}\n");
+};
+
+let out_u64_array_field = func(out: Mut(Vec(u8)), key: Slice(u8), vals: Ref(Vec(u64))) !{ OomErr } {
+  out.push(',');
+  out_json_str(out, key);
+  out_lit(out, ":[");
+  let i: u64 = 0;
+  while i < vals.len() {
+    if i > 0 { out.push(','); }
+    out_u64(out, vals.get(i));
+    i = i + 1;
+  };
+  out.push(']');
+};
+
+let out_err_diag = func(out: Mut(Vec(u8)), d: Ref(VerifyDiag)) !{ OomErr } {
+  out_lit(out, "{\"ok\":false,\"err\":");
+  out_json_str(out, err_name(d.code));
+  if (d.code == ErrCode::ERR_PORT_OCCUPIED) or (d.code == ErrCode::ERR_TYPE_MISMATCH) or (d.code == ErrCode::ERR_LINEAR_VIOLATION) {
+    out_key_u64(out, "region", d.region);
+    out_key_u64(out, "src", d.src);
+    out_key_u64(out, "dst", d.dst);
+    out_key_u64(out, "node_id", d.node_id);
+    out_key_type(out, "src_ty", d.src_ty);
+    out_key_type(out, "dst_ty", d.dst_ty);
+  } else if d.code == ErrCode::ERR_DANGLING_PORT {
+    out_key_u64(out, "region", d.region);
+    out_u64_array_field(out, "ports", ref_of(d.ports));
+  } else if d.code == ErrCode::ERR_CYCLE {
+    out_key_u64(out, "region", d.region);
+    out_u64_array_field(out, "cycle", ref_of(d.cycle));
+  } else if d.code == ErrCode::ERR_EFFECT_FIREWALL {
+    out_key_u64(out, "region", d.region);
+    out_key_u64(out, "node_id", d.node_id);
+    out_key_u64(out, "required_effects", d.required_effects);
+    out_key_u64(out, "allowed_effects", d.allowed_effects);
+  } else if d.code == ErrCode::ERR_NOT_COMMITTED {
+    out_key_u64(out, "region", d.region);
+    out_key_u64(out, "node_id", d.node_id);
+  } else {
+    out_key_u64(out, "region", d.region);
+  };
+  out_lit(out, "}\n");
+};
+
+let out_ok_begin = func(out: Mut(Vec(u8))) !{ OomErr } {
+  out_lit(out, "{\"ok\":true");
+};
+
+let out_end = func(out: Mut(Vec(u8))) !{ OomErr } {
+  out_lit(out, "}\n");
+};
+
+let out_type_json = func(out: Mut(Vec(u8)), t: TypeKind) !{ OomErr } {
+  match t {
+    TypeKind::Void => out_lit(out, "\"void\""),
+    TypeKind::I64 => out_lit(out, "\"i64\""),
+    TypeKind::Bool => out_lit(out, "\"bool\""),
+    TypeKind::LinearState(tag) => {
+      if tag == BUF_TAG {
+        out_lit(out, "\"linear:buf\"");
+      } else {
+        out_lit(out, "\"linear:");
+        out_u64(out, tag);
+        out_lit(out, "\"");
+      };
+    },
+    TypeKind::Struct(tid) => {
+      out_lit(out, "\"struct:");
+      out_u64(out, tid);
+      out_lit(out, "\"");
+    },
+    TypeKind::Enum(tid) => {
+      out_lit(out, "\"enum:");
+      out_u64(out, tid);
+      out_lit(out, "\"");
+    },
+  };
+};
+
+let out_type_array = func(out: Mut(Vec(u8)), types: Ref(Vec(TypeKind))) !{ OomErr } {
+  out.push('[');
+  let i: u64 = 0;
+  let n: u64 = types.len();
+  while i < n {
+    if i > 0 { out.push(','); }
+    out_type_json(out, types.get(i));
+    i = i + 1;
+  };
+  out.push(']');
+};
+
+let out_u64_array = func(out: Mut(Vec(u8)), ids: Ref(Vec(u64))) !{ OomErr } {
+  out.push('[');
+  let i: u64 = 0;
+  let n: u64 = ids.len();
+  while i < n {
+    if i > 0 { out.push(','); }
+    out_u64(out, ids.get(i));
+    i = i + 1;
+  };
+  out.push(']');
+};
+
+let node_kind_name = func(k: NodeKind) -> Slice(u8) {
+  return match k {
+    NodeKind::RegionEntry => "region_entry",
+    NodeKind::RegionExit => "region_exit",
+    NodeKind::ConstI64(_) => "const_i64",
+    NodeKind::Prim(_) => "prim",
+    NodeKind::Dup => "dup",
+    NodeKind::Drop => "drop",
+    NodeKind::Gamma => "gamma",
+    NodeKind::Theta => "theta",
+    NodeKind::Perform(_) => "perform",
+    NodeKind::StructMake(_) => "struct_make",
+    NodeKind::StructGet(_) => "struct_get",
+    NodeKind::EnumMake(_) => "enum_make",
+    NodeKind::EnumMakeEmpty(_) => "enum_make",
+    NodeKind::EnumPayload(_) => "enum_payload",
+    NodeKind::EnumTag(_) => "enum_tag",
+    NodeKind::CallRegion(_) => "call_region",
+  };
+};
+
+let region_kind_name = func(k: RegionKind) -> Slice(u8) {
+  return match k {
+    RegionKind::Root => "root",
+    RegionKind::GammaThen => "gamma_then",
+    RegionKind::GammaElse => "gamma_else",
+    RegionKind::ThetaBody => "theta_body",
+  };
+};
+
+let lower_status_name = func(st: LowerStatus) -> Slice(u8) {
+  return match st {
+    LowerStatus::LOWER_OK => "LOWER_OK",
+    LowerStatus::LOWER_GRAPH_FAIL => "LOWER_GRAPH_FAIL",
+    LowerStatus::LOWER_VERIFY_FAIL => "LOWER_VERIFY_FAIL",
+    LowerStatus::LOWER_EMIT_FAIL => "LOWER_EMIT_FAIL",
+  };
+};
+
+let find_region_boundary = func(m: Ref(GraphStore), rid: u64, want_entry: bool) -> u64 {
+  let i: u64 = 0;
+  let n: u64 = m.nodes.len();
+  while i < n {
+    let nd: NodeRec = m.nodes.get(i);
+    if nd.region == rid {
+      let hit: bool = match nd.kind {
+        NodeKind::RegionEntry => want_entry,
+        NodeKind::RegionExit => want_entry == false,
+        _ => false,
+      };
+      if hit { return i; }
+    }
+    i = i + 1;
+  };
+  return 1000000000;
+};
+
+let add_boundary = func(m: Mut(GraphStore), rid: u64, types: Ref(Vec(TypeKind))) !{ OomErr } -> (u64, u64) {
+  let entry: u64 = add_node(m, rid, NodeKind::RegionEntry, 0, 0);
+  let i: u64 = 0;
+  while i < types.len() {
+    let _p: u64 = add_port(m, entry, Polarity::Out, types.get(i));
+    i = i + 1;
+  };
+  let exit_n: u64 = add_node(m, rid, NodeKind::RegionExit, 0, 0);
+  let j: u64 = 0;
+  while j < types.len() {
+    let _p2: u64 = add_port(m, exit_n, Polarity::In, types.get(j));
+    j = j + 1;
+  };
+  return (entry, exit_n);
+};
+
+let region_of_req = func(m: Ref(GraphStore), st: Ref(RpcState), req: Ref(RpcReq)) -> u64 {
+  if req.region_name.len > 0 {
+    let i: i64 = find_region_by_name(m, req.region_name);
+    if i >= 0 { return i as u64; }
+    return 1000000000;
+  };
+  if req.has_region { return req.region; }
+  if st.has_last_region { return st.last_region; }
+  return 0;
+};
+
+let handle_region_new = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  let parent: u64 = if req.has_parent { req.parent } else { 0 };
+  let rid: u64 = add_region(m, parent, RegionKind::Root);
+  if req.name.len > 0 { set_region_name(m, rid, req.name); };
+  let entry: u64 = add_node(m, rid, NodeKind::RegionEntry, 0, 0);
+  let i: u64 = 0;
+  while i < req.inputs.len() {
+    let _p: u64 = add_port(m, entry, Polarity::Out, req.inputs.get(i));
+    i = i + 1;
+  };
+  let exit_n: u64 = add_node(m, rid, NodeKind::RegionExit, 0, 0);
+  let j: u64 = 0;
+  while j < req.outputs.len() {
+    let _p2: u64 = add_port(m, exit_n, Polarity::In, req.outputs.get(j));
+    j = j + 1;
+  };
+  st.last_region = rid;
+  st.has_last_region = true;
+  out_ok_begin(out);
+  out_key_u64(out, "region_id", rid);
+  out_key_u64(out, "entry_node", entry);
+  out_key_u64(out, "exit_node", exit_n);
+  out_end(out);
+  return true;
+};
+
+let handle_add_node = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  let rid: u64 = region_of_req(ref_of(deref(m)), ref_of(deref(st)), req);
+  if rid >= m.regions.len() {
+    out_err(out, "ERR_BAD_REGION");
+    return false;
+  };
+  let in_ids: Vec(u64) = Vec(u64)::new();
+  let out_ids: Vec(u64) = Vec(u64)::new();
+  let node_id: u64 = 0;
+  let extra_kind: u64 = 0;
+  let extra_a: u64 = 0;
+  let extra_b: u64 = 0;
+  let ok: bool = true;
+  if str::eq(req.kind, "const_i64") {
+    let val: i64 = if req.has_value { req.value } else { 0 };
+    node_id = add_node(m, rid, NodeKind::ConstI64(val as u64), 0, 0);
+    let p: u64 = add_port(m, node_id, Polarity::Out, TypeKind::I64);
+    out_ids.push(p);
+  } else if str::eq(req.kind, "prim") {
+    let pop: PrimOp = PrimOp::Add;
+    let pin_count: u64 = 2;
+    let pout_ty: TypeKind = TypeKind::I64;
+    let prim_valid: bool = true;
+    if str::eq(req.prim, "add") {
+      pop = PrimOp::Add;
+    } else if str::eq(req.prim, "sub") {
+      pop = PrimOp::Sub;
+    } else if str::eq(req.prim, "mod") {
+      pop = PrimOp::Mod;
+    } else if str::eq(req.prim, "mul") {
+      pop = PrimOp::Mul;
+    } else if str::eq(req.prim, "div") {
+      pop = PrimOp::Div;
+    } else if str::eq(req.prim, "eq") {
+      pop = PrimOp::Eq;
+      pout_ty = TypeKind::Bool;
+    } else if str::eq(req.prim, "ne") {
+      pop = PrimOp::Ne;
+      pout_ty = TypeKind::Bool;
+    } else if str::eq(req.prim, "le") {
+      pop = PrimOp::Le;
+      pout_ty = TypeKind::Bool;
+    } else if str::eq(req.prim, "ge") {
+      pop = PrimOp::Ge;
+      pout_ty = TypeKind::Bool;
+    } else if str::eq(req.prim, "lt") {
+      pop = PrimOp::Lt;
+      pout_ty = TypeKind::Bool;
+    } else if str::eq(req.prim, "print_i64") {
+      pop = PrimOp::PrintI64;
+      pin_count = 1;
+      pout_ty = TypeKind::I64;
+    } else if str::eq(req.prim, "bit_and") {
+      pop = PrimOp::BitAnd;
+    } else if str::eq(req.prim, "bit_or") {
+      pop = PrimOp::BitOr;
+    } else if str::eq(req.prim, "bit_xor") {
+      pop = PrimOp::BitXor;
+    } else if str::eq(req.prim, "shl") {
+      pop = PrimOp::Shl;
+    } else if str::eq(req.prim, "shr") {
+      pop = PrimOp::Shr;
+    } else {
+      prim_valid = false;
+    };
+    if prim_valid == false {
+      in_ids.drop();
+      out_ids.drop();
+      out_err(out, "ERR_BAD_PRIM");
+      return false;
+    };
+    node_id = add_node(m, rid, NodeKind::Prim(pop), 0, 0);
+    let a: u64 = add_port(m, node_id, Polarity::In, TypeKind::I64);
+    in_ids.push(a);
+    if pin_count == 2 {
+      let b: u64 = add_port(m, node_id, Polarity::In, TypeKind::I64);
+      in_ids.push(b);
+    };
+    let r: u64 = add_port(m, node_id, Polarity::Out, pout_ty);
+    out_ids.push(r);
+  } else if str::eq(req.kind, "dup") {
+    let tys: Slice(u8) = if req.has_ty { req.ty } else { "i64" };
+    let to = parse_type_str(tys);
+    let Some(ty) = to else {
+      in_ids.drop();
+      out_ids.drop();
+      out_err(out, "ERR_BAD_TYPE");
+      return false;
+    };
+    let nouts: u64 = if req.has_outs and (req.outs > 0) { req.outs } else { 2 };
+    node_id = add_node(m, rid, NodeKind::Dup, 0, 0);
+    let pin: u64 = add_port(m, node_id, Polarity::In, ty);
+    in_ids.push(pin);
+    let oi: u64 = 0;
+    while oi < nouts {
+      let po: u64 = add_port(m, node_id, Polarity::Out, ty);
+      out_ids.push(po);
+      oi = oi + 1;
+    };
+  } else if str::eq(req.kind, "drop") {
+    let tys2: Slice(u8) = if req.has_ty { req.ty } else { "i64" };
+    let to2 = parse_type_str(tys2);
+    let Some(ty2) = to2 else {
+      in_ids.drop();
+      out_ids.drop();
+      out_err(out, "ERR_BAD_TYPE");
+      return false;
+    };
+    node_id = add_node(m, rid, NodeKind::Drop, 0, 0);
+    let pin2: u64 = add_port(m, node_id, Polarity::In, ty2);
+    in_ids.push(pin2);
+  } else if str::eq(req.kind, "gamma") {
+    let then_r: u64 = add_region(m, rid, RegionKind::GammaThen);
+    let else_r: u64 = add_region(m, rid, RegionKind::GammaElse);
+    node_id = add_node(m, rid, NodeKind::Gamma, then_r, else_r);
+    extra_kind = 1;
+    extra_a = then_r;
+    extra_b = else_r;
+    let pc: u64 = add_port(m, node_id, Polarity::In, TypeKind::Bool);
+    in_ids.push(pc);
+    let ci: u64 = 0;
+    while ci < req.captures.len() {
+      let cp: u64 = add_port(m, node_id, Polarity::In, req.captures.get(ci));
+      in_ids.push(cp);
+      ci = ci + 1;
+    };
+    let oi2: u64 = 0;
+    while oi2 < req.outputs.len() {
+      let op: u64 = add_port(m, node_id, Polarity::Out, req.outputs.get(oi2));
+      out_ids.push(op);
+      oi2 = oi2 + 1;
+    };
+    let t_pair = add_boundary(m, then_r, ref_of(req.captures));
+    let _te: u64 = t_pair.0;
+    let _tx: u64 = t_pair.1;
+    let e_pair = add_boundary(m, else_r, ref_of(req.captures));
+    let _ee: u64 = e_pair.0;
+    let _ex: u64 = e_pair.1;
+  } else if str::eq(req.kind, "theta") {
+    let body_r: u64 = add_region(m, rid, RegionKind::ThetaBody);
+    node_id = add_node(m, rid, NodeKind::Theta, body_r, 0);
+    extra_kind = 2;
+    extra_a = body_r;
+    let state_types: Ref(Vec(TypeKind)) = if req.states.len() > 0 { ref_of(req.states) } else { ref_of(req.inputs) };
+    let si: u64 = 0;
+    while si < state_types.len() {
+      let ip: u64 = add_port(m, node_id, Polarity::In, state_types.get(si));
+      in_ids.push(ip);
+      si = si + 1;
+    };
+    let so: u64 = 0;
+    while so < state_types.len() {
+      let op2: u64 = add_port(m, node_id, Polarity::Out, state_types.get(so));
+      out_ids.push(op2);
+      so = so + 1;
+    };
+    let bentry: u64 = add_node(m, body_r, NodeKind::RegionEntry, 0, 0);
+    let bi: u64 = 0;
+    while bi < state_types.len() {
+      let _bp: u64 = add_port(m, bentry, Polarity::Out, state_types.get(bi));
+      bi = bi + 1;
+    };
+    let bexit: u64 = add_node(m, body_r, NodeKind::RegionExit, 0, 0);
+    let _bc: u64 = add_port(m, bexit, Polarity::In, TypeKind::Bool);
+    let bj: u64 = 0;
+    while bj < state_types.len() {
+      let _bp2: u64 = add_port(m, bexit, Polarity::In, state_types.get(bj));
+      bj = bj + 1;
+    };
+  } else if str::eq(req.kind, "perform") {
+    let bit: u64 = req.eff_bit;
+    node_id = add_node(m, rid, NodeKind::Perform(bit), 0, 0);
+    let pin3: u64 = add_port(m, node_id, Polarity::In, TypeKind::LinearState(bit));
+    in_ids.push(pin3);
+    let pout: u64 = add_port(m, node_id, Polarity::Out, TypeKind::LinearState(bit));
+    out_ids.push(pout);
+  } else {
+    ok = false;
+  };
+  if ok == false {
+    in_ids.drop();
+    out_ids.drop();
+    out_err(out, "ERR_BAD_KIND");
+    return false;
+  };
+  st.last_region = rid;
+  st.has_last_region = true;
+  out_ok_begin(out);
+  out_key_u64(out, "node_id", node_id);
+  out_lit(out, ",\"in_ports\":");
+  out_u64_array(out, ref_of(in_ids));
+  out_lit(out, ",\"out_ports\":");
+  out_u64_array(out, ref_of(out_ids));
+  if extra_kind == 1 {
+    out_key_u64(out, "then_region", extra_a);
+    out_key_u64(out, "else_region", extra_b);
+  } else if extra_kind == 2 {
+    out_key_u64(out, "body_region", extra_a);
+  };
+  out_end(out);
+  in_ids.drop();
+  out_ids.drop();
+  return true;
+};
+
+let handle_tx_begin = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  if m.tx_active {
+    out_err(out, "ERR_TX_ACTIVE");
+    return false;
+  };
+  let has_rt: bool = req.has_region or (req.region_name.len > 0);
+  let resolved_rt: u64 = if has_rt { region_of_req(ref_of(deref(m)), ref_of(deref(st)), req) } else { 0 };
+  tx_begin(m);
+  st.tx_id = st.tx_id + 1;
+  if has_rt {
+    st.tx_region = resolved_rt;
+    st.has_tx_region = true;
+  };
+  out_ok_begin(out);
+  out_key_u64(out, "tx_id", st.tx_id);
+  out_end(out);
+  return true;
+};
+
+let handle_tx_rollback = func(st: Mut(RpcState), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  tx_rollback(m);
+  out_ok_begin(out);
+  out_key_bool(out, "rolled_back", true);
+  out_end(out);
+  return true;
+};
+
+let handle_tx_commit = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  let rid: u64 = if req.has_region or (req.region_name.len > 0) { region_of_req(ref_of(deref(m)), ref_of(deref(st)), req) } else if st.has_tx_region { st.tx_region } else { 0 };
+  let d: VerifyDiag = tx_commit_diag(m, rid);
+  if d.code != ErrCode::ERR_OK {
+    out_err_diag(out, ref_of(d));
+    let dm: Mut(VerifyDiag) = mut_of(d);
+    diag_drop(dm);
+    return false;
+  };
+  let dm2: Mut(VerifyDiag) = mut_of(d);
+  diag_drop(dm2);
+  let eff: u64 = region_effects(ref_of(deref(m)), rid);
+  out_ok_begin(out);
+  out_key_u64(out, "required_effects", eff);
+  out_end(out);
+  return true;
+};
+
+let handle_wire = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  let rid: u64 = region_of_req(ref_of(deref(m)), ref_of(deref(st)), req);
+  let src: u64 = req.src_num;
+  let dst: u64 = req.dst;
+  let d: VerifyDiag = wire_checked_diag(m, rid, src, dst);
+  if d.code != ErrCode::ERR_OK {
+    out_err_diag(out, ref_of(d));
+    let dm: Mut(VerifyDiag) = mut_of(d);
+    diag_drop(dm);
+    return false;
+  };
+  let dm2: Mut(VerifyDiag) = mut_of(d);
+  diag_drop(dm2);
+  let wid: u64 = m.wires.len() - 1;
+  out_ok_begin(out);
+  out_key_u64(out, "wire_id", wid);
+  out_end(out);
+  return true;
+};
+
+let handle_splice = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let m: Mut(GraphStore) = mut_of(st.store);
+  let rid: u64 = region_of_req(ref_of(deref(m)), ref_of(deref(st)), req);
+  if req.wire_id >= m.wires.len() {
+    out_err(out, "ERR_BAD_WIRE");
+    return false;
+  };
+  if (req.node_id >= m.nodes.len()) or (req.in_port >= m.ports.len()) or (req.out_port >= m.ports.len()) {
+    out_err(out, "ERR_BAD_PORT");
+    return false;
+  };
+  let w: WireRec = m.wires.get(req.wire_id);
+  let pinr: PortRec = m.ports.get(req.in_port);
+  let poutr: PortRec = m.ports.get(req.out_port);
+  if (pinr.node != req.node_id) or (poutr.node != req.node_id) {
+    out_err(out, "ERR_BAD_PORT");
+    return false;
+  };
+  let src: u64 = w.src_port;
+  let dst: u64 = w.dst_port;
+  let removed: bool = remove_wire(m, req.wire_id);
+  if removed == false {
+    out_err(out, "ERR_BAD_WIRE");
+    return false;
+  };
+  let d1: VerifyDiag = wire_checked_diag(m, rid, src, req.in_port);
+  if d1.code != ErrCode::ERR_OK {
+    let _restore = wire_checked(m, rid, src, dst);
+    out_err_diag(out, ref_of(d1));
+    let dm1: Mut(VerifyDiag) = mut_of(d1);
+    diag_drop(dm1);
+    return false;
+  };
+  let dm1b: Mut(VerifyDiag) = mut_of(d1);
+  diag_drop(dm1b);
+  let d2: VerifyDiag = wire_checked_diag(m, rid, req.out_port, dst);
+  if d2.code != ErrCode::ERR_OK {
+    let last: u64 = m.wires.len() - 1;
+    let _rm = remove_wire(m, last);
+    let _restore2 = wire_checked(m, rid, src, dst);
+    out_err_diag(out, ref_of(d2));
+    let dm2: Mut(VerifyDiag) = mut_of(d2);
+    diag_drop(dm2);
+    return false;
+  };
+  let dm2b: Mut(VerifyDiag) = mut_of(d2);
+  diag_drop(dm2b);
+  let w1: u64 = m.wires.len() - 2;
+  let w2: u64 = m.wires.len() - 1;
+  out_ok_begin(out);
+  out_lit(out, ",\"wire_ids\":[");
+  out_u64(out, w1);
+  out.push(',');
+  out_u64(out, w2);
+  out.push(']');
+  out_end(out);
+  return true;
+};
+
+let find_wire_of_port = func(m: Ref(GraphStore), pid: u64) -> i64 {
+  let i: u64 = 0;
+  let n: u64 = m.wires.len();
+  while i < n {
+    let w: WireRec = m.wires.get(i);
+    if (w.src_port == pid) or (w.dst_port == pid) { return i as i64; }
+    i = i + 1;
+  };
+  return -1 as i64;
+};
+
+let out_port_obj = func(out: Mut(Vec(u8)), m: Ref(GraphStore), pid: u64) !{ OomErr } {
+  let pr: PortRec = m.ports.get(pid);
+  out_lit(out, "{\"id\":");
+  out_u64(out, pid);
+  out_lit(out, ",\"ty\":");
+  out_type_json(out, pr.ty);
+  out_lit(out, ",\"wired\":");
+  out_lit(out, if pr.wired { "true" } else { "false" });
+  out_lit(out, ",\"wire_id\":");
+  out_i64(out, find_wire_of_port(m, pid));
+  out_lit(out, ",\"label\":");
+  out_json_str(out, label_slice(m, pr.label));
+  out.push('}');
+};
+
+let rpc_region_under = func(m: Ref(GraphStore), rid: u64, anc: u64) -> bool {
+  let cur: u64 = rid;
+  let steps: u64 = m.regions.len() + 2;
+  let i: u64 = 0;
+  while i < steps {
+    if cur == anc { return true; }
+    if cur >= m.regions.len() { return false; }
+    let rr: RegionRec = m.regions.get(cur);
+    let par: u64 = rr.parent;
+    if (par == cur) or (par >= m.regions.len()) { return false; }
+    cur = par;
+    i = i + 1;
+  };
+  return false;
+};
+
+let handle_inspect = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let mm: Mut(GraphStore) = mut_of(st.store);
+  let m: Ref(GraphStore) = ref_of(deref(mm));
+  let rid: u64 = region_of_req(m, ref_of(deref(st)), req);
+  if rid >= m.regions.len() {
+    out_err(out, "ERR_BAD_REGION");
+    return false;
+  };
+  let rr: RegionRec = m.regions.get(rid);
+  let entry: u64 = find_region_boundary(m, rid, true);
+  let exit_n: u64 = find_region_boundary(m, rid, false);
+  let eff: u64 = rr.required_effects;
+  let region_node_count: u64 = 0;
+  let subtree_node_count: u64 = 0;
+  let sti: u64 = 0;
+  while sti < m.nodes.len() {
+    let snd: NodeRec = m.nodes.get(sti);
+    if snd.region == rid { region_node_count = region_node_count + 1; };
+    if rpc_region_under(m, snd.region, rid) { subtree_node_count = subtree_node_count + 1; };
+    sti = sti + 1;
+  };
+  let subregion_count: u64 = 0;
+  let sri: u64 = 0;
+  while sri < m.regions.len() {
+    if (sri != rid) and rpc_region_under(m, sri, rid) {
+      subregion_count = subregion_count + 1;
+    };
+    sri = sri + 1;
+  };
+  let region_port_count: u64 = 0;
+  let spi: u64 = 0;
+  while spi < m.ports.len() {
+    let spr: PortRec = m.ports.get(spi);
+    if spr.region == rid { region_port_count = region_port_count + 1; };
+    spi = spi + 1;
+  };
+  let region_wire_count: u64 = 0;
+  let swi: u64 = 0;
+  while swi < m.wires.len() {
+    let swr: WireRec = m.wires.get(swi);
+    let ssp: PortRec = m.ports.get(swr.src_port);
+    if ssp.region == rid { region_wire_count = region_wire_count + 1; };
+    swi = swi + 1;
+  };
+  out_ok_begin(out);
+  out_key_u64(out, "region_id", rid);
+  out_key_u64(out, "depth", req.depth);
+  out_key_str(out, "kind", region_kind_name(rr.kind));
+  out_key_u64(out, "required_effects", eff);
+  out_key_u64(out, "node_count", m.nodes.len());
+  out_key_u64(out, "region_node_count", region_node_count);
+  out_key_u64(out, "subtree_node_count", subtree_node_count);
+  out_key_u64(out, "subregion_count", subregion_count);
+  out_key_u64(out, "port_count", region_port_count);
+  out_key_u64(out, "wire_count", region_wire_count);
+  out_lit(out, ",\"inputs\":[");
+  if entry < m.nodes.len() {
+    let en: NodeRec = m.nodes.get(entry);
+    let pi: u64 = 0;
+    let first: bool = true;
+    while pi < en.port_len {
+      let pr: PortRec = m.ports.get(en.port_start + pi);
+      if pr.polarity == Polarity::Out {
+        if first == false { out.push(','); }
+        out_type_json(out, pr.ty);
+        first = false;
+      }
+      pi = pi + 1;
+    };
+  };
+  out_lit(out, "],\"outputs\":[");
+  if exit_n < m.nodes.len() {
+    let xn: NodeRec = m.nodes.get(exit_n);
+    let pi2: u64 = 0;
+    let first2: bool = true;
+    while pi2 < xn.port_len {
+      let pr2: PortRec = m.ports.get(xn.port_start + pi2);
+      if pr2.polarity == Polarity::In {
+        if first2 == false { out.push(','); }
+        out_type_json(out, pr2.ty);
+        first2 = false;
+      }
+      pi2 = pi2 + 1;
+    };
+  };
+  out_lit(out, "],\"nodes\":[");
+  let ni: u64 = 0;
+  let nn: u64 = m.nodes.len();
+  let firstn: bool = true;
+  while ni < nn {
+    let nd: NodeRec = m.nodes.get(ni);
+    if nd.region == rid {
+      if firstn == false { out.push(','); }
+      out_lit(out, "{\"id\":");
+      out_u64(out, ni);
+      out_lit(out, ",\"kind\":");
+      out_json_str(out, node_kind_name(nd.kind));
+      match nd.kind {
+        NodeKind::Prim(op) => { out_key_str(out, "op", prim_op_name(op)); },
+        NodeKind::ConstI64(val) => { out_key_i64(out, "val", val as i64); },
+        NodeKind::Perform(bit) => { out_key_u64(out, "eff_bit", bit); },
+        _ => {},
+      };
+      let nlbl: Slice(u8) = label_slice(m, nd.label);
+      if nlbl.len > 0 { out_key_str(out, "label", nlbl); };
+      out_lit(out, ",\"in\":[");
+      let pj: u64 = 0;
+      let firstin: bool = true;
+      while pj < nd.port_len {
+        let pid: u64 = nd.port_start + pj;
+        let pr3: PortRec = m.ports.get(pid);
+        if pr3.polarity == Polarity::In {
+          if firstin == false { out.push(','); }
+          out_port_obj(out, m, pid);
+          firstin = false;
+        }
+        pj = pj + 1;
+      };
+      out_lit(out, "],\"out\":[");
+      let pk: u64 = 0;
+      let firstout: bool = true;
+      while pk < nd.port_len {
+        let pid2: u64 = nd.port_start + pk;
+        let pr4: PortRec = m.ports.get(pid2);
+        if pr4.polarity == Polarity::Out {
+          if firstout == false { out.push(','); }
+          out_port_obj(out, m, pid2);
+          firstout = false;
+        }
+        pk = pk + 1;
+      };
+      out.push(']');
+      match nd.kind {
+        NodeKind::Gamma => {
+          out_key_u64(out, "then_region", nd.child_a);
+          out_key_u64(out, "else_region", nd.child_b);
+        },
+        NodeKind::Theta => {
+          out_key_u64(out, "body_region", nd.child_a);
+        },
+        _ => {},
+      };
+      out.push('}');
+      firstn = false;
+    }
+    ni = ni + 1;
+  };
+  out_lit(out, "],\"wires\":[");
+  let wi: u64 = 0;
+  let wn: u64 = m.wires.len();
+  let firstw: bool = true;
+  while wi < wn {
+    let wr: WireRec = m.wires.get(wi);
+    let sp: PortRec = m.ports.get(wr.src_port);
+    if sp.region == rid {
+      if firstw == false { out.push(','); }
+      out_lit(out, "{\"id\":");
+      out_u64(out, wi);
+      out_lit(out, ",\"src\":");
+      out_u64(out, wr.src_port);
+      out_lit(out, ",\"dst\":");
+      out_u64(out, wr.dst_port);
+      out.push('}');
+      firstw = false;
+    }
+    wi = wi + 1;
+  };
+  out_lit(out, "]");
+  out_end(out);
+  return true;
+};
+
+let handle_pkg_init = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let dir: Slice(u8) = if req.dir.len > 0 { req.dir } else { "build/wired_pkgs" };
+  let ok: bool = pkg::pkg_init_dir(dir);
+  if ok == false {
+    out_err(out, "ERR_IO");
+    return false;
+  };
+  st.pkg_dir.clear();
+  st.pkg_dir.extend_slice(dir);
+  out_ok_begin(out);
+  out_key_str(out, "dir", dir);
+  out_end(out);
+  return true;
+};
+
+let handle_pkg_publish = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let mm: Mut(GraphStore) = mut_of(st.store);
+  let m: Ref(GraphStore) = ref_of(deref(mm));
+  let rid: u64 = if req.has_region or (req.region_name.len > 0) { region_of_req(m, ref_of(deref(st)), req) } else { st.last_region };
+  let pdir: Vec(u8) = Vec(u8)::new();
+  pdir.extend_slice(st.pkg_dir.as_slice());
+  let fh: u64 = if req.fuel_hint > 0 { req.fuel_hint } else { req.candidate_fuel };
+  let res = pkg::pkg_publish_topology_gate(m, pdir.as_slice(), req.name, rid, fh, req.only_if_faster, req.candidate_fuel);
+  pdir.drop();
+  if res.ok == false {
+    out_err(out, res.err);
+    return false;
+  };
+  out_ok_begin(out);
+  out_key_str(out, "name", req.name);
+  out_lit(out, ",\"hash\":\"");
+  pkg::pkg_hash_hex(out, res.hash);
+  out_lit(out, "\"");
+  out_key_u64(out, "required_effects", res.required_effects);
+  out_key_bool(out, "skipped_slower", res.skipped_slower);
+  out_end(out);
+  return true;
+};
+
+let handle_pkg_list = func(st: Mut(RpcState), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let pdir: Vec(u8) = Vec(u8)::new();
+  pdir.extend_slice(st.pkg_dir.as_slice());
+  let ok: bool = pkg::pkg_list_response(pdir.as_slice(), out);
+  pdir.drop();
+  return ok;
+};
+
+let handle_pkg_pack = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let pdir: Vec(u8) = Vec(u8)::new();
+  if req.dir.len > 0 {
+    pdir.extend_slice(req.dir);
+  } else if st.pkg_dir.len() > 0 {
+    pdir.extend_slice(st.pkg_dir.as_slice());
+  } else {
+    pdir.extend_slice("build/wired_pkgs");
+  };
+  let res = pkg::pkg_pack_dir(pdir.as_slice());
+  if res.ok == false {
+    out_err(out, res.err);
+    pdir.drop();
+    return false;
+  };
+  out_ok_begin(out);
+  out_key_str(out, "dir", pdir.as_slice());
+  out_key_u64(out, "packed", res.packed);
+  out_key_u64(out, "removed", res.removed);
+  out_key_u64(out, "entries", res.entries);
+  out_end(out);
+  pdir.drop();
+  return true;
+};
+
+let handle_pkg_load = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let pdir: Vec(u8) = Vec(u8)::new();
+  pdir.extend_slice(st.pkg_dir.as_slice());
+  let res = pkg::pkg_load_topology_into(mut_of(st.store), pdir.as_slice(), req.name);
+  pdir.drop();
+  if res.ok == false {
+    out_err(out, res.err);
+    return false;
+  };
+  out_ok_begin(out);
+  out_key_str(out, "name", req.name);
+  if res.is_macro {
+    out_key_bool(out, "is_macro", true);
+    out_key_str(out, "macro", res.macro_name);
+    out_key_u64(out, "macro_count", res.macro_count);
+  } else {
+    out_key_bool(out, "is_macro", false);
+    out_key_u64(out, "region_id", res.region_id);
+    out_key_u64(out, "required_effects", res.required_effects);
+    out_key_u64(out, "fuel_hint", res.fuel_hint);
+  };
+  out_end(out);
+  return true;
+};
+
+let handle_reduce = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let mm: Mut(GraphStore) = mut_of(st.store);
+  let rid: u64 = region_of_req(ref_of(deref(mm)), ref_of(deref(st)), req);
+  if rid >= mm.regions.len() {
+    out_err(out, "ERR_BAD_REGION");
+    return false;
+  };
+  let outs: Vec(i64) = Vec(i64)::new();
+  let rst0 = reduce_mod::reduce_region(ref_of(deref(mm)), rid, req.fuel, mut_of(outs));
+  let rst: Mut(reduce_mod::ReduceStatus) = mut_of(rst0);
+  if rst.ok {
+    out_ok_begin(out);
+    out_lit(out, ",\"outputs\":[");
+    let i: u64 = 0;
+    while i < outs.len() {
+      if i > 0 { out.push(','); }
+      out_i64(out, outs.get(i));
+      i = i + 1;
+    };
+    out.push(']');
+    out_key_u64(out, "fuel_used", rst.fuel_used);
+    out_lit(out, ",\"stdout_hex\":\"");
+    out_hex_bytes(out, rst.raw.as_slice());
+    out_lit(out, "\"");
+    out_end(out);
+    outs.drop();
+    rst.raw.drop();
+    return true;
+  };
+  out_lit(out, "{\"ok\":false,\"err\":");
+  out_json_str(out, rst.err);
+  if (str::eq(rst.err, "ERR_OUT_OF_FUEL") or str::eq(rst.err, "ERR_VM_TRAP")) {
+    if str::eq(rst.err, "ERR_VM_TRAP") {
+      out_key_u64(out, "trap_code", rst.trap_code);
+    };
+    out_key_u64(out, "fuel_used", rst.fuel_used);
+  };
+  out_lit(out, "}\n");
+  outs.drop();
+  rst.raw.drop();
+  return false;
+};
+
+let handle_emit_c99 = func(st: Mut(RpcState), req: Ref(RpcReq), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let mm: Mut(GraphStore) = mut_of(st.store);
+  let m: Ref(GraphStore) = ref_of(deref(mm));
+  let rid: u64 = region_of_req(m, ref_of(deref(st)), req);
+  if rid >= m.regions.len() {
+    out_err(out, "ERR_BAD_REGION");
+    return false;
+  };
+  let proc_name: Slice(u8) = if req.name.len > 0 { req.name } else { "wired_rpc_main" };
+  let path: Slice(u8) = if req.out_path.len > 0 { req.out_path } else { "build/wired_rpc_out.c" };
+  let buf: Vec(u8) = Vec(u8)::new();
+  let lstatus = lower_and_emit(m, rid, proc_name, proc_name, mut_of(buf));
+  if lstatus != LowerStatus::LOWER_OK {
+    let stn: Slice(u8) = lower_status_name(lstatus);
+    buf.drop();
+    out_lit(out, "{\"ok\":false,\"status\":");
+    out_json_str(out, stn);
+    out_lit(out, "}\n");
+    return false;
+  };
+  let wrote: bool = fs::write_bytes(path, buf.as_slice());
+  let nbytes: u64 = buf.len();
+  buf.drop();
+  if wrote == false {
+    out_err(out, "ERR_WRITE_FAILED");
+    return false;
+  };
+  out_ok_begin(out);
+  out_key_str(out, "status", "LOWER_OK");
+  out_key_str(out, "path", path);
+  out_key_u64(out, "bytes", nbytes);
+  out_end(out);
+  return true;
+};
+
+pub let handle_line = func(st: Mut(RpcState), line: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  if str::contains(line, "\"op\":\"catalog\"") or str::contains(line, "\"op\": \"catalog\"") {
+    builder::handle_catalog(out);
+    return false;
+  };
+  if str::contains(line, "\"op\":\"build_region\"") or str::contains(line, "\"op\": \"build_region\"") {
+    let (ok_br, br_rid) = builder::handle_build_region(mut_of(st.store), line, out)!;
+    if ok_br {
+      st.last_region = br_rid;
+      st.has_last_region = true;
+    };
+    return false;
+  };
+  let req0: RpcReq = req_new();
+  let req: Mut(RpcReq) = mut_of(req0);
+  let parsed: bool = parse_req(line, req);
+  if parsed == false {
+    req_drop(req);
+    out_err(out, "ERR_BAD_REQUEST");
+    return false;
+  };
+  let r: Ref(RpcReq) = ref_of(req0);
+  let op: Slice(u8) = r.op;
+  let quit: bool = false;
+  if op.len == 0 {
+    out_err(out, "ERR_MISSING_OP");
+  } else if str::eq(op, "region_new") {
+    let _h = handle_region_new(st, r, out);
+  } else if str::eq(op, "tx_begin") {
+    let _h2 = handle_tx_begin(st, r, out);
+  } else if str::eq(op, "tx_rollback") {
+    let _h3 = handle_tx_rollback(st, out);
+  } else if str::eq(op, "tx_commit") {
+    let _h4 = handle_tx_commit(st, r, out);
+  } else if str::eq(op, "add_node") {
+    let _h5 = handle_add_node(st, r, out);
+  } else if str::eq(op, "wire") {
+    let _h6 = handle_wire(st, r, out);
+  } else if str::eq(op, "splice") {
+    let _h7 = handle_splice(st, r, out);
+  } else if str::eq(op, "inspect") {
+    let _h8 = handle_inspect(st, r, out);
+  } else if str::eq(op, "emit_c99") {
+    let _h9 = handle_emit_c99(st, r, out);
+  } else if str::eq(op, "reduce") {
+    let _h11 = handle_reduce(st, r, out);
+  } else if str::eq(op, "pkg_init") {
+    let _h12 = handle_pkg_init(st, r, out);
+  } else if str::eq(op, "pkg_publish") {
+    let _h13 = handle_pkg_publish(st, r, out);
+  } else if str::eq(op, "pkg_pack") {
+    let _h14c = handle_pkg_pack(st, r, out);
+  } else if str::eq(op, "pkg_list") {
+    let _h15 = handle_pkg_list(st, out);
+  } else if str::eq(op, "pkg_load") {
+    let _h16 = handle_pkg_load(st, r, out);
+  } else if str::eq(op, "catalog") {
+    builder::handle_catalog(out);
+  } else if str::eq(op, "build_region") {
+    let (ok_br, br_rid) = builder::handle_build_region(mut_of(st.store), line, out)!;
+    if ok_br {
+      st.last_region = br_rid;
+      st.has_last_region = true;
+    };
+  } else if str::eq(op, "quit") {
+    out_ok_begin(out);
+    out_key_bool(out, "bye", true);
+    out_end(out);
+    quit = true;
+  } else {
+    out_err(out, "ERR_UNKNOWN_OP");
+  };
+  req_drop(req);
+  return quit;
+};

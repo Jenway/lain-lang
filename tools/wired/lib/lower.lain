@@ -1,0 +1,1344 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+let mem = import("std::mem");
+use import("std::io")::{ Sink };
+use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, IrModule };
+use import("kernel::ir::builder")::{ ValId, ProcId, IfToken, LoopToken, ProcBuilder, IrBuilder };
+use import("kernel::ir::verify")::{ verify_module };
+use import("backend::c99")::{ emit_module };
+use import("./store")::{
+  GraphStore, RegionRec, NodeRec, PortRec, WireRec, TypeKind, NodeKind, PrimOp, Polarity, RegionKind,
+  FieldDef, FieldRef, VariantRef, EnumPayloadRef, CallRef, type_slot_count, field_def_at,
+  BUF_TAG, BLOCK_MAGIC
+};
+
+pub let LowerStatus = enum {
+  LOWER_OK
+  LOWER_GRAPH_FAIL
+  LOWER_VERIFY_FAIL
+  LOWER_EMIT_FAIL
+};
+
+let LowerCtx = struct {
+  store: Ref(GraphStore),
+  pb: ProcBuilder,
+  pvals: Vec(u64),
+  helper_pid: ProcId,
+  putchar_pid: ProcId,
+  getchar_pid: ProcId,
+  malloc_pid: ProcId,
+  free_pid: ProcId,
+  root_region: u64,
+  order: Ref(Vec(u64)),
+  gamma_off: Vec(u64),
+  gamma_slots: Vec(u64)
+};
+
+let ty_to_slot = func(t: TypeKind) -> Ty {
+  if is_linear_ty(t) { return Ty::Bits { 64 }; }
+  return ty_to_ir(t);
+};
+
+let LowerBufState = struct {
+  buf: Mut(Vec(u8)),
+  oom: bool
+};
+
+context lower_buf: Mut(LowerBufState) = null_ref(Mut(LowerBufState));
+
+let LowerBufSink: Sink = module {
+  pub let write = func(s: Slice(u8)) @{ lower_buf } -> () {
+    let st: Mut(LowerBufState) = lower_buf;
+    if st.oom { return; }
+    let ok: bool = handle st.buf.extend_slice(s) with {
+      return(_) => true,
+      oom(_) => false
+    };
+    if ok == false { st.oom = true; }
+  };
+  pub let flush = func() -> () {};
+};
+
+let is_linear_ty = func(t: TypeKind) -> bool {
+  return match t {
+    TypeKind::LinearState(_) => true,
+    _ => false,
+  };
+};
+
+let ty_to_ir = func(t: TypeKind) -> Ty {
+  return match t {
+    TypeKind::Void => Ty::Void,
+    TypeKind::I64 => Ty::Bits { 64 },
+    TypeKind::Bool => Ty::Bits { 1 },
+    TypeKind::LinearState(_) => Ty::Void,
+    TypeKind::Struct(_) => Ty::Addr,
+    TypeKind::Enum(_) => Ty::Addr,
+  };
+};
+
+let align_of_ty = func(t: Ty) -> u64 {
+  let b: u64 = t.bytes();
+  return if b == 0 { 1 } else { b };
+};
+
+let find_port = func(m: Ref(GraphStore), node_id: u64, pol: Polarity, skip_linear: bool, nth: u64) -> u64 {
+  let nd: NodeRec = m.nodes.get(node_id);
+  let i: u64 = 0;
+  let seen: u64 = 0;
+  while i < nd.port_len {
+    let pid: u64 = nd.port_start + i;
+    let pr: PortRec = m.ports.get(pid);
+    if (pr.polarity == pol) and ((skip_linear == false) or (is_linear_ty(pr.ty) == false)) {
+      if seen == nth { return pid; }
+      seen = seen + 1;
+    }
+    i = i + 1;
+  };
+  return 1000000000;
+};
+
+let find_in_order = func(order: Ref(Vec(u64)), target: u64) -> i64 {
+  let i: u64 = 0;
+  while i < order.len() {
+    if order.get(i) == target { return i as i64; }
+    i = i + 1;
+  };
+  return -1 as i64;
+};
+
+let find_region_boundary = func(m: Ref(GraphStore), rid: u64, want_entry: bool) -> u64 {
+  let i: u64 = 0;
+  let n: u64 = m.nodes.len();
+  while i < n {
+    let nd: NodeRec = m.nodes.get(i);
+    if nd.region == rid {
+      let hit: bool = match nd.kind {
+        NodeKind::RegionEntry => want_entry,
+        NodeKind::RegionExit => want_entry == false,
+        _ => false,
+      };
+      if hit { return i; }
+    }
+    i = i + 1;
+  };
+  return 1000000000;
+};
+
+let local_index = func(nodes: Ref(Vec(u64)), node_id: u64) -> u64 {
+  let n: u64 = nodes.len();
+  let i: u64 = 0;
+  while i < n {
+    if nodes.get(i) == node_id { return i; }
+    i = i + 1;
+  };
+  return n;
+};
+
+let call_one_arg = func(pb: Mut(ProcBuilder), callee: ProcId, arg: ValId, ret_ty: Ty) !{ OomErr } -> ValId {
+  let args: Array(ValId, 1) = [arg];
+  let sl: Slice(ValId) = make_slice(Slice(ValId), ptr_cast(Ref(ValId), ptr_of(args)), 1);
+  return pb.call(callee, sl, ret_ty, false);
+};
+
+let call_zero_arg = func(pb: Mut(ProcBuilder), callee: ProcId, ret_ty: Ty) !{ OomErr } -> ValId {
+  let args: Vec(ValId) = Vec(ValId)::new();
+  let r: ValId = pb.call(callee, args.as_slice(), ret_ty, false);
+  args.drop();
+  return r;
+};
+
+let emit_putchar = func(pb: Mut(ProcBuilder), putchar_pid: ProcId, ch: ValId) !{ OomErr } {
+  let _r: ValId = call_one_arg(pb, putchar_pid, ch, Ty::Bits { 64 });
+};
+
+let build_print_helper = func(ib: Mut(IrBuilder), putchar_pid: ProcId) !{ OomErr } -> ProcId {
+  let params: Vec(Ty) = Vec(Ty)::new();
+  params.push(Ty::Bits { 64 });
+  let pb0: ProcBuilder = ProcBuilder::new("wired_print_i64", params, Ty::Void);
+  let pb: Mut(ProcBuilder) = mut_of(pb0);
+  let vparam: ValId = pb.param(0);
+  let val_slot: ValId = pb.alloca(Ty::Bits { 64 }, 1);
+  let len_slot: ValId = pb.alloca(Ty::Bits { 64 }, 1);
+  let buf: ValId = pb.alloca(Ty::Bits { 8 }, 32);
+  let zero64: ValId = pb.const_bits(Ty::Bits { 64 }, 0);
+  let one64: ValId = pb.const_bits(Ty::Bits { 64 }, 1);
+  let ten64: ValId = pb.const_bits(Ty::Bits { 64 }, 10);
+  let c48: ValId = pb.const_bits(Ty::Bits { 64 }, 48);
+  let c45: ValId = pb.const_bits(Ty::Bits { 64 }, 45);
+  let c10: ValId = pb.const_bits(Ty::Bits { 64 }, 10);
+  pb.store(Ty::Bits { 64 }, vparam, val_slot, 8);
+  pb.store(Ty::Bits { 64 }, zero64, len_slot, 8);
+  let neg: ValId = pb.binop(Op::Slt, Ty::Bits { 64 }, vparam, zero64);
+  let itok: IfToken = pb.begin_if(neg, Ty::Void);
+  emit_putchar(pb, putchar_pid, c45);
+  let cur0: ValId = pb.load(Ty::Bits { 64 }, val_slot, 8);
+  let negv: ValId = pb.binop(Op::Sub, Ty::Bits { 64 }, zero64, cur0);
+  pb.store(Ty::Bits { 64 }, negv, val_slot, 8);
+  let _ie: ValId = pb.end_if(itok);
+
+  let lp: LoopToken = pb.begin_loop(Ty::Void);
+  let cur: ValId = pb.load(Ty::Bits { 64 }, val_slot, 8);
+  let q: ValId = pb.binop(Op::Udiv, Ty::Bits { 64 }, cur, ten64);
+  let rem: ValId = pb.binop(Op::Urem, Ty::Bits { 64 }, cur, ten64);
+  let dig64: ValId = pb.binop(Op::Add, Ty::Bits { 64 }, rem, c48);
+  let dig8: ValId = pb.cast(Op::Trunc, Ty::Bits { 8 }, dig64);
+  let lenv: ValId = pb.load(Ty::Bits { 64 }, len_slot, 8);
+  let ptr: ValId = pb.lea(buf, lenv, 1, 0);
+  pb.store(Ty::Bits { 8 }, dig8, ptr, 1);
+  let len1: ValId = pb.binop(Op::Add, Ty::Bits { 64 }, lenv, one64);
+  pb.store(Ty::Bits { 64 }, len1, len_slot, 8);
+  pb.store(Ty::Bits { 64 }, q, val_slot, 8);
+  let iszero: ValId = pb.binop(Op::Eq, Ty::Bits { 64 }, q, zero64);
+  let brk_if: IfToken = pb.begin_if(iszero, Ty::Void);
+  pb.emit_break(lp, ValId { id: 0 });
+  let _b: ValId = pb.end_if(brk_if);
+  pb.emit_continue(lp);
+  let _l1: ValId = pb.end_loop(lp);
+
+  let lp2: LoopToken = pb.begin_loop(Ty::Void);
+  let lenp: ValId = pb.load(Ty::Bits { 64 }, len_slot, 8);
+  let empty: ValId = pb.binop(Op::Eq, Ty::Bits { 64 }, lenp, zero64);
+  let it2: IfToken = pb.begin_if(empty, Ty::Void);
+  pb.emit_break(lp2, ValId { id: 0 });
+  let _i2: ValId = pb.end_if(it2);
+  let lenm1: ValId = pb.binop(Op::Sub, Ty::Bits { 64 }, lenp, one64);
+  pb.store(Ty::Bits { 64 }, lenm1, len_slot, 8);
+  let p2: ValId = pb.lea(buf, lenm1, 1, 0);
+  let ch8: ValId = pb.load(Ty::Bits { 8 }, p2, 1);
+  let ch64: ValId = pb.cast(Op::Zext, Ty::Bits { 64 }, ch8);
+  emit_putchar(pb, putchar_pid, ch64);
+  pb.emit_continue(lp2);
+  let _l2: ValId = pb.end_loop(lp2);
+  emit_putchar(pb, putchar_pid, c10);
+  pb.emit_ret(ValId { id: 0 });
+
+  let proc: Proc = Proc {
+    name: pb.proc.name,
+    link_name: pb.proc.link_name,
+    is_extern: pb.proc.is_extern,
+    is_pure: pb.proc.is_pure,
+    ret_ty: pb.proc.ret_ty,
+    params: pb.proc.params.take(),
+    insts: pb.proc.insts.take(),
+    call_args: pb.proc.call_args.take(),
+    axioms: pb.proc.axioms.take(),
+    meta: pb.proc.meta.take(),
+    val_count: pb.proc.val_count
+  };
+  return ib.add_proc(reloc(proc));
+};
+
+let bind_branch_entry = func(ctx: Mut(LowerCtx), branch_region: u64, ins: Ref(Vec(u64)), skip: u64) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let entry: u64 = find_region_boundary(m, branch_region, true);
+  if entry >= m.nodes.len() { return false; }
+  let er: NodeRec = m.nodes.get(entry);
+  if er.port_len != (ins.len() - skip) { return false; }
+  let ei: u64 = 0;
+  while ei < er.port_len {
+    let eopid: u64 = er.port_start + ei;
+    let epr: PortRec = m.ports.get(eopid);
+    let ipid: u64 = ins.get(skip + ei);
+    ctx.pvals.set(eopid, ctx.pvals.get(ipid));
+    ei = ei + 1;
+  };
+  return true;
+};
+
+let store_branch_results = func(ctx: Mut(LowerCtx), branch_region: u64, outs: Ref(Vec(u64)), slots: Ref(Vec(u64))) -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let exit_node: u64 = find_region_boundary(m, branch_region, false);
+  if exit_node >= m.nodes.len() { return false; }
+  let xr: NodeRec = m.nodes.get(exit_node);
+  if xr.port_len != outs.len() { return false; }
+  let i: u64 = 0;
+  while i < xr.port_len {
+    let expid: u64 = xr.port_start + i;
+    let out_pid: u64 = outs.get(i);
+    let opr: PortRec = m.ports.get(out_pid);
+    let ty: Ty = ty_to_slot(opr.ty);
+    let al: u64 = align_of_ty(ty);
+    let v: ValId = ValId { id: ctx.pvals.get(expid) };
+    ctx.pb.store(ty, v, ValId { id: slots.get(i) }, al);
+    i = i + 1;
+  };
+  return true;
+};
+
+let prealloc_gamma_slots = func(ctx: Mut(LowerCtx), root: u64) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let visited: Vec(bool) = Vec(bool)::filled(m.regions.len(), false);
+  let stack: Vec(u64) = Vec(u64)::new();
+  stack.push(root);
+  while stack.len() > 0 {
+    let li: u64 = stack.len() - 1;
+    let r: u64 = stack.get(li);
+    stack.truncate(li);
+    if (r < m.regions.len()) and (visited.get(r) == false) {
+      visited.set(r, true);
+      let ni: u64 = 0;
+      while ni < m.nodes.len() {
+        let nd: NodeRec = m.nodes.get(ni);
+        if nd.region == r {
+          match nd.kind {
+            NodeKind::Gamma => {
+              ctx.gamma_off.set(ni, ctx.gamma_slots.len());
+              let pi: u64 = 0;
+              while pi < nd.port_len {
+                let pid: u64 = nd.port_start + pi;
+                let pr: PortRec = m.ports.get(pid);
+                if pr.polarity == Polarity::Out {
+                  let ty: Ty = ty_to_slot(pr.ty);
+                  let slot: ValId = ctx.pb.alloca(ty, 1);
+                  ctx.gamma_slots.push(slot.id);
+                };
+                pi = pi + 1;
+              };
+              stack.push(nd.child_a);
+              stack.push(nd.child_b);
+            },
+            NodeKind::Theta => {
+              stack.push(nd.child_a);
+            },
+            _ => {},
+          };
+        };
+        ni = ni + 1;
+      };
+    };
+  };
+  visited.drop();
+  stack.drop();
+  return true;
+};
+
+let lower_gamma = func(ctx: Mut(LowerCtx), node_id: u64) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let nd: NodeRec = m.nodes.get(node_id);
+  let then_r: u64 = nd.child_a;
+  let else_r: u64 = nd.child_b;
+  let ins: Vec(u64) = Vec(u64)::new();
+  let outs: Vec(u64) = Vec(u64)::new();
+  let i: u64 = 0;
+  while i < nd.port_len {
+    let pid: u64 = nd.port_start + i;
+    let pr: PortRec = m.ports.get(pid);
+    if pr.polarity == Polarity::In { ins.push(pid); } else { outs.push(pid); }
+    i = i + 1;
+  };
+  let slots: Vec(u64) = Vec(u64)::new();
+  let goff: u64 = ctx.gamma_off.get(node_id);
+  let oi: u64 = 0;
+  while oi < outs.len() {
+    slots.push(ctx.gamma_slots.get(goff + oi));
+    oi = oi + 1;
+  };
+  let cond_v: ValId = ValId { id: ctx.pvals.get(ins.get(0)) };
+  let tok: IfToken = ctx.pb.begin_if(cond_v, Ty::Void);
+  let ok: bool = true;
+  ok = bind_branch_entry(ctx, then_r, ref_of(ins), 1);
+  if ok { ok = lower_region(ctx, then_r); };
+  if ok { ok = store_branch_results(ctx, then_r, ref_of(outs), ref_of(slots)); };
+  ctx.pb.begin_else(mut_of(tok));
+  if ok { ok = bind_branch_entry(ctx, else_r, ref_of(ins), 1); };
+  if ok { ok = lower_region(ctx, else_r); };
+  if ok { ok = store_branch_results(ctx, else_r, ref_of(outs), ref_of(slots)); };
+  ctx.pb.end_if(tok);
+  if ok {
+    let ri: u64 = 0;
+    while ri < outs.len() {
+      let out_pid: u64 = outs.get(ri);
+      let opr: PortRec = m.ports.get(out_pid);
+      let ty: Ty = ty_to_slot(opr.ty);
+      let al: u64 = align_of_ty(ty);
+      let loaded: ValId = ctx.pb.load(ty, ValId { id: slots.get(ri) }, al);
+      ctx.pvals.set(out_pid, loaded.id);
+      ri = ri + 1;
+    };
+  };
+  ins.drop();
+  outs.drop();
+  slots.drop();
+  return ok;
+};
+
+let lower_theta = func(ctx: Mut(LowerCtx), node_id: u64) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let nd: NodeRec = m.nodes.get(node_id);
+  let body_r: u64 = nd.child_a;
+  let ins: Vec(u64) = Vec(u64)::new();
+  let outs: Vec(u64) = Vec(u64)::new();
+  let i: u64 = 0;
+  while i < nd.port_len {
+    let pid: u64 = nd.port_start + i;
+    let pr: PortRec = m.ports.get(pid);
+    if pr.polarity == Polarity::In { ins.push(pid); } else { outs.push(pid); }
+    i = i + 1;
+  };
+  if ins.len() != outs.len() {
+    ins.drop();
+    outs.drop();
+    return false;
+  };
+  let slots: Vec(u64) = Vec(u64)::new();
+  let si: u64 = 0;
+  while si < ins.len() {
+    let ipr: PortRec = m.ports.get(ins.get(si));
+    let ty: Ty = ty_to_slot(ipr.ty);
+    let al: u64 = align_of_ty(ty);
+    let slot: ValId = ctx.pb.alloca(ty, 1);
+    slots.push(slot.id);
+    let init_v: ValId = ValId { id: ctx.pvals.get(ins.get(si)) };
+    ctx.pb.store(ty, init_v, slot, al);
+    si = si + 1;
+  };
+  let lp: LoopToken = ctx.pb.begin_loop(Ty::Void);
+  let ok: bool = true;
+  let entry: u64 = find_region_boundary(m, body_r, true);
+  if entry >= m.nodes.len() {
+    ok = false;
+  } else {
+    let er: NodeRec = m.nodes.get(entry);
+    if er.port_len != ins.len() {
+      ok = false;
+    } else {
+      let bi: u64 = 0;
+      while bi < er.port_len {
+        let eopid: u64 = er.port_start + bi;
+        let epr: PortRec = m.ports.get(eopid);
+        let ty: Ty = ty_to_slot(epr.ty);
+        let al: u64 = align_of_ty(ty);
+        let loaded: ValId = ctx.pb.load(ty, ValId { id: slots.get(bi) }, al);
+        ctx.pvals.set(eopid, loaded.id);
+        bi = bi + 1;
+      };
+    };
+  };
+  if ok { ok = lower_region(ctx, body_r); };
+  if ok {
+    let exit_node: u64 = find_region_boundary(m, body_r, false);
+    if exit_node >= m.nodes.len() {
+      ok = false;
+    } else {
+      let xr: NodeRec = m.nodes.get(exit_node);
+      if xr.port_len != (ins.len() + 1) {
+        ok = false;
+      } else {
+        let cond_pid: u64 = xr.port_start;
+        let cond_v: ValId = ValId { id: ctx.pvals.get(cond_pid) };
+        let sti: u64 = 0;
+        while sti < ins.len() {
+          let spr: PortRec = m.ports.get(ins.get(sti));
+          let ty: Ty = ty_to_slot(spr.ty);
+          let al: u64 = align_of_ty(ty);
+          let next_pid: u64 = xr.port_start + 1 + sti;
+          let next_v: ValId = ValId { id: ctx.pvals.get(next_pid) };
+          ctx.pb.store(ty, next_v, ValId { id: slots.get(sti) }, al);
+          sti = sti + 1;
+        };
+        let zero1: ValId = ctx.pb.const_bits(Ty::Bits { 1 }, 0);
+        let stop: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 1 }, cond_v, zero1);
+        let btok: IfToken = ctx.pb.begin_if(stop, Ty::Void);
+        ctx.pb.emit_break(lp, ValId { id: 0 });
+        let _be: ValId = ctx.pb.end_if(btok);
+      }
+    }
+  };
+  ctx.pb.emit_continue(lp);
+  let _le: ValId = ctx.pb.end_loop(lp);
+  if ok {
+    let oi: u64 = 0;
+    while oi < outs.len() {
+      let ipr2: PortRec = m.ports.get(ins.get(oi));
+      let out_pid: u64 = outs.get(oi);
+      let ty: Ty = ty_to_slot(ipr2.ty);
+      let al: u64 = align_of_ty(ty);
+      let loaded: ValId = ctx.pb.load(ty, ValId { id: slots.get(oi) }, al);
+      ctx.pvals.set(out_pid, loaded.id);
+      oi = oi + 1;
+    };
+  };
+  ins.drop();
+  outs.drop();
+  slots.drop();
+  return ok;
+};
+
+let lower_prim = func(ctx: Mut(LowerCtx), node_id: u64, op: PrimOp) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  match op {
+    PrimOp::Add => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Add, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Sub => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Sub, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Mul => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Mul, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Div => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Sdiv, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Mod => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Srem, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Eq => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let in_ty: Ty = ty_to_ir(m.ports.get(p0).ty);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Eq, in_ty, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Lt => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let in_ty: Ty = ty_to_ir(m.ports.get(p0).ty);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Slt, in_ty, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Ne => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let in_ty: Ty = ty_to_ir(m.ports.get(p0).ty);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Ne, in_ty, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Le => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let in_ty: Ty = ty_to_ir(m.ports.get(p0).ty);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Sle, in_ty, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Ge => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let in_ty: Ty = ty_to_ir(m.ports.get(p0).ty);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Sge, in_ty, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::PrintI64 => {
+      let p_in_h: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let val: ValId = ValId { id: ctx.pvals.get(p0) };
+      let _r: ValId = call_one_arg(mut_of(ctx.pb), ctx.helper_pid, val, Ty::Void);
+      let po: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      if po < m.ports.len() {
+        ctx.pvals.set(po, ctx.pvals.get(p_in_h));
+      }
+    },
+    PrimOp::BitAnd => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::And, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::BitOr => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Or, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::BitXor => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Xor, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Shl => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Shl, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::Shr => {
+      let p0: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p1: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let a: ValId = ValId { id: ctx.pvals.get(p0) };
+      let b: ValId = ValId { id: ctx.pvals.get(p1) };
+      let r: ValId = ctx.pb.binop(Op::Lshr, Ty::Bits { 64 }, a, b);
+      ctx.pvals.set(po, r.id);
+    },
+    PrimOp::PutByte => {
+      let p_in_h: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let p_in_v: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p_out_h: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      let val: ValId = ValId { id: ctx.pvals.get(p_in_v) };
+      let mask: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 255);
+      let byte: ValId = ctx.pb.binop(Op::And, Ty::Bits { 64 }, val, mask);
+      let _r: ValId = call_one_arg(mut_of(ctx.pb), ctx.putchar_pid, byte, Ty::Bits { 64 });
+      if p_out_h < m.ports.len() {
+        ctx.pvals.set(p_out_h, ctx.pvals.get(p_in_h));
+      }
+    },
+    PrimOp::GetByte => {
+      let p_in_h: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let p_out_h: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      let p_out_v: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let ch32: ValId = call_zero_arg(mut_of(ctx.pb), ctx.getchar_pid, Ty::Bits { 32 });
+      let ch: ValId = ctx.pb.cast(Op::Sext, Ty::Bits { 64 }, ch32);
+      if p_out_h < m.ports.len() {
+        ctx.pvals.set(p_out_h, ctx.pvals.get(p_in_h));
+      }
+      if p_out_v < m.ports.len() {
+        ctx.pvals.set(p_out_v, ch.id);
+      }
+    },
+    PrimOp::BufAlloc => {
+      let p_size: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p_out_h: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      let size_v: ValId = ValId { id: ctx.pvals.get(p_size) };
+      let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+      let maxv: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 1048576);
+      let neg: ValId = ctx.pb.binop(Op::Slt, Ty::Bits { 64 }, size_v, zero64);
+      let itn: IfToken = ctx.pb.begin_if(neg, Ty::Void);
+      ctx.pb.emit_trap(20);
+      let _en: ValId = ctx.pb.end_if(itn);
+      let big: ValId = ctx.pb.binop(Op::Slt, Ty::Bits { 64 }, maxv, size_v);
+      let itb: IfToken = ctx.pb.begin_if(big, Ty::Void);
+      ctx.pb.emit_trap(20);
+      let _eb: ValId = ctx.pb.end_if(itb);
+      let c8: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 8);
+      let c16: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 16);
+      let bytes0: ValId = ctx.pb.binop(Op::Mul, Ty::Bits { 64 }, size_v, c8);
+      let bytes: ValId = ctx.pb.binop(Op::Add, Ty::Bits { 64 }, bytes0, c16);
+      let base: ValId = call_one_arg(mut_of(ctx.pb), ctx.malloc_pid, bytes, Ty::Addr);
+      let base_bits: ValId = ctx.pb.cast(Op::Bitcast, Ty::Bits { 64 }, base);
+      let is_null: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, base_bits, zero64);
+      let itz: IfToken = ctx.pb.begin_if(is_null, Ty::Void);
+      ctx.pb.emit_trap(22);
+      let _ez: ValId = ctx.pb.end_if(itz);
+      let magic_v: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, BLOCK_MAGIC);
+      ctx.pb.store(Ty::Bits { 64 }, magic_v, base, 8);
+      let len_ptr: ValId = ctx.pb.lea(base, ValId { id: 0 }, 1, 8);
+      ctx.pb.store(Ty::Bits { 64 }, size_v, len_ptr, 8);
+      let hval: ValId = ctx.pb.binop(Op::Add, Ty::Bits { 64 }, base_bits, c16);
+      ctx.pvals.set(p_out_h, hval.id);
+    },
+    PrimOp::BufLoad => {
+      let p_in_h: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let p_idx: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p_out_h: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      let p_out_v: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let hval: ValId = ValId { id: ctx.pvals.get(p_in_h) };
+      let idx: ValId = ValId { id: ctx.pvals.get(p_idx) };
+      let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+      let zero1: ValId = ctx.pb.const_bits(Ty::Bits { 1 }, 0);
+      let c16: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 16);
+      let base_bits: ValId = ctx.pb.binop(Op::Sub, Ty::Bits { 64 }, hval, c16);
+      let base_a: ValId = ctx.pb.cast(Op::Bitcast, Ty::Addr, base_bits);
+      let magic_c: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, BLOCK_MAGIC);
+      let magic_v: ValId = ctx.pb.load(Ty::Bits { 64 }, base_a, 8);
+      let mok: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, magic_v, magic_c);
+      let badm: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 1 }, mok, zero1);
+      let itm: IfToken = ctx.pb.begin_if(badm, Ty::Void);
+      ctx.pb.emit_trap(21);
+      let _em: ValId = ctx.pb.end_if(itm);
+      let neg: ValId = ctx.pb.binop(Op::Slt, Ty::Bits { 64 }, idx, zero64);
+      let itneg: IfToken = ctx.pb.begin_if(neg, Ty::Void);
+      ctx.pb.emit_trap(20);
+      let _eneg: ValId = ctx.pb.end_if(itneg);
+      let len_ptr: ValId = ctx.pb.lea(base_a, ValId { id: 0 }, 1, 8);
+      let len_v: ValId = ctx.pb.load(Ty::Bits { 64 }, len_ptr, 8);
+      let inb: ValId = ctx.pb.binop(Op::Slt, Ty::Bits { 64 }, idx, len_v);
+      let badb: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 1 }, inb, zero1);
+      let itb: IfToken = ctx.pb.begin_if(badb, Ty::Void);
+      ctx.pb.emit_trap(20);
+      let _eb: ValId = ctx.pb.end_if(itb);
+      let addr: ValId = ctx.pb.lea(base_a, idx, 8, 16);
+      let val: ValId = ctx.pb.load(Ty::Bits { 64 }, addr, 8);
+      ctx.pvals.set(p_out_v, val.id);
+      ctx.pvals.set(p_out_h, hval.id);
+    },
+    PrimOp::BufStore => {
+      let p_in_h: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let p_idx: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let p_val: u64 = find_port(m, node_id, Polarity::In, true, 1);
+      let p_out_h: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      let hval: ValId = ValId { id: ctx.pvals.get(p_in_h) };
+      let idx: ValId = ValId { id: ctx.pvals.get(p_idx) };
+      let val: ValId = ValId { id: ctx.pvals.get(p_val) };
+      let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+      let zero1: ValId = ctx.pb.const_bits(Ty::Bits { 1 }, 0);
+      let c16: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 16);
+      let base_bits: ValId = ctx.pb.binop(Op::Sub, Ty::Bits { 64 }, hval, c16);
+      let base_a: ValId = ctx.pb.cast(Op::Bitcast, Ty::Addr, base_bits);
+      let magic_c: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, BLOCK_MAGIC);
+      let magic_v: ValId = ctx.pb.load(Ty::Bits { 64 }, base_a, 8);
+      let mok: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, magic_v, magic_c);
+      let badm: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 1 }, mok, zero1);
+      let itm: IfToken = ctx.pb.begin_if(badm, Ty::Void);
+      ctx.pb.emit_trap(21);
+      let _em: ValId = ctx.pb.end_if(itm);
+      let neg: ValId = ctx.pb.binop(Op::Slt, Ty::Bits { 64 }, idx, zero64);
+      let itneg: IfToken = ctx.pb.begin_if(neg, Ty::Void);
+      ctx.pb.emit_trap(20);
+      let _eneg: ValId = ctx.pb.end_if(itneg);
+      let len_ptr: ValId = ctx.pb.lea(base_a, ValId { id: 0 }, 1, 8);
+      let len_v: ValId = ctx.pb.load(Ty::Bits { 64 }, len_ptr, 8);
+      let inb: ValId = ctx.pb.binop(Op::Slt, Ty::Bits { 64 }, idx, len_v);
+      let badb: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 1 }, inb, zero1);
+      let itb: IfToken = ctx.pb.begin_if(badb, Ty::Void);
+      ctx.pb.emit_trap(20);
+      let _eb: ValId = ctx.pb.end_if(itb);
+      let addr: ValId = ctx.pb.lea(base_a, idx, 8, 16);
+      ctx.pb.store(Ty::Bits { 64 }, val, addr, 8);
+      ctx.pvals.set(p_out_h, hval.id);
+    },
+    PrimOp::BufFree => {
+      let p_in_h: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let hval: ValId = ValId { id: ctx.pvals.get(p_in_h) };
+      let zero64: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+      let zero1: ValId = ctx.pb.const_bits(Ty::Bits { 1 }, 0);
+      let c16: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 16);
+      let base_bits: ValId = ctx.pb.binop(Op::Sub, Ty::Bits { 64 }, hval, c16);
+      let base_a: ValId = ctx.pb.cast(Op::Bitcast, Ty::Addr, base_bits);
+      let magic_c: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, BLOCK_MAGIC);
+      let magic_v: ValId = ctx.pb.load(Ty::Bits { 64 }, base_a, 8);
+      let mok: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 64 }, magic_v, magic_c);
+      let badm: ValId = ctx.pb.binop(Op::Eq, Ty::Bits { 1 }, mok, zero1);
+      let itm: IfToken = ctx.pb.begin_if(badm, Ty::Void);
+      ctx.pb.emit_trap(21);
+      let _em: ValId = ctx.pb.end_if(itm);
+      ctx.pb.store(Ty::Bits { 64 }, zero64, base_a, 8);
+      let _fr: ValId = call_one_arg(mut_of(ctx.pb), ctx.free_pid, base_a, Ty::Void);
+    },
+  };
+  return true;
+};
+
+let lower_node = func(ctx: Mut(LowerCtx), node_id: u64) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let nd: NodeRec = m.nodes.get(node_id);
+  let ok: bool = true;
+  match nd.kind {
+    NodeKind::RegionEntry => {},
+    NodeKind::RegionExit => {},
+    NodeKind::ConstI64(val) => {
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      let out_ty: Ty = ty_to_ir(m.ports.get(po).ty);
+      let r: ValId = ctx.pb.const_bits(out_ty, val);
+      ctx.pvals.set(po, r.id);
+    },
+    NodeKind::Prim(op) => {
+      ok = lower_prim(ctx, node_id, op);
+    },
+    NodeKind::Dup => {
+      let pin: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let v: u64 = ctx.pvals.get(pin);
+      let ndo: NodeRec = m.nodes.get(node_id);
+      let k: u64 = 0;
+      let oi: u64 = 0;
+      while oi < ndo.port_len {
+        let pid: u64 = ndo.port_start + oi;
+        let pr: PortRec = m.ports.get(pid);
+        if (pr.polarity == Polarity::Out) and (is_linear_ty(pr.ty) == false) {
+          ctx.pvals.set(pid, v);
+          k = k + 1;
+        }
+        oi = oi + 1;
+      };
+    },
+    NodeKind::Drop => {},
+    NodeKind::Gamma => {
+      ok = lower_gamma(ctx, node_id);
+    },
+    NodeKind::Theta => {
+      ok = lower_theta(ctx, node_id);
+    },
+    NodeKind::Perform(_) => {
+      let p_in: u64 = find_port(m, node_id, Polarity::In, false, 0);
+      let p_out: u64 = find_port(m, node_id, Polarity::Out, false, 0);
+      if (p_out < m.ports.len()) and (p_in < m.ports.len()) {
+        ctx.pvals.set(p_out, ctx.pvals.get(p_in));
+      }
+    },
+    NodeKind::StructMake(tid) => {
+      let td = m.types.defs.get_ref(tid);
+      let nf: u64 = td.fields.len();
+      let slots: u64 = if nf == 0 { 1 } else { nf };
+      let base: ValId = ctx.pb.alloca(Ty::Bits { 8 }, slots * 8);
+      let fi: u64 = 0;
+      while fi < nf {
+        let fd: FieldDef = m.types.defs.get_ref(tid).fields.get(fi);
+        let pin: u64 = find_port(m, node_id, Polarity::In, true, fi);
+        let val: ValId = ValId { id: ctx.pvals.get(pin) };
+        let fty: Ty = ty_to_ir(fd.ty);
+        let ptr: ValId = ctx.pb.lea(base, ValId { id: 0 }, 1, fi * 8);
+        ctx.pb.store(fty, val, ptr, align_of_ty(fty));
+        fi = fi + 1;
+      };
+      let po: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      ctx.pvals.set(po, base.id);
+    },
+    NodeKind::StructGet(fr) => {
+      let fd2: FieldDef = field_def_at(m, fr.type_id, fr.field_idx);
+      let pin2: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let base2: ValId = ValId { id: ctx.pvals.get(pin2) };
+      let fty2: Ty = ty_to_ir(fd2.ty);
+      let ptr2: ValId = ctx.pb.lea(base2, ValId { id: 0 }, 1, fr.field_idx * 8);
+      let v2: ValId = ctx.pb.load(fty2, ptr2, align_of_ty(fty2));
+      let po2: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      ctx.pvals.set(po2, v2.id);
+    },
+    NodeKind::EnumMake(vr) => {
+      let slots2: u64 = type_slot_count(m, TypeKind::Enum(vr.type_id));
+      let base3: ValId = ctx.pb.alloca(Ty::Bits { 8 }, slots2 * 8);
+      let tagv: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, vr.variant_idx);
+      ctx.pb.store(Ty::Bits { 64 }, tagv, base3, 8);
+      let plen: u64 = m.types.defs.get_ref(vr.type_id).variants.get_ref(vr.variant_idx).payload.len();
+      let pi: u64 = 0;
+      while pi < plen {
+        let pty: TypeKind = m.types.defs.get_ref(vr.type_id).variants.get_ref(vr.variant_idx).payload.get(pi);
+        let pin3: u64 = find_port(m, node_id, Polarity::In, true, pi);
+        let val3: ValId = ValId { id: ctx.pvals.get(pin3) };
+        let fty3: Ty = ty_to_ir(pty);
+        let ptr3: ValId = ctx.pb.lea(base3, ValId { id: 0 }, 1, 8 * (1 + pi));
+        ctx.pb.store(fty3, val3, ptr3, align_of_ty(fty3));
+        pi = pi + 1;
+      };
+      let po3: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      ctx.pvals.set(po3, base3.id);
+    },
+    NodeKind::EnumMakeEmpty(vr) => {
+      let slots3: u64 = type_slot_count(m, TypeKind::Enum(vr.type_id));
+      let base4: ValId = ctx.pb.alloca(Ty::Bits { 8 }, slots3 * 8);
+      let tagv2: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, vr.variant_idx);
+      ctx.pb.store(Ty::Bits { 64 }, tagv2, base4, 8);
+      let po4: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      ctx.pvals.set(po4, base4.id);
+    },
+    NodeKind::EnumPayload(ep) => {
+      let pty2: TypeKind = m.types.defs.get_ref(ep.type_id).variants.get_ref(ep.variant_idx).payload.get(ep.payload_idx);
+      let pin4: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let base5: ValId = ValId { id: ctx.pvals.get(pin4) };
+      let fty4: Ty = ty_to_ir(pty2);
+      let ptr4: ValId = ctx.pb.lea(base5, ValId { id: 0 }, 1, 8 * (1 + ep.payload_idx));
+      let v4: ValId = ctx.pb.load(fty4, ptr4, align_of_ty(fty4));
+      let po5: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      ctx.pvals.set(po5, v4.id);
+    },
+    NodeKind::EnumTag(_) => {
+      let pin5: u64 = find_port(m, node_id, Polarity::In, true, 0);
+      let base6: ValId = ValId { id: ctx.pvals.get(pin5) };
+      let v5: ValId = ctx.pb.load(Ty::Bits { 64 }, base6, 8);
+      let po6: u64 = find_port(m, node_id, Polarity::Out, true, 0);
+      ctx.pvals.set(po6, v5.id);
+    },
+    NodeKind::CallRegion(call) => {
+      let idx: i64 = find_in_order(ctx.order, call.target);
+      if idx < 0 { ok = false; } else {
+        let call_pid: ProcId = ProcId { id: 4 + (idx as u64) };
+        let args: Vec(ValId) = Vec(ValId)::new();
+        let pi2: u64 = 0;
+        while pi2 < nd.port_len {
+          let ppid: u64 = nd.port_start + pi2;
+          let ppr: PortRec = m.ports.get(ppid);
+          if (ppr.polarity == Polarity::In) and (ppr.ty != TypeKind::Void) {
+            args.push(ValId { id: ctx.pvals.get(ppid) });
+          }
+          pi2 = pi2 + 1;
+        };
+        let out_ports: Vec(u64) = Vec(u64)::new();
+        let pi2b: u64 = 0;
+        while pi2b < nd.port_len {
+          let ppid2: u64 = nd.port_start + pi2b;
+          let ppr2: PortRec = m.ports.get(ppid2);
+          if (ppr2.polarity == Polarity::Out) and (ppr2.ty != TypeKind::Void) {
+            out_ports.push(ppid2);
+          }
+          pi2b = pi2b + 1;
+        };
+        let ret_ty: Ty = if out_ports.len() > 0 { ty_to_slot(m.ports.get(out_ports.get(0)).ty) } else { Ty::Bits { 64 } };
+        if out_ports.len() > 1 {
+          let slots: ValId = ctx.pb.alloca(Ty::Bits { 64 }, out_ports.len());
+          args.push(slots);
+          let _rv: ValId = ctx.pb.call(call_pid, args.as_slice(), ret_ty, false);
+          let oi: u64 = 0;
+          while oi < out_ports.len() {
+            let opid: u64 = out_ports.get(oi);
+            let oty: Ty = ty_to_slot(m.ports.get(opid).ty);
+            let p: ValId = ctx.pb.lea(slots, ValId { id: 0 }, 1, oi * 8);
+            let loaded: ValId = ctx.pb.load(oty, p, align_of_ty(oty));
+            ctx.pvals.set(opid, loaded.id);
+            oi = oi + 1;
+          };
+        } else {
+          let rv: ValId = ctx.pb.call(call_pid, args.as_slice(), ret_ty, false);
+          if out_ports.len() == 1 { ctx.pvals.set(out_ports.get(0), rv.id); }
+        };
+        args.drop();
+        out_ports.drop();
+      }
+    },
+  };
+  return ok;
+};
+
+let lower_region = func(ctx: Mut(LowerCtx), rid: u64) !{ OomErr } -> bool {
+  let m: Ref(GraphStore) = ctx.store;
+  let node_ids: Vec(u64) = Vec(u64)::new();
+  let ni: u64 = 0;
+  let nn: u64 = m.nodes.len();
+  while ni < nn {
+    let nd: NodeRec = m.nodes.get(ni);
+    if nd.region == rid { node_ids.push(ni); }
+    ni = ni + 1;
+  };
+  let n: u64 = node_ids.len();
+  let indeg: Vec(u64) = Vec(u64)::filled(n, 0);
+  let done: Vec(bool) = Vec(bool)::filled(n, false);
+  let wi: u64 = 0;
+  let wn: u64 = m.wires.len();
+  while wi < wn {
+    let w: WireRec = m.wires.get(wi);
+    let sp: PortRec = m.ports.get(w.src_port);
+    let dp: PortRec = m.ports.get(w.dst_port);
+    if (sp.region == rid) and (dp.region == rid) {
+      let si: u64 = local_index(ref_of(node_ids), sp.node);
+      let di: u64 = local_index(ref_of(node_ids), dp.node);
+      if (si < n) and (di < n) {
+        indeg.set(di, indeg.get(di) + 1);
+      }
+    }
+    wi = wi + 1;
+  };
+  let ok: bool = true;
+  let emitted: u64 = 0;
+  while emitted < n {
+    let pick: u64 = n;
+    let k: u64 = 0;
+    while k < n {
+      if (done.get(k) == false) and (indeg.get(k) == 0) {
+        pick = k;
+        break;
+      }
+      k = k + 1;
+    };
+    if pick == n {
+      ok = false;
+      break;
+    };
+    done.set(pick, true);
+    emitted = emitted + 1;
+    let cur_node: u64 = node_ids.get(pick);
+    ok = lower_node(ctx, cur_node);
+    if ok == false { break; }
+    let wp: u64 = 0;
+    while wp < wn {
+      let w3: WireRec = m.wires.get(wp);
+      let sp3: PortRec = m.ports.get(w3.src_port);
+      let dp3: PortRec = m.ports.get(w3.dst_port);
+      if (sp3.region == rid) and (dp3.region == rid) and (sp3.node == cur_node) {
+        ctx.pvals.set(w3.dst_port, ctx.pvals.get(w3.src_port));
+      }
+      wp = wp + 1;
+    };
+    let wj: u64 = 0;
+    while wj < wn {
+      let w2: WireRec = m.wires.get(wj);
+      let sp2: PortRec = m.ports.get(w2.src_port);
+      let dp2: PortRec = m.ports.get(w2.dst_port);
+      if (sp2.region == rid) and (dp2.region == rid) and (sp2.node == cur_node) {
+        let di2: u64 = local_index(ref_of(node_ids), dp2.node);
+        if di2 < n {
+          let curd: u64 = indeg.get(di2);
+          if curd > 0 { indeg.set(di2, curd - 1); }
+        }
+      }
+      wj = wj + 1;
+    };
+  };
+  node_ids.drop();
+  indeg.drop();
+  done.drop();
+  return ok;
+};
+
+let region_under = func(m: Ref(GraphStore), rid: u64, anc: u64) -> bool {
+  let cur: u64 = rid;
+  let steps: u64 = m.regions.len() + 2;
+  let i: u64 = 0;
+  while i < steps {
+    if cur == anc { return true; }
+    if cur >= m.regions.len() { return false; }
+    let rr: RegionRec = m.regions.get(cur);
+    let par: u64 = rr.parent;
+    if (par == cur) or (par >= m.regions.len()) { return false; }
+    cur = par;
+    i = i + 1;
+  };
+  return false;
+};
+
+let collect_region_order = func(m: Ref(GraphStore), root: u64, visited: Mut(Vec(bool)), order: Mut(Vec(u64))) !{ OomErr } {
+  if root >= m.regions.len() { return; }
+  if visited.get(root) { return; }
+  visited.set(root, true);
+  let ni: u64 = 0;
+  while ni < m.nodes.len() {
+    let nd: NodeRec = m.nodes.get(ni);
+    if region_under(m, nd.region, root) {
+      let is_call: bool = match nd.kind { NodeKind::CallRegion(_) => true, _ => false };
+      if is_call {
+        let call: CallRef = match nd.kind { NodeKind::CallRegion(c) => c, _ => CallRef { target: 0, mask: 0 } };
+        if call.target < m.regions.len() {
+          collect_region_order(m, call.target, visited, order);
+        }
+      }
+    };
+    ni = ni + 1;
+  };
+  order.push(root);
+};
+
+let gen_region_proc_name = func(id: u64) -> Slice(u8) {
+  let buf: Array(u8, 32) = [0; 32];
+  let pfx: Slice(u8) = "wired_reg_";
+  let n: u64 = 0;
+  let i: u64 = 0;
+  while i < pfx.len {
+    buf[n] = pfx[i];
+    n = n + 1;
+    i = i + 1;
+  };
+  if id == 0 {
+    buf[n] = '0';
+    n = n + 1;
+  } else {
+    let tmp: Array(u8, 24) = [0; 24];
+    let dn: u64 = 0;
+    let cur: u64 = id;
+    while cur > 0 {
+      tmp[dn] = (48 + (cur % 10)) as u8;
+      dn = dn + 1;
+      cur = cur / 10;
+    };
+    while dn > 0 {
+      dn = dn - 1;
+      buf[n] = tmp[dn];
+      n = n + 1;
+    };
+  };
+  let raw: u64 = mem::alloc_bytes(n);
+  let mp: Mut(u8) = ptr_cast(Mut(u8), raw);
+  let j: u64 = 0;
+  while j < n {
+    deref(mp + j) = buf[j];
+    j = j + 1;
+  };
+  return make_slice(Slice(u8), ptr_cast(Ref(u8), raw), n);
+};
+
+let build_region_proc = func(ib: Mut(IrBuilder), m: Ref(GraphStore), rid: u64, order: Ref(Vec(u64)), helper_pid: ProcId, putchar_pid: ProcId, getchar_pid: ProcId, malloc_pid: ProcId, free_pid: ProcId, pname: Slice(u8), is_root: bool) !{ OomErr } -> bool {
+  let entry_n: u64 = find_region_boundary(m, rid, true);
+  let exit_n: u64 = find_region_boundary(m, rid, false);
+  let params: Vec(Ty) = Vec(Ty)::new();
+  let entry_ports: Vec(u64) = Vec(u64)::new();
+  if entry_n < m.nodes.len() {
+    let en: NodeRec = m.nodes.get(entry_n);
+    let pi: u64 = 0;
+    while pi < en.port_len {
+      let pid: u64 = en.port_start + pi;
+      let pr: PortRec = m.ports.get(pid);
+      if (pr.polarity == Polarity::Out) and (pr.ty != TypeKind::Void) and ((is_linear_ty(pr.ty) == false) or (is_root == false)) {
+        params.push(if is_linear_ty(pr.ty) { ty_to_slot(pr.ty) } else { ty_to_ir(pr.ty) });
+        entry_ports.push(pid);
+      }
+      pi = pi + 1;
+    };
+  };
+  let out_ports: Vec(u64) = Vec(u64)::new();
+  let ret_ty: Ty = Ty::Bits { 64 };
+  if exit_n < m.nodes.len() {
+    let xn: NodeRec = m.nodes.get(exit_n);
+    let pi2: u64 = 0;
+    while pi2 < xn.port_len {
+      let pid2: u64 = xn.port_start + pi2;
+      let pr2: PortRec = m.ports.get(pid2);
+      if (pr2.polarity == Polarity::In) and (pr2.ty != TypeKind::Void) and ((is_linear_ty(pr2.ty) == false) or (is_root == false)) {
+        out_ports.push(pid2);
+      }
+      pi2 = pi2 + 1;
+    };
+    if out_ports.len() > 0 {
+      ret_ty = ty_to_slot(m.ports.get(out_ports.get(0)).ty);
+    };
+  };
+  if out_ports.len() > 1 {
+    params.push(Ty::Addr);
+  };
+  let pb0: ProcBuilder = ProcBuilder::new(pname, params, ret_ty);
+  let ctx0: LowerCtx = LowerCtx {
+    store: m,
+    pb: reloc(pb0),
+    pvals: Vec(u64)::filled(m.ports.len(), 0),
+    helper_pid: helper_pid,
+    putchar_pid: putchar_pid,
+    getchar_pid: getchar_pid,
+    malloc_pid: malloc_pid,
+    free_pid: free_pid,
+    root_region: rid,
+    order: order,
+    gamma_off: Vec(u64)::filled(m.nodes.len(), 0),
+    gamma_slots: Vec(u64)::new()
+  };
+  let ctx: Mut(LowerCtx) = mut_of(ctx0);
+  let bi: u64 = 0;
+  while bi < entry_ports.len() {
+    ctx.pvals.set(entry_ports.get(bi), bi + 1);
+    bi = bi + 1;
+  };
+  if (is_root == true) and (entry_n < m.nodes.len()) {
+    let lin_zero: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+    let en0: NodeRec = m.nodes.get(entry_n);
+    let li0: u64 = 0;
+    while li0 < en0.port_len {
+      let lpid: u64 = en0.port_start + li0;
+      let lpr: PortRec = m.ports.get(lpid);
+      if (lpr.polarity == Polarity::Out) and is_linear_ty(lpr.ty) {
+        ctx.pvals.set(lpid, lin_zero.id);
+      }
+      li0 = li0 + 1;
+    };
+  };
+  let _pg: bool = prealloc_gamma_slots(ctx, rid);
+  let ok: bool = lower_region(ctx, rid);
+  let rv: ValId = ctx.pb.const_bits(Ty::Bits { 64 }, 0);
+  if ok and (out_ports.len() > 0) {
+    rv = ValId { id: ctx.pvals.get(out_ports.get(0)) };
+  };
+  if ok and (out_ports.len() > 1) {
+    let hidden_idx: u64 = entry_ports.len();
+    let ptr: ValId = ctx.pb.param(hidden_idx);
+    let oi: u64 = 0;
+    while oi < out_ports.len() {
+      let opid: u64 = out_ports.get(oi);
+      let oty: Ty = ty_to_slot(m.ports.get(opid).ty);
+      let ov: ValId = ValId { id: ctx.pvals.get(opid) };
+      let op: ValId = ctx.pb.lea(ptr, ValId { id: 0 }, 1, oi * 8);
+      ctx.pb.store(oty, ov, op, align_of_ty(oty));
+      oi = oi + 1;
+    };
+  };
+  ctx.pb.emit_ret(rv);
+  let out_proc: Proc = Proc {
+    name: ctx.pb.proc.name,
+    link_name: ctx.pb.proc.link_name,
+    is_extern: ctx.pb.proc.is_extern,
+    is_pure: ctx.pb.proc.is_pure,
+    ret_ty: ctx.pb.proc.ret_ty,
+    params: ctx.pb.proc.params.take(),
+    insts: ctx.pb.proc.insts.take(),
+    call_args: ctx.pb.proc.call_args.take(),
+    axioms: ctx.pb.proc.axioms.take(),
+    meta: ctx.pb.proc.meta.take(),
+    val_count: ctx.pb.proc.val_count
+  };
+  ctx.pvals.drop();
+  ctx.gamma_off.drop();
+  ctx.gamma_slots.drop();
+  entry_ports.drop();
+  out_ports.drop();
+  let _pid: ProcId = ib.add_proc(reloc(out_proc));
+  return ok;
+};
+
+
+let build_ir_core = func(m: Ref(GraphStore), root_region: u64, proc_name: Slice(u8), ir_out: Mut(IrModule)) !{ OomErr } -> LowerStatus {
+  let order: Vec(u64) = Vec(u64)::new();
+  let visited: Vec(bool) = Vec(bool)::filled(m.regions.len(), false);
+  if root_region >= m.regions.len() {
+    visited.drop();
+    order.drop();
+    return LowerStatus::LOWER_GRAPH_FAIL;
+  };
+  collect_region_order(m, root_region, mut_of(visited), mut_of(order));
+  let ib0: IrBuilder = IrBuilder::new();
+  let ib: Mut(IrBuilder) = mut_of(ib0);
+  let pc_params: Vec(Ty) = Vec(Ty)::new();
+  pc_params.push(Ty::Bits { 64 });
+  let putchar_pid: ProcId = ib.declare_extern("putchar", "putchar", pc_params, Ty::Bits { 64 });
+  let gc_params: Vec(Ty) = Vec(Ty)::new();
+  let getchar_pid: ProcId = ib.declare_extern("getchar", "getchar", gc_params, Ty::Bits { 32 });
+  let helper_pid: ProcId = build_print_helper(ib, putchar_pid);
+  let malloc_params: Vec(Ty) = Vec(Ty)::new();
+  malloc_params.push(Ty::Bits { 64 });
+  let malloc_pid: ProcId = ib.declare_extern("malloc", "malloc", malloc_params, Ty::Addr);
+  let free_params: Vec(Ty) = Vec(Ty)::new();
+  free_params.push(Ty::Addr);
+  let free_pid: ProcId = ib.declare_extern("free", "free", free_params, Ty::Void);
+  let ok_all: bool = true;
+  let oi: u64 = 0;
+  while (oi < order.len()) and ok_all {
+    let rid: u64 = order.get(oi);
+    let is_root: bool = rid == root_region;
+    let pname: Slice(u8) = if is_root { proc_name } else { gen_region_proc_name(rid) };
+    let ok_r: bool = build_region_proc(ib, m, rid, ref_of(order), helper_pid, putchar_pid, getchar_pid, malloc_pid, free_pid, pname, is_root);
+    if ok_r == false { ok_all = false; }
+    oi = oi + 1;
+  };
+  visited.drop();
+  order.drop();
+  if ok_all == false {
+    let ir_fail: IrModule = IrModule::Self {
+      datas: ib.ir.datas.take(),
+      procs: ib.ir.procs.take(),
+      link_libs: ib.ir.link_libs.take()
+    };
+    IrModule::deinit(mut_of(ir_fail));
+    return LowerStatus::LOWER_GRAPH_FAIL;
+  };
+  let ir0: IrModule = IrModule::Self {
+    datas: ib.ir.datas.take(),
+    procs: ib.ir.procs.take(),
+    link_libs: ib.ir.link_libs.take()
+  };
+  let v_oom: bool = false;
+  let verify_ok: bool = handle verify_module(ref_of(ir0)) with {
+    return(_) => true,
+    oom(_) => {
+      v_oom = true;
+      false
+    },
+    fail(_) => false
+  };
+  if (verify_ok == false) or v_oom {
+    IrModule::deinit(mut_of(ir0));
+    if v_oom { perform OomErr.oom(0); }
+    return LowerStatus::LOWER_VERIFY_FAIL;
+  };
+  deref(ir_out) = reloc(ir0);
+  return LowerStatus::LOWER_OK;
+};
+
+pub let lower_to_ir = func(m: Ref(GraphStore), root_region: u64, proc_name: Slice(u8), ir_out: Mut(IrModule)) !{ OomErr } -> LowerStatus {
+  return build_ir_core(m, root_region, proc_name, ir_out);
+};
+
+let bytes_match_at = func(s: Slice(u8), pos: u64, pat: Slice(u8)) -> bool {
+  if (pos + pat.len) > s.len { return false; }
+  let i: u64 = 0;
+  while i < pat.len {
+    if s[pos + i] != pat[i] { return false; };
+    i = i + 1;
+  };
+  return true;
+};
+
+let postprocess_c99_binary = func(buf: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let old: Vec(u8) = buf.take();
+  let nb: Vec(u8) = Vec(u8)::new();
+  let s: Slice(u8) = old.as_slice();
+  let p_stdio: Slice(u8) = "#include <stdio.h>\n";
+  let p_main: Slice(u8) = "int main(";
+  let inc: Slice(u8) = "\n#ifdef _WIN32\n#include <io.h>\n#include <fcntl.h>\n#endif\n";
+  let setb: Slice(u8) = "\n#ifdef _WIN32\n  _setmode(_fileno(stdout), _O_BINARY);\n#endif\n";
+  let i: u64 = 0;
+  while i < s.len {
+    if bytes_match_at(s, i, p_stdio) {
+      nb.extend_slice(p_stdio);
+      nb.extend_slice(inc);
+      i = i + p_stdio.len;
+    } else if bytes_match_at(s, i, p_main) {
+      nb.extend_slice(p_main);
+      i = i + p_main.len;
+      while (i < s.len) and (s[i] != '{') {
+        nb.push(s[i]);
+        i = i + 1;
+      };
+      if i < s.len {
+        nb.push('{');
+        i = i + 1;
+        nb.extend_slice(setb);
+      };
+    } else {
+      nb.push(s[i]);
+      i = i + 1;
+    };
+  };
+  old.drop();
+  deref(buf) = reloc(nb);
+  return true;
+};
+
+pub let lower_and_emit = func(m: Ref(GraphStore), root_region: u64, proc_name: Slice(u8), entry: Slice(u8), out_buf: Mut(Vec(u8))) !{ OomErr } -> LowerStatus {
+  let ir: IrModule = IrModule::new();
+  let st: LowerStatus = build_ir_core(m, root_region, proc_name, mut_of(ir));
+  if st != LowerStatus::LOWER_OK { return st; };
+  let st0: LowerBufState = LowerBufState { buf: out_buf, oom: false };
+  let stp: Mut(LowerBufState) = mut_of(st0);
+  let emit_oom: bool = false;
+  let emit_ok: bool = @{ lower_buf: stp } {
+    let r: bool = handle emit_module(ref_of(ir), entry) ?{ out: LowerBufSink } with {
+      return(v) => v,
+      oom(_) => false
+    };
+    r
+  };
+  if stp.oom { emit_oom = true; }
+  IrModule::deinit(mut_of(ir));
+  if emit_oom { perform OomErr.oom(0); }
+  if emit_ok == false { return LowerStatus::LOWER_EMIT_FAIL; }
+  let _pp: bool = postprocess_c99_binary(out_buf);
+  return LowerStatus::LOWER_OK;
+};

@@ -1,0 +1,314 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("kernel::ir::model")::{ Proc, IrModule, find_proc };
+use import("kernel::vm::addr")::{ SegId, TcbId };
+use import("kernel::vm::trap")::{ Trap, VmTrap };
+use import("kernel::vm::vspace")::{ VSpace };
+use import("kernel::vm::cspace")::{ CSpace, CapEntry };
+use import("kernel::vm::image")::{ Image };
+use import("kernel::vm::tcb")::{ Tcb };
+use import("kernel::vm::engine")::{ Engine, SliceOutcome };
+use import("./store")::{ GraphStore };
+use import("./lower")::{ LowerStatus, lower_to_ir };
+
+pub let ReduceStatus = struct {
+  ok: bool,
+  err: Slice(u8),
+  trap_code: u64,
+  fuel_used: u64,
+  raw_len: u64,
+  raw: Vec(u8)
+};
+
+let Capture = struct {
+  outs: Vec(i64),
+  cur: i64,
+  neg: bool,
+  digits: bool,
+  raw: Vec(u8),
+  alloc_addrs: Vec(u64),
+  alloc_sizes: Vec(u64),
+  alloc_used: Vec(u8)
+};
+
+let cap_putchar = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let cap: Mut(Capture) = ptr_cast(Mut(Capture), ctx_raw);
+  let ch: u64 = args[0] & 255;
+  handle cap.raw.push(ch as u8) with {
+    return(_) => {},
+    oom(_) => {}
+  };
+  if ch == 45 {
+    cap.neg = true;
+  } else if (ch >= 48) and (ch <= 57) {
+    let d: i64 = (ch - 48) as i64;
+    cap.cur = cap.cur * 10 + d;
+    cap.digits = true;
+  } else if ch == 10 {
+    let val: i64 = if cap.neg { 0 - cap.cur } else { cap.cur };
+    handle cap.outs.push(val) with {
+      return(_) => {},
+      oom(_) => {}
+    };
+    cap.cur = 0;
+    cap.neg = false;
+    cap.digits = false;
+  };
+  return 1;
+};
+
+let cap_malloc = func(ctx_raw: u64, vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let cap: Mut(Capture) = ptr_cast(Mut(Capture), ctx_raw);
+  let size: u64 = args[0];
+  let i: u64 = 0;
+  let best: u64 = 18446744073709551615;
+  let best_size: u64 = 18446744073709551615;
+  while i < cap.alloc_addrs.len() {
+    let asz: u64 = cap.alloc_sizes.get(i);
+    if (cap.alloc_used.get(i) == 0) and (asz >= size) and (asz <= (size * 2 + 256)) {
+      if asz < best_size {
+        best = i;
+        best_size = asz;
+      };
+    };
+    i = i + 1;
+  };
+  if best != 18446744073709551615 {
+    cap.alloc_used.set(best, 1);
+    return cap.alloc_addrs.get(best);
+  };
+  let raw: u64 = 0;
+  handle {
+    let sid: SegId = vs.alloc_seg(size, true);
+    let seg = vs.segs.get_ref(sid.id);
+    raw = seg.base.raw;
+  } with {
+    return(_) => {},
+    fail(_) => { raw = 0; },
+    oom(_) => { raw = 0; },
+  };
+  if raw != 0 {
+    handle {
+      cap.alloc_addrs.push(raw);
+      cap.alloc_sizes.push(size);
+      cap.alloc_used.push(1);
+    } with {
+      return(_) => {},
+      oom(_) => { raw = 0; },
+    };
+  };
+  return raw;
+};
+
+let cap_free = func(ctx_raw: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
+  let cap: Mut(Capture) = ptr_cast(Mut(Capture), ctx_raw);
+  let ptr: u64 = args[0];
+  let i: u64 = 0;
+  while i < cap.alloc_addrs.len() {
+    if cap.alloc_addrs.get(i) == ptr {
+      if cap.alloc_used.get(i) == 1 { cap.alloc_used.set(i, 0); };
+      return 0;
+    };
+    i = i + 1;
+  };
+  return 0;
+};
+
+let trap_code = func(r: Trap::Reason) -> u64 {
+  return match r {
+    Trap::Reason::Unreachable => 1,
+    Trap::Reason::MemoryOob(_) => 2,
+    Trap::Reason::Alignment(_) => 3,
+    Trap::Reason::PermViolation(_) => 4,
+    Trap::Reason::CapacityExceeded(_) => 5,
+    Trap::Reason::BorrowActive(_) => 6,
+    Trap::Reason::StackOverflow(_) => 7,
+    Trap::Reason::CallDepth(_) => 8,
+    Trap::Reason::DivideByZero => 9,
+    Trap::Reason::SignedDivOverflow => 10,
+    Trap::Reason::ShiftOutOfRange(_) => 11,
+    Trap::Reason::CapDenied => 12,
+    Trap::Reason::BadOpcode(_) => 13,
+    Trap::Reason::ExplicitTrap(c) => c,
+  };
+};
+
+pub let reduce_region = func(m: Ref(GraphStore), region_id: u64, fuel: u64, outputs: Mut(Vec(i64))) !{ OomErr } -> ReduceStatus {
+  let fuel_lim: u64 = if fuel == 0 { 100000 } else { fuel };
+  let ir: IrModule = IrModule::new();
+  let lst: LowerStatus = lower_to_ir(m, region_id, "wired_reduce_main", mut_of(ir));
+  if lst != LowerStatus::LOWER_OK {
+    IrModule::deinit(mut_of(ir));
+    return ReduceStatus { ok: false, err: "ERR_LOWER", trap_code: 0, fuel_used: 0, raw_len: 0, raw: Vec(u8)::new() };
+  };
+  let entry_name: Slice(u8) = "wired_reduce_main";
+  let entry_opt = find_proc(ref_of(ir), entry_name);
+  let entry_pid: u64 = match entry_opt {
+    Some(id) => id,
+    None => {
+      IrModule::deinit(mut_of(ir));
+      return ReduceStatus { ok: false, err: "ERR_LOWER", trap_code: 0, fuel_used: 0, raw_len: 0, raw: Vec(u8)::new() };
+    },
+  };
+  let img: Image = Image::load(ref_of(ir));
+  let vs0: VSpace = VSpace::new(262144);
+  let vs: Mut(VSpace) = mut_of(vs0);
+  let cs0: CSpace = CSpace::new();
+  let cs: Mut(CSpace) = mut_of(cs0);
+  let cap0: Capture = Capture { outs: Vec(i64)::new(), cur: 0, neg: false, digits: false, raw: Vec(u8)::new(), alloc_addrs: Vec(u64)::new(), alloc_sizes: Vec(u64)::new(), alloc_used: Vec(u8)::new() };
+  let cap: Mut(Capture) = mut_of(cap0);
+  let cap_raw: u64 = ptr_of(deref(cap)) as u64;
+  let reg_ok: bool = cs.register(CapEntry { name: "putchar", param_count: 1, has_ret: true, handler: cap_putchar, ctx: cap_raw });
+  if reg_ok {
+    reg_ok = cs.register(CapEntry { name: "malloc", param_count: 1, has_ret: true, handler: cap_malloc, ctx: cap_raw });
+  };
+  if reg_ok {
+    reg_ok = cs.register(CapEntry { name: "free", param_count: 1, has_ret: false, handler: cap_free, ctx: cap_raw });
+  };
+  cs.freeze();
+  if reg_ok == false {
+    cs.entries.drop();
+    vs.pool.drop();
+    vs.segs.drop();
+    img.data_vaddrs.drop();
+    IrModule::deinit(mut_of(ir));
+    cap.outs.drop();
+    cap.raw.drop();
+    cap.alloc_addrs.drop();
+    cap.alloc_sizes.drop();
+    cap.alloc_used.drop();
+    return ReduceStatus { ok: false, err: "ERR_CAP", trap_code: 0, fuel_used: 0, raw_len: 0, raw: Vec(u8)::new() };
+  };
+  let setup_fail: bool = false;
+  let setup_oom: bool = false;
+  let mount_ok: bool = handle {
+    img.mount(vs);
+    true
+  } with {
+    return(v) => v,
+    oom(_) => {
+      setup_oom = true;
+      false
+    },
+    fail(_) => {
+      setup_fail = true;
+      false
+    }
+  };
+  let sid: SegId = SegId { id: 0 };
+  if mount_ok {
+    let alloc_ok: bool = handle {
+      let s: SegId = vs.alloc_stack(65536);
+      sid = s;
+      true
+    } with {
+      return(v) => v,
+      oom(_) => {
+        setup_oom = true;
+        false
+      },
+      fail(_) => {
+        setup_fail = true;
+        false
+      }
+    };
+    if alloc_ok == false { mount_ok = false; }
+  };
+  if mount_ok == false {
+    cs.entries.drop();
+    vs.pool.drop();
+    vs.segs.drop();
+    img.data_vaddrs.drop();
+    IrModule::deinit(mut_of(ir));
+    if setup_oom { perform OomErr.oom(0); }
+    cap.outs.drop();
+    cap.raw.drop();
+    cap.alloc_addrs.drop();
+    cap.alloc_sizes.drop();
+    cap.alloc_used.drop();
+    return ReduceStatus { ok: false, err: "ERR_VM_TRAP", trap_code: 0, fuel_used: 0, raw_len: 0, raw: Vec(u8)::new() };
+  };
+  vs.borrow(sid);
+  let tcb0: Tcb = Tcb::new(TcbId { id: 0 }, sid, 64);
+  let tcb: Mut(Tcb) = mut_of(tcb0);
+  let p: Ref(Proc) = ir.procs.get_ref(entry_pid);
+  let slot_count: u64 = p.val_count + 1;
+  let frame_ok: bool = handle {
+    tcb.push_frame(entry_pid, 0, slot_count, 0, 0, false);
+    true
+  } with {
+    return(v) => v,
+    oom(_) => {
+      setup_oom = true;
+      false
+    },
+    fail(_) => {
+      setup_fail = true;
+      false
+    }
+  };
+  if frame_ok == false {
+    tcb.frames.drop();
+    tcb.slots.drop();
+    tcb.vec_lo.drop();
+    tcb.vec_hi.drop();
+    vs.end_borrow(sid);
+    cs.entries.drop();
+    vs.pool.drop();
+    vs.segs.drop();
+    img.data_vaddrs.drop();
+    IrModule::deinit(mut_of(ir));
+    if setup_oom { perform OomErr.oom(0); }
+    cap.outs.drop();
+    cap.raw.drop();
+    cap.alloc_addrs.drop();
+    cap.alloc_sizes.drop();
+    cap.alloc_used.drop();
+    return ReduceStatus { ok: false, err: "ERR_VM_TRAP", trap_code: 0, fuel_used: 0, raw_len: 0, raw: Vec(u8)::new() };
+  };
+  let outcome: SliceOutcome = Engine::run_slice(ref_of(img), vs, ref_of(deref(cs)), tcb, fuel_lim);
+  let used: u64 = tcb.fuel_used;
+  let oi: u64 = 0;
+  while oi < cap.outs.len() {
+    outputs.push(cap.outs.get(oi));
+    oi = oi + 1;
+  };
+  let raw_len_v: u64 = cap.raw.len();
+  let raw_vec: Vec(u8) = cap.raw.take();
+  cap.outs.drop();
+  cap.alloc_addrs.drop();
+  cap.alloc_sizes.drop();
+  cap.alloc_used.drop();
+  let st: ReduceStatus = ReduceStatus { ok: false, err: "", trap_code: 0, fuel_used: used, raw_len: raw_len_v, raw: reloc(raw_vec) };
+  match outcome {
+    Done(val) => {
+      st.ok = true;
+      st.err = "";
+    },
+    FuelSlice => {
+      st.ok = false;
+      st.err = "ERR_OUT_OF_FUEL";
+    },
+    Blocked(_) => {
+      st.ok = false;
+      st.err = "ERR_VM_BLOCKED";
+    },
+    Trapped(tr) => {
+      st.ok = false;
+      st.err = "ERR_VM_TRAP";
+      st.trap_code = trap_code(tr.reason);
+    },
+  };
+  tcb.frames.drop();
+  tcb.slots.drop();
+  tcb.vec_lo.drop();
+  tcb.vec_hi.drop();
+  vs.end_borrow(sid);
+  cs.entries.drop();
+  vs.pool.drop();
+  vs.segs.drop();
+  img.data_vaddrs.drop();
+  IrModule::deinit(mut_of(ir));
+  return st;
+};

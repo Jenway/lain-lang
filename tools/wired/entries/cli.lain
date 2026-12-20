@@ -1,0 +1,341 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let str = import("std::str");
+let cli = import("std::cli");
+use cli::{ cli_env };
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("wired::store")::{
+  GraphStore, TypeKind, Polarity, PrimOp, NodeKind, RegionKind,
+  store_new, store_drop, add_region, add_node, add_port, tx_begin, tx_rollback
+};
+use import("wired::verify")::{ ErrCode, wire_checked, tx_commit, region_effects };
+use import("wired::lower")::{ LowerStatus, lower_and_emit };
+use import("wired::reduce")::{ ReduceStatus, reduce_region };
+
+let link = func(s: Mut(GraphStore), rid: u64, src: u64, dst: u64, ok: Mut(bool)) !{ OomErr } {
+  let rc = wire_checked(s, rid, src, dst);
+  if rc != ErrCode::ERR_OK {
+    deref(ok) = false;
+  };
+};
+
+let test_linear_violation = func() !{ OomErr } -> bool {
+  let s0 = store_new();
+  let s = mut_of(s0);
+  let r = add_region(s, 0, RegionKind::Root);
+  let n_src = add_node(s, r, NodeKind::RegionEntry, 0, 0);
+  let p_src = add_port(s, n_src, Polarity::Out, TypeKind::LinearState(1));
+  let n_dup = add_node(s, r, NodeKind::Dup, 0, 0);
+  let p_dst = add_port(s, n_dup, Polarity::In, TypeKind::LinearState(1));
+  tx_begin(s);
+  let rc = wire_checked(s, r, p_src, p_dst);
+  let rejected: bool = rc == ErrCode::ERR_LINEAR_VIOLATION;
+  tx_rollback(s);
+  let prec_src = s.ports.get(p_src);
+  let prec_dst = s.ports.get(p_dst);
+  let rolled: bool = (s.wires.len() == 0) and (prec_src.wired == false) and (prec_dst.wired == false);
+  store_drop(s);
+  return rejected and rolled;
+};
+
+let test_cycle = func() !{ OomErr } -> bool {
+  let s0 = store_new();
+  let s = mut_of(s0);
+  let r = add_region(s, 0, RegionKind::Root);
+  let na = add_node(s, r, NodeKind::Prim(PrimOp::Add), 0, 0);
+  let a_in0 = add_port(s, na, Polarity::In, TypeKind::I64);
+  let _a_in1 = add_port(s, na, Polarity::In, TypeKind::I64);
+  let a_out = add_port(s, na, Polarity::Out, TypeKind::I64);
+  let nb = add_node(s, r, NodeKind::Prim(PrimOp::Add), 0, 0);
+  let b_in0 = add_port(s, nb, Polarity::In, TypeKind::I64);
+  let _b_in1 = add_port(s, nb, Polarity::In, TypeKind::I64);
+  let b_out = add_port(s, nb, Polarity::Out, TypeKind::I64);
+  tx_begin(s);
+  let rc1 = wire_checked(s, r, a_out, b_in0);
+  let rc2 = wire_checked(s, r, b_out, a_in0);
+  let rejected: bool = (rc1 == ErrCode::ERR_OK) and (rc2 == ErrCode::ERR_CYCLE);
+  tx_rollback(s);
+  let rolled: bool = s.wires.len() == 0;
+  store_drop(s);
+  return rejected and rolled;
+};
+
+let BAD_RID: u64 = 18446744073709551615;
+
+let build_demo_graph = func(s: Mut(GraphStore)) !{ OomErr } -> u64 {
+  let root = add_region(s, 0, RegionKind::Root);
+  let body_r = add_region(s, root, RegionKind::ThetaBody);
+  let then_r = add_region(s, body_r, RegionKind::GammaThen);
+  let else_r = add_region(s, body_r, RegionKind::GammaElse);
+  let ok: bool = true;
+
+  let root_entry = add_node(s, root, NodeKind::RegionEntry, 0, 0);
+  let p_token_init = add_port(s, root_entry, Polarity::Out, TypeKind::LinearState(0));
+  let c_i1 = add_node(s, root, NodeKind::ConstI64(1), 0, 0);
+  let p_i1 = add_port(s, c_i1, Polarity::Out, TypeKind::I64);
+  let c_sum0 = add_node(s, root, NodeKind::ConstI64(0), 0, 0);
+  let p_sum0 = add_port(s, c_sum0, Polarity::Out, TypeKind::I64);
+  let theta = add_node(s, root, NodeKind::Theta, body_r, 0);
+  let th_in_i = add_port(s, theta, Polarity::In, TypeKind::I64);
+  let th_in_sum = add_port(s, theta, Polarity::In, TypeKind::I64);
+  let th_in_tok = add_port(s, theta, Polarity::In, TypeKind::LinearState(0));
+  let th_out_i = add_port(s, theta, Polarity::Out, TypeKind::I64);
+  let th_out_sum = add_port(s, theta, Polarity::Out, TypeKind::I64);
+  let th_out_tok = add_port(s, theta, Polarity::Out, TypeKind::LinearState(0));
+  let print_n = add_node(s, root, NodeKind::Prim(PrimOp::PrintI64), 0, 0);
+  let pr_val_in = add_port(s, print_n, Polarity::In, TypeKind::I64);
+  let pr_tok_in = add_port(s, print_n, Polarity::In, TypeKind::LinearState(0));
+  let pr_tok_out = add_port(s, print_n, Polarity::Out, TypeKind::LinearState(0));
+  let pr_res_out = add_port(s, print_n, Polarity::Out, TypeKind::I64);
+  let root_drop_i = add_node(s, root, NodeKind::Drop, 0, 0);
+  let rdi_in = add_port(s, root_drop_i, Polarity::In, TypeKind::I64);
+  let root_drop_res = add_node(s, root, NodeKind::Drop, 0, 0);
+  let rdr_in = add_port(s, root_drop_res, Polarity::In, TypeKind::I64);
+  let root_exit = add_node(s, root, NodeKind::RegionExit, 0, 0);
+  let rex_tok = add_port(s, root_exit, Polarity::In, TypeKind::LinearState(0));
+
+  link(s, root, p_token_init, th_in_tok, mut_of(ok));
+  link(s, root, p_i1, th_in_i, mut_of(ok));
+  link(s, root, p_sum0, th_in_sum, mut_of(ok));
+  link(s, root, th_out_i, rdi_in, mut_of(ok));
+  link(s, root, th_out_sum, pr_val_in, mut_of(ok));
+  link(s, root, th_out_tok, pr_tok_in, mut_of(ok));
+  link(s, root, pr_tok_out, rex_tok, mut_of(ok));
+  link(s, root, pr_res_out, rdr_in, mut_of(ok));
+
+  let body_entry = add_node(s, body_r, NodeKind::RegionEntry, 0, 0);
+  let be_i = add_port(s, body_entry, Polarity::Out, TypeKind::I64);
+  let be_sum = add_port(s, body_entry, Polarity::Out, TypeKind::I64);
+  let be_tok = add_port(s, body_entry, Polarity::Out, TypeKind::LinearState(0));
+  let c3 = add_node(s, body_r, NodeKind::ConstI64(3), 0, 0);
+  let c3_out = add_port(s, c3, Polarity::Out, TypeKind::I64);
+  let c0b = add_node(s, body_r, NodeKind::ConstI64(0), 0, 0);
+  let c0b_out = add_port(s, c0b, Polarity::Out, TypeKind::I64);
+  let c10 = add_node(s, body_r, NodeKind::ConstI64(10), 0, 0);
+  let c10_out = add_port(s, c10, Polarity::Out, TypeKind::I64);
+  let c1b = add_node(s, body_r, NodeKind::ConstI64(1), 0, 0);
+  let c1b_out = add_port(s, c1b, Polarity::Out, TypeKind::I64);
+  let perf = add_node(s, body_r, NodeKind::Perform(0), 0, 0);
+  let pf_in = add_port(s, perf, Polarity::In, TypeKind::LinearState(0));
+  let pf_out = add_port(s, perf, Polarity::Out, TypeKind::LinearState(0));
+  let dupn = add_node(s, body_r, NodeKind::Dup, 0, 0);
+  let dup_in = add_port(s, dupn, Polarity::In, TypeKind::I64);
+  let dup_o0 = add_port(s, dupn, Polarity::Out, TypeKind::I64);
+  let dup_o1 = add_port(s, dupn, Polarity::Out, TypeKind::I64);
+  let dup_o2 = add_port(s, dupn, Polarity::Out, TypeKind::I64);
+  let dup_o3 = add_port(s, dupn, Polarity::Out, TypeKind::I64);
+  let modn = add_node(s, body_r, NodeKind::Prim(PrimOp::Mod), 0, 0);
+  let mod_a = add_port(s, modn, Polarity::In, TypeKind::I64);
+  let mod_b = add_port(s, modn, Polarity::In, TypeKind::I64);
+  let mod_out = add_port(s, modn, Polarity::Out, TypeKind::I64);
+  let eqn = add_node(s, body_r, NodeKind::Prim(PrimOp::Eq), 0, 0);
+  let eq_a = add_port(s, eqn, Polarity::In, TypeKind::I64);
+  let eq_b = add_port(s, eqn, Polarity::In, TypeKind::I64);
+  let eq_out = add_port(s, eqn, Polarity::Out, TypeKind::Bool);
+  let ltn = add_node(s, body_r, NodeKind::Prim(PrimOp::Lt), 0, 0);
+  let lt_a = add_port(s, ltn, Polarity::In, TypeKind::I64);
+  let lt_b = add_port(s, ltn, Polarity::In, TypeKind::I64);
+  let lt_out = add_port(s, ltn, Polarity::Out, TypeKind::Bool);
+  let addi = add_node(s, body_r, NodeKind::Prim(PrimOp::Add), 0, 0);
+  let addi_a = add_port(s, addi, Polarity::In, TypeKind::I64);
+  let addi_b = add_port(s, addi, Polarity::In, TypeKind::I64);
+  let addi_out = add_port(s, addi, Polarity::Out, TypeKind::I64);
+  let gamma = add_node(s, body_r, NodeKind::Gamma, then_r, else_r);
+  let g_cond = add_port(s, gamma, Polarity::In, TypeKind::Bool);
+  let g_i = add_port(s, gamma, Polarity::In, TypeKind::I64);
+  let g_sum = add_port(s, gamma, Polarity::In, TypeKind::I64);
+  let g_tok = add_port(s, gamma, Polarity::In, TypeKind::LinearState(0));
+  let g_sum_out = add_port(s, gamma, Polarity::Out, TypeKind::I64);
+  let g_tok_out = add_port(s, gamma, Polarity::Out, TypeKind::LinearState(0));
+  let body_exit = add_node(s, body_r, NodeKind::RegionExit, 0, 0);
+  let bx_cond = add_port(s, body_exit, Polarity::In, TypeKind::Bool);
+  let bx_i = add_port(s, body_exit, Polarity::In, TypeKind::I64);
+  let bx_sum = add_port(s, body_exit, Polarity::In, TypeKind::I64);
+  let bx_tok = add_port(s, body_exit, Polarity::In, TypeKind::LinearState(0));
+
+  link(s, body_r, be_i, dup_in, mut_of(ok));
+  link(s, body_r, be_sum, g_sum, mut_of(ok));
+  link(s, body_r, be_tok, pf_in, mut_of(ok));
+  link(s, body_r, pf_out, g_tok, mut_of(ok));
+  link(s, body_r, dup_o0, mod_a, mut_of(ok));
+  link(s, body_r, dup_o1, g_i, mut_of(ok));
+  link(s, body_r, dup_o2, addi_a, mut_of(ok));
+  link(s, body_r, dup_o3, lt_a, mut_of(ok));
+  link(s, body_r, c3_out, mod_b, mut_of(ok));
+  link(s, body_r, c0b_out, eq_b, mut_of(ok));
+  link(s, body_r, c10_out, lt_b, mut_of(ok));
+  link(s, body_r, c1b_out, addi_b, mut_of(ok));
+  link(s, body_r, mod_out, eq_a, mut_of(ok));
+  link(s, body_r, eq_out, g_cond, mut_of(ok));
+  link(s, body_r, addi_out, bx_i, mut_of(ok));
+  link(s, body_r, lt_out, bx_cond, mut_of(ok));
+  link(s, body_r, g_sum_out, bx_sum, mut_of(ok));
+  link(s, body_r, g_tok_out, bx_tok, mut_of(ok));
+
+  let then_entry = add_node(s, then_r, NodeKind::RegionEntry, 0, 0);
+  let te_i = add_port(s, then_entry, Polarity::Out, TypeKind::I64);
+  let te_sum = add_port(s, then_entry, Polarity::Out, TypeKind::I64);
+  let te_tok = add_port(s, then_entry, Polarity::Out, TypeKind::LinearState(0));
+  let then_add = add_node(s, then_r, NodeKind::Prim(PrimOp::Add), 0, 0);
+  let ta_a = add_port(s, then_add, Polarity::In, TypeKind::I64);
+  let ta_b = add_port(s, then_add, Polarity::In, TypeKind::I64);
+  let ta_out = add_port(s, then_add, Polarity::Out, TypeKind::I64);
+  let then_exit = add_node(s, then_r, NodeKind::RegionExit, 0, 0);
+  let tx_sum = add_port(s, then_exit, Polarity::In, TypeKind::I64);
+  let tx_tok = add_port(s, then_exit, Polarity::In, TypeKind::LinearState(0));
+  link(s, then_r, te_sum, ta_a, mut_of(ok));
+  link(s, then_r, te_i, ta_b, mut_of(ok));
+  link(s, then_r, ta_out, tx_sum, mut_of(ok));
+  link(s, then_r, te_tok, tx_tok, mut_of(ok));
+
+  let else_entry = add_node(s, else_r, NodeKind::RegionEntry, 0, 0);
+  let ee_i = add_port(s, else_entry, Polarity::Out, TypeKind::I64);
+  let ee_sum = add_port(s, else_entry, Polarity::Out, TypeKind::I64);
+  let ee_tok = add_port(s, else_entry, Polarity::Out, TypeKind::LinearState(0));
+  let else_drop = add_node(s, else_r, NodeKind::Drop, 0, 0);
+  let ed_in = add_port(s, else_drop, Polarity::In, TypeKind::I64);
+  let else_exit = add_node(s, else_r, NodeKind::RegionExit, 0, 0);
+  let ex_sum = add_port(s, else_exit, Polarity::In, TypeKind::I64);
+  let ex_tok = add_port(s, else_exit, Polarity::In, TypeKind::LinearState(0));
+  link(s, else_r, ee_i, ed_in, mut_of(ok));
+  link(s, else_r, ee_sum, ex_sum, mut_of(ok));
+  link(s, else_r, ee_tok, ex_tok, mut_of(ok));
+
+  if ok == false { return BAD_RID; };
+  let commit_rc = tx_commit(s, root);
+  let effects: u64 = region_effects(ref_of(deref(s)), root);
+  if (commit_rc != ErrCode::ERR_OK) or ((effects & 1) == 0) { return BAD_RID; };
+  return root;
+};
+
+let emit_demo_to = func(path: Slice(u8)) !{ OomErr } -> bool {
+  let s0 = store_new();
+  let s = mut_of(s0);
+  let root: u64 = build_demo_graph(s);
+  if root == BAD_RID {
+    store_drop(s);
+    return false;
+  };
+  let c_buf: Vec(u8) = Vec(u8)::new();
+  let lstatus = lower_and_emit(ref_of(deref(s)), root, "wired_main", "wired_main", mut_of(c_buf));
+  let lowered: bool = lstatus == LowerStatus::LOWER_OK;
+  let wrote: bool = false;
+  if lowered { wrote = fs::write_bytes(path, c_buf.as_slice()); };
+  c_buf.drop();
+  store_drop(s);
+  return lowered and wrote;
+};
+
+let reduce_demo = func() !{ OomErr } -> bool {
+  let s0 = store_new();
+  let s = mut_of(s0);
+  let root: u64 = build_demo_graph(s);
+  if root == BAD_RID {
+    store_drop(s);
+    return false;
+  };
+  let outs: Vec(i64) = Vec(i64)::new();
+  let rst0 = reduce_region(ref_of(deref(s)), root, 100000, mut_of(outs));
+  let rst: Mut(ReduceStatus) = mut_of(rst0);
+  let okv: bool = rst.ok;
+  let out_val: i64 = if outs.len() > 0 { outs.get(0) } else { 0 };
+  outs.drop();
+  rst.raw.drop();
+  let matched: bool = okv and (out_val == 18);
+  store_drop(s);
+  return matched;
+};
+
+let run_self_test = func() !{ OomErr } -> i64 {
+  let p1: bool = test_linear_violation();
+  if p1 {
+    io::println("PASS [1] linear violation blocked + tx rollback");
+  } else {
+    io::println("FAIL [1] linear violation");
+  };
+  let p2: bool = test_cycle();
+  if p2 {
+    io::println("PASS [2] cycle rejected");
+  } else {
+    io::println("FAIL [2] cycle");
+  };
+  let p3: bool = emit_demo_to("build/wired_demo.c");
+  if p3 {
+    io::println("PASS [3] demo lower + ir/verify + c99 -> build/wired_demo.c");
+  } else {
+    io::println("FAIL [3] demo");
+  };
+  let p4: bool = reduce_demo();
+  if p4 {
+    io::println("PASS [4] demo Lain-VM reduce result 18");
+  } else {
+    io::println("FAIL [4] demo reduce");
+  };
+  if p1 and p2 and p3 and p4 { return 0; }
+  return 1;
+};
+
+let run_main = func() @{ cli_env } -> i64 {
+  let av = cli::args();
+  let want_test: bool = false;
+  let want_reduce: bool = false;
+  let want_emit: bool = false;
+  let want_version: bool = false;
+  let emit_path: Slice(u8) = "build/wired_demo.c";
+  let i: u64 = 0;
+  while i < av.len {
+    if str::eq(av[i], "--self-test") { want_test = true; }
+    if str::eq(av[i], "--reduce-demo") { want_reduce = true; }
+    if str::eq(av[i], "--version") { want_version = true; }
+    if str::eq(av[i], "--emit-demo") or str::eq(av[i], "--out") {
+      want_emit = true;
+      if (i + 1) < av.len { emit_path = av[i + 1]; i = i + 1; };
+    };
+    i = i + 1;
+  };
+  if want_test {
+    return handle run_self_test() with {
+      return(v) => v,
+      oom(_) => { io::eprintln("wired_cli: out of memory"); 1 }
+    };
+  };
+  if want_reduce {
+    let ok: bool = handle reduce_demo() with {
+      return(v) => v,
+      oom(_) => false
+    };
+    if ok {
+      io::println("wired_cli: demo reduce result 18");
+      return 0;
+    };
+    io::eprintln("wired_cli: reduce failed");
+    return 1;
+  };
+  if want_emit {
+    let ok: bool = handle emit_demo_to(emit_path) with {
+      return(v) => v,
+      oom(_) => false
+    };
+    if ok {
+      io::print("wrote ");
+      io::println(emit_path);
+      return 0;
+    };
+    io::eprintln("wired_cli: emit failed");
+    return 1;
+  };
+  if want_version {
+    io::println("wired_cli 0.7 (libwired)");
+    return 0;
+  };
+  io::println("usage: wired_cli --self-test | --emit-demo <out.c> | --reduce-demo | --version");
+  return 0;
+};
+
+@root
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    run_main()
+  };
+};

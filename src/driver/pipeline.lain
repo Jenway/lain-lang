@@ -32,6 +32,7 @@ use import("kernel::vm::engine")::{ SliceOutcome };
 use import("kernel::vm::sched")::{ Limits, Sched };
 let c99 = import("backend::c99");
 let x64 = import("backend::x64");
+let graph = import("backend::graph");
 let codec = import("kernel::ir::codec");
 let cli = import("std::cli");
 use cli::{ cli_env };
@@ -65,7 +66,11 @@ let file_sink_flush = func() @{ out_fp } {
 
 let FileSink: Sink = module {
   pub let write = func(s: Slice(u8)) @{ out_fp } -> () {
-    if is_null(out_fp) or (s.len == 0) { return; }
+    if s.len == 0 { return; }
+    if is_null(out_fp) {
+      io::print(s);
+      return;
+    }
     let fb: Mut(FileBuf) = mut_of(file_buf);
     if is_null(deref(fb).buf) {
       let cap: u64 = 262144;
@@ -521,12 +526,14 @@ let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: S
     return ok;
   }
   let cs0: u64 = trace::span_begin();
-  return handle c99::emit_module_for_target(ir, entry, is_wasm) ?{ out: StdoutSink } with {
-    return(v) => { trace::span_end("c99_emit", "compiler", cs0, 0);
-      v },
-    oom(_) => { trace::span_end("c99_emit", "compiler", cs0, 0);
-      diag::emit_msg("c99", "Out of memory during C99 emission");
-      false }
+  return @{ out_fp: null_ref(Mut(u8)) } {
+    handle c99::emit_module_for_target(ir, entry, is_wasm) ?{ out: FileSink } with {
+      return(v) => { trace::span_end("c99_emit", "compiler", cs0, 0);
+        v },
+      oom(_) => { trace::span_end("c99_emit", "compiler", cs0, 0);
+        diag::emit_msg("c99", "Out of memory during C99 emission");
+        false }
+    }
   };
 };
 
@@ -672,70 +679,6 @@ pub {
     return ok;
   };
 
-  let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
-    out.clear();
-    for i in 0..prefix.len { out.push(prefix[i]); };
-    for i in 0..ext.len { out.push(ext[i]); };
-  };
-
-  let emit_lib_with_report = func(text: Slice(u8), out_prefix: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
-    let ir: IrModule = IrModule::new();
-    let sym_pool: Vec(u8) = Vec(u8)::new();
-    let compiled: bool = handle compile_to_ir_ex(text, "", target_os, mut_of(ir), res_out, true, mut_of(sym_pool)) with { return(v) => v, oom(_) => false };
-    if compiled == false {
-      sym_pool.drop();
-      IrModule::deinit(mut_of(ir));
-      return false;
-    }
-    let c_path: Vec(u8) = Vec(u8)::new();
-    let o_path: Vec(u8) = Vec(u8)::new();
-    let a_path: Vec(u8) = Vec(u8)::new();
-    let m_path: Vec(u8) = Vec(u8)::new();
-    let ok: bool = handle {
-      make_ext_path(out_prefix, ".c", mut_of(c_path));
-      make_ext_path(out_prefix, ".o", mut_of(o_path));
-      make_ext_path(out_prefix, ".a", mut_of(a_path));
-      make_ext_path(out_prefix, ".lmeta", mut_of(m_path));
-      true
-    } with { return(v) => v, oom(_) => false };
-    if ok {
-      ok = emit_c99_with_target(ref_of(ir), "", c_path.as_slice(), target_os);
-    }
-    if ok {
-      let cc_cmd: process::Command::Self = process::Command::new(Path::new("clang"))
-        .arg("-O2").arg("-c")
-        .arg_bytes(c_path.as_slice())
-        .arg("-o")
-        .arg_bytes(o_path.as_slice());
-      let rc_cc: u64 = process::run(cc_cmd);
-      if rc_cc != 0 { ok = false; }
-    }
-    if ok {
-      let ar_cmd: process::Command::Self = process::Command::new(Path::new("llvm-ar"))
-        .arg("rcs")
-        .arg_bytes(a_path.as_slice())
-        .arg_bytes(o_path.as_slice());
-      let rc_ar: u64 = process::run(ar_cmd);
-      if rc_ar != 0 {
-        let ar2: process::Command::Self = process::Command::new(Path::new("ar"))
-          .arg("rcs")
-          .arg_bytes(a_path.as_slice())
-          .arg_bytes(o_path.as_slice());
-        if process::run(ar2) != 0 { ok = false; }
-      }
-    }
-    if ok {
-      ok = handle libcache::write_lmeta_file(m_path.as_slice(), a_path.as_slice(), ref_of(ir)) with { return(v) => v, oom(_) => false };
-    }
-    c_path.drop();
-    o_path.drop();
-    a_path.drop();
-    m_path.drop();
-    sym_pool.drop();
-    IrModule::deinit(mut_of(ir));
-    return ok;
-  };
-
   let emit_obj_with_report = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
     let ir: IrModule = IrModule::new();
     let compiled: bool = handle compile_to_ir(text, entry, target_os, mut_of(ir), res_out) with { return(v) => v, oom(_) => false };
@@ -772,68 +715,80 @@ pub {
     IrModule::deinit(mut_of(ir));
     return ok;
   };
+};
 
-  let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
-    out.clear();
-    for i in 0..prefix.len { out.push(prefix[i]); };
-    for i in 0..ext.len { out.push(ext[i]); };
+pub let emit_graph_with_report = func(
+  text: Slice(u8), out_path: Slice(u8), as_sql: bool, target_os: Os, res_out: Mut(RunResult)
+) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+  let effective: Slice(u8) = text;
+  let load_ok: bool = true;
+  if loader::has_import(text) {
+    load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
+  }
+  if load_ok == false {
+    diag::emit_msg("loader", "Failed to load or bundle import");
+    deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
+    return false;
+  }
+  let src: SourceId = SourceId { idx: 0 };
+  let cur: SliceCursor = SliceCursor::new(effective);
+  let raw_arena: ChunkArena = ChunkArena::new();
+  let raw_al: Allocator::Self = ChunkArena::allocator(mut_of(raw_arena));
+  let raw: RawAst() = RawAst()::empty(src, raw_al);
+  let rd_ok: bool = handle read(src, mut_of(cur), raw_al) with {
+    return(r) => { raw = reloc(r); true },
+    oom(_) => { deref(res_out) = RunResult { ok: false, stage: 1, value: 1 }; false },
+    fail(_) => { deref(res_out) = RunResult { ok: false, stage: 1, value: 2 }; false }
   };
-
-  let emit_lib_with_report = func(text: Slice(u8), out_prefix: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
-    let ir: IrModule = IrModule::new();
-    let sym_pool: Vec(u8) = Vec(u8)::new();
-    let compiled: bool = handle compile_to_ir_ex(text, "", target_os, mut_of(ir), res_out, true, mut_of(sym_pool)) with { return(v) => v, oom(_) => false };
-    if compiled == false {
-      sym_pool.drop();
-      IrModule::deinit(mut_of(ir));
+  if rd_ok == false {
+    RawAst()::deinit(mut_of(raw));
+    ChunkArena::drop(mut_of(raw_arena));
+    return false;
+  }
+  let expanded: RawAst() = RawAst()::empty(src, raw_al);
+  let has_macros: bool = has_macro_decls(ref_of(raw), effective);
+  let exp_text: Slice(u8) = effective;
+  if has_macros {
+    if run_expand_stage(mut_of(raw), effective, raw_al, mut_of(expanded), mut_of(exp_text), res_out) == false {
+      ChunkArena::drop(mut_of(raw_arena));
       return false;
     }
-    let c_path: Vec(u8) = Vec(u8)::new();
-    let o_path: Vec(u8) = Vec(u8)::new();
-    let a_path: Vec(u8) = Vec(u8)::new();
-    let m_path: Vec(u8) = Vec(u8)::new();
-    let ok: bool = handle {
-      make_ext_path(out_prefix, ".c", mut_of(c_path));
-      make_ext_path(out_prefix, ".o", mut_of(o_path));
-      make_ext_path(out_prefix, ".a", mut_of(a_path));
-      make_ext_path(out_prefix, ".lmeta", mut_of(m_path));
-      true
-    } with { return(v) => v, oom(_) => false };
-    if ok {
-      ok = emit_c99_with_target(ref_of(ir), "", c_path.as_slice(), target_os);
-    }
-    if ok {
-      let cc_cmd: process::Command::Self = process::Command::new(Path::new("clang"))
-        .arg("-O2").arg("-c")
-        .arg_bytes(c_path.as_slice())
-        .arg("-o")
-        .arg_bytes(o_path.as_slice());
-      let rc_cc: u64 = process::run(cc_cmd);
-      if rc_cc != 0 { ok = false; }
-    }
-    if ok {
-      let ar_cmd: process::Command::Self = process::Command::new(Path::new("llvm-ar"))
-        .arg("rcs")
-        .arg_bytes(a_path.as_slice())
-        .arg_bytes(o_path.as_slice());
-      let rc_ar: u64 = process::run(ar_cmd);
-      if rc_ar != 0 {
-        let ar2: process::Command::Self = process::Command::new(Path::new("ar"))
-          .arg("rcs")
-          .arg_bytes(a_path.as_slice())
-          .arg_bytes(o_path.as_slice());
-        if process::run(ar2) != 0 { ok = false; }
-      }
-    }
-    if ok {
-      ok = handle libcache::write_lmeta_file(m_path.as_slice(), a_path.as_slice(), ref_of(ir)) with { return(v) => v, oom(_) => false };
-    }
-    c_path.drop();
-    o_path.drop();
-    a_path.drop();
-    m_path.drop();
-    sym_pool.drop();
-    IrModule::deinit(mut_of(ir));
-    return ok;
+  }
+  let ast_arena: ChunkArena = ChunkArena::new();
+  let ast_al: Allocator::Self = ChunkArena::allocator(mut_of(ast_arena));
+  let ast: AstModule() = AstModule()::with_alloc(src, ast_al);
+  let parse_in: Mut(RawAst()) = if has_macros { mut_of(expanded) } else { mut_of(raw) };
+  if run_parse_stage(parse_in, exp_text, ast_al, mut_of(ast), res_out) == false {
+    if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+    ChunkArena::drop(mut_of(raw_arena));
+    ChunkArena::drop(mut_of(ast_arena));
+    return false;
+  }
+  if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+  ChunkArena::drop(mut_of(raw_arena));
+  let sema_arena: ChunkArena = ChunkArena::new();
+  let sema_al: Allocator::Self = ChunkArena::allocator(mut_of(sema_arena));
+  let hir: HirModule = HirModule::with_alloc(sema_al);
+  if run_sema_stage(mut_of(ast), exp_text, target_os, sema_al, mut_of(hir), res_out) == false {
+    ChunkArena::drop(mut_of(ast_arena));
+    ChunkArena::drop(mut_of(sema_arena));
+    return false;
+  }
+  ChunkArena::drop(mut_of(ast_arena));
+  let gbuf: Vec(u8) = Vec(u8)::new();
+  if as_sql {
+    graph::emit_graph_sql(ref_of(hir), exp_text, mut_of(gbuf));
+  } else {
+    graph::emit_graph_jsonl(ref_of(hir), exp_text, mut_of(gbuf));
+  }
+  HirModule::deinit(mut_of(hir));
+  ChunkArena::drop(mut_of(sema_arena));
+  let wrote: bool = if out_path.len > 0 {
+    fs::write_bytes(out_path, gbuf.as_slice())
+  } else {
+    io::print(gbuf.as_slice());
+    true
   };
+  gbuf.drop();
+  return wrote;
 };

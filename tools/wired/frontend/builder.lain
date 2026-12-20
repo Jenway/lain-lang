@@ -1,0 +1,1132 @@
+let str = import("std::str");
+let json = import("std::json");
+let mem = import("std::mem");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("wired::store")::{
+  GraphStore, TypeKind, Polarity, PrimOp, NodeKind, RegionKind, CallRef,
+  PortRec, NodeRec, RegionRec,
+  add_region, add_node, add_port, tx_begin, tx_rollback,
+  find_region_by_name, set_region_name, BUF_TAG
+};
+use import("wired::verify")::{
+  ErrCode, wire_checked, tx_commit, region_effects, err_name
+};
+
+let jv = func(addr: u64) -> Ref(json::JsonVal) {
+  return ptr_cast(Ref(json::JsonVal), addr);
+};
+
+let jget = func(obj_addr: u64, key: Slice(u8)) -> u64 {
+  if obj_addr == 0 { return 0; }
+  let obj: Ref(json::JsonVal) = jv(obj_addr);
+  let cur: u64 = obj.child;
+  while cur != 0 {
+    let c: Ref(json::JsonVal) = jv(cur);
+    if str::eq(c.key, key) { return cur; }
+    cur = c.next;
+  };
+  return 0;
+};
+
+let field_str = func(obj_addr: u64, key: Slice(u8)) -> Slice(u8) {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return ""; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 4 { return v.str_val; }
+  return "";
+};
+
+let field_i64 = func(obj_addr: u64, key: Slice(u8), def: i64) -> i64 {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return def; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 3 { return v.num; }
+  return def;
+};
+
+let field_bool = func(obj_addr: u64, key: Slice(u8), def: bool) -> bool {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return def; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 1 { return true; }
+  if v.kind == 2 { return false; }
+  return def;
+};
+
+let append_u64 = func(out: Mut(Vec(u8)), v: u64) {
+  if v == 0 {
+    out.push('0');
+    return;
+  };
+  let n: u64 = v;
+  let digits: Array(u8, 32) = [0; 32];
+  let d: u64 = 0;
+  while n > 0 {
+    digits[d] = (48 + (n % 10)) as u8;
+    n = n / 10;
+    d = d + 1;
+  };
+  while d > 0 {
+    d = d - 1;
+    out.push(digits[d]);
+  };
+};
+
+let append_escaped = func(out: Mut(Vec(u8)), s: Slice(u8)) {
+  out.push(34);
+  let i: u64 = 0;
+  while i < s.len {
+    let ch: u8 = s[i];
+    if ch == 34 {
+      out.push(92); out.push(34);
+    } else if ch == 92 {
+      out.push(92); out.push(92);
+    } else if ch == 10 {
+      out.push(92); out.push(110);
+    } else if ch == 13 {
+      out.push(92); out.push(114);
+    } else if ch == 9 {
+      out.push(92); out.push(116);
+    } else if ch < 32 {
+      out.push(32);
+    } else {
+      out.push(ch);
+    };
+    i = i + 1;
+  };
+  out.push(34);
+};
+
+let parse_u64_slice = func(s: Slice(u8)) -> (bool, u64) {
+  if s.len == 0 { return (false, 0); }
+  let val: u64 = 0;
+  let i: u64 = 0;
+  while i < s.len {
+    let ch: u8 = s[i];
+    if (ch < '0') or (ch > '9') { return (false, 0); }
+    val = val * 10 + ((ch - '0') as u64);
+    i = i + 1;
+  };
+  return (true, val);
+};
+
+let parse_type = func(s: Slice(u8)) -> (bool, TypeKind) {
+  if str::eq(s, "i64") { return (true, TypeKind::I64); }
+  if str::eq(s, "bool") { return (true, TypeKind::Bool); }
+  if str::eq(s, "void") { return (true, TypeKind::Void); }
+  if str::eq(s, "linear") { return (true, TypeKind::LinearState(0)); }
+  if str::eq(s, "linear:buf") { return (true, TypeKind::LinearState(BUF_TAG)); }
+  if (s.len > 7) and str::eq(make_slice(Slice(u8), s.ptr, 7), "linear:") {
+    let tail: Slice(u8) = make_slice(Slice(u8), ptr_offset(s.ptr, 7), s.len - 7);
+    let (ok_n, tag) = parse_u64_slice(tail);
+    if ok_n { return (true, TypeKind::LinearState(tag)); }
+  };
+  return (false, TypeKind::Void);
+};
+
+let is_pure_ty = func(t: TypeKind) -> bool {
+  return match t {
+    TypeKind::I64 => true,
+    TypeKind::Bool => true,
+    _ => false,
+  };
+};
+
+let parse_prim = func(s: Slice(u8)) -> (bool, PrimOp, u64, TypeKind) {
+  if str::eq(s, "add") { return (true, PrimOp::Add, 2, TypeKind::I64); }
+  if str::eq(s, "sub") { return (true, PrimOp::Sub, 2, TypeKind::I64); }
+  if str::eq(s, "mul") { return (true, PrimOp::Mul, 2, TypeKind::I64); }
+  if str::eq(s, "div") { return (true, PrimOp::Div, 2, TypeKind::I64); }
+  if str::eq(s, "mod") { return (true, PrimOp::Mod, 2, TypeKind::I64); }
+  if str::eq(s, "bit_and") { return (true, PrimOp::BitAnd, 2, TypeKind::I64); }
+  if str::eq(s, "bit_or") { return (true, PrimOp::BitOr, 2, TypeKind::I64); }
+  if str::eq(s, "bit_xor") { return (true, PrimOp::BitXor, 2, TypeKind::I64); }
+  if str::eq(s, "shl") { return (true, PrimOp::Shl, 2, TypeKind::I64); }
+  if str::eq(s, "shr") { return (true, PrimOp::Shr, 2, TypeKind::I64); }
+  if str::eq(s, "eq") { return (true, PrimOp::Eq, 2, TypeKind::Bool); }
+  if str::eq(s, "ne") { return (true, PrimOp::Ne, 2, TypeKind::Bool); }
+  if str::eq(s, "le") { return (true, PrimOp::Le, 2, TypeKind::Bool); }
+  if str::eq(s, "ge") { return (true, PrimOp::Ge, 2, TypeKind::Bool); }
+  if str::eq(s, "lt") { return (true, PrimOp::Lt, 2, TypeKind::Bool); }
+  if str::eq(s, "print_i64") { return (true, PrimOp::PrintI64, 1, TypeKind::I64); }
+  return (false, PrimOp::Add, 0, TypeKind::Void);
+};
+
+let PortAlias = struct {
+  node_s: u64,
+  node_l: u64,
+  port_s: u64,
+  port_l: u64,
+  pid: u64,
+  pol: Polarity,
+  ty: TypeKind
+};
+
+let BuildCtx = struct {
+  str_buf: Vec(u8),
+  err_code: Slice(u8),
+  err_node: Slice(u8),
+  err_from: Slice(u8),
+  err_to: Slice(u8),
+  auto_dups: u64,
+  auto_drops: u64,
+  failed: bool
+};
+
+let bctx_intern = func(bc: Mut(BuildCtx), s: Slice(u8)) !{ OomErr } -> (u64, u64) {
+  let st: u64 = bc.str_buf.len();
+  bc.str_buf.extend_slice(s);
+  return (st, s.len);
+};
+
+let bctx_slice = func(bc: Ref(BuildCtx), s: u64, l: u64) -> Slice(u8) {
+  if l == 0 { return ""; }
+  return make_slice(Slice(u8), ptr_offset(bc.str_buf.as_slice().ptr, s), l);
+};
+
+let fail_build = func(bc: Mut(BuildCtx), code: Slice(u8), node: Slice(u8), from_s: Slice(u8), to_s: Slice(u8)) {
+  if bc.failed == false {
+    bc.failed = true;
+    bc.err_code = code;
+    bc.err_node = node;
+    bc.err_from = from_s;
+    bc.err_to = to_s;
+  };
+};
+
+let make_bool_const = func(m: Mut(GraphStore), r: u64, v: bool) -> u64 {
+  let c0: u64 = add_node(m, r, NodeKind::ConstI64(0), 0, 0);
+  let p0: u64 = add_port(m, c0, Polarity::Out, TypeKind::I64);
+  let c1: u64 = add_node(m, r, NodeKind::ConstI64(if v { 0 } else { 1 }), 0, 0);
+  let p1: u64 = add_port(m, c1, Polarity::Out, TypeKind::I64);
+  let eq_n: u64 = add_node(m, r, NodeKind::Prim(PrimOp::Eq), 0, 0);
+  let el: u64 = add_port(m, eq_n, Polarity::In, TypeKind::I64);
+  let er: u64 = add_port(m, eq_n, Polarity::In, TypeKind::I64);
+  let eo: u64 = add_port(m, eq_n, Polarity::Out, TypeKind::Bool);
+  let _w0: ErrCode = wire_checked(m, r, p0, el);
+  let _w1: ErrCode = wire_checked(m, r, p1, er);
+  return eo;
+};
+
+let register_extern_stubs = func(
+  m: Mut(GraphStore), bc: Mut(BuildCtx), root_addr: u64
+) !{ OomErr } -> bool {
+  let ext_addr: u64 = jget(root_addr, "extern_regions");
+  if ext_addr == 0 { return true; };
+  let ev: Ref(json::JsonVal) = jv(ext_addr);
+  if ev.kind != 5 {
+    fail_build(bc, "ERR_BAD_EXTERN_REGIONS", "", "", "");
+    return false;
+  };
+  let cur: u64 = ev.child;
+  while cur != 0 {
+    let it: Ref(json::JsonVal) = jv(cur);
+    if it.kind == 6 {
+      let ename: Slice(u8) = field_str(cur, "name");
+      if ename.len > 0 {
+        let existing: i64 = find_region_by_name(ref_of(deref(m)), ename);
+        if (existing < 0) or ((existing as u64) >= m.regions.len()) {
+          let es_in_s: Vec(u64) = Vec(u64)::new();
+          let es_in_l: Vec(u64) = Vec(u64)::new();
+          let es_in_t: Vec(TypeKind) = Vec(TypeKind)::new();
+          let es_out_s: Vec(u64) = Vec(u64)::new();
+          let es_out_l: Vec(u64) = Vec(u64)::new();
+          let es_out_t: Vec(TypeKind) = Vec(TypeKind)::new();
+          let ok_i: bool = parse_port_spec_list(jget(cur, "inputs"), bc, mut_of(es_in_s), mut_of(es_in_l), mut_of(es_in_t), ename)!;
+          let ok_o: bool = ok_i and parse_port_spec_list(jget(cur, "outputs"), bc, mut_of(es_out_s), mut_of(es_out_l), mut_of(es_out_t), ename)!;
+          if ok_o {
+            let erid: u64 = add_region(m, 0, RegionKind::Root);
+            set_region_name(m, erid, ename);
+            let rm_s: Mut(RegionRec) = m.regions.get_mut(erid);
+            rm_s.committed = true;
+            let e_en: u64 = add_node(m, erid, NodeKind::RegionEntry, 0, 0);
+            let e_ex: u64 = add_node(m, erid, NodeKind::RegionExit, 0, 0);
+            let k: u64 = 0;
+            while k < es_in_t.len() {
+              let _p: u64 = add_port(m, e_en, Polarity::Out, es_in_t.get(k));
+              k = k + 1;
+            };
+            let k2: u64 = 0;
+            while k2 < es_out_t.len() {
+              let _p2: u64 = add_port(m, e_ex, Polarity::In, es_out_t.get(k2));
+              k2 = k2 + 1;
+            };
+          };
+          es_in_s.drop(); es_in_l.drop(); es_in_t.drop();
+          es_out_s.drop(); es_out_l.drop(); es_out_t.drop();
+          if ok_o == false { return false; };
+        };
+      };
+    };
+    cur = it.next;
+  };
+  return true;
+};
+
+let alias_push = func(
+  bc: Mut(BuildCtx), aliases: Mut(Vec(PortAlias)),
+  node_nm: Slice(u8), port_nm: Slice(u8), pid: u64, pol: Polarity, ty: TypeKind
+) !{ OomErr } {
+  let (ns, nl) = bctx_intern(bc, node_nm)!;
+  let (ps, pl) = bctx_intern(bc, port_nm)!;
+  aliases.push(PortAlias {
+    node_s: ns, node_l: nl, port_s: ps, port_l: pl, pid: pid, pol: pol, ty: ty
+  })!;
+};
+
+let push_indexed_alias = func(
+  bc: Mut(BuildCtx), aliases: Mut(Vec(PortAlias)),
+  node_nm: Slice(u8), prefix: Slice(u8), idx: u64, pid: u64, pol: Polarity, ty: TypeKind
+) !{ OomErr } {
+  let nm: Vec(u8) = Vec(u8)::new();
+  nm.extend_slice(prefix);
+  append_u64(mut_of(nm), idx);
+  alias_push(bc, aliases, node_nm, nm.as_slice(), pid, pol, ty)!;
+  nm.drop();
+};
+
+let alias_find = func(
+  bc: Ref(BuildCtx), aliases: Ref(Vec(PortAlias)), ref_str: Slice(u8), want_pol: Polarity
+) -> (bool, u64, TypeKind) {
+  let dot: u64 = 0;
+  let found_dot: bool = false;
+  while dot < ref_str.len {
+    if ref_str[dot] == '.' {
+      found_dot = true;
+      break;
+    };
+    dot = dot + 1;
+  };
+  if found_dot == false { return (false, 0, TypeKind::Void); }
+  let npart: Slice(u8) = make_slice(Slice(u8), ref_str.ptr, dot);
+  let ppart: Slice(u8) = make_slice(Slice(u8), ptr_offset(ref_str.ptr, dot + 1), ref_str.len - dot - 1);
+  let i: u64 = 0;
+  while i < aliases.len() {
+    let a: Ref(PortAlias) = aliases.get_ref(i);
+    if (a.pol == want_pol)
+      and str::eq(bctx_slice(bc, a.node_s, a.node_l), npart)
+      and str::eq(bctx_slice(bc, a.port_s, a.port_l), ppart) {
+      return (true, a.pid, a.ty);
+    };
+    i = i + 1;
+  };
+  return (false, 0, TypeKind::Void);
+};
+
+let parse_port_spec_list = func(
+  arr_addr: u64, bc: Mut(BuildCtx),
+  names_s: Mut(Vec(u64)), names_l: Mut(Vec(u64)), tys: Mut(Vec(TypeKind)),
+  ctx_node: Slice(u8)
+) !{ OomErr } -> bool {
+  if arr_addr == 0 { return true; }
+  let arr: Ref(json::JsonVal) = jv(arr_addr);
+  if arr.kind != 5 {
+    fail_build(bc, "ERR_BAD_SPEC", ctx_node, "", "");
+    return false;
+  };
+  let cur: u64 = arr.child;
+  let idx: u64 = 0;
+  while cur != 0 {
+    let item: Ref(json::JsonVal) = jv(cur);
+    let nm: Slice(u8) = "";
+    let ty_s: Slice(u8) = "";
+    if item.kind == 4 {
+      ty_s = item.str_val;
+    } else if item.kind == 6 {
+      nm = field_str(cur, "name");
+      ty_s = field_str(cur, "ty");
+    } else {
+      fail_build(bc, "ERR_BAD_TYPE", ctx_node, "", "");
+      return false;
+    };
+    let (ok_t, tk) = parse_type(ty_s);
+    if ok_t == false {
+      fail_build(bc, "ERR_BAD_TYPE", ctx_node, ty_s, "");
+      return false;
+    };
+    let (ns, nl) = bctx_intern(bc, nm)!;
+    names_s.push(ns)!;
+    names_l.push(nl)!;
+    tys.push(tk)!;
+    idx = idx + 1;
+    cur = item.next;
+  };
+  return true;
+};
+
+let build_region_into = func(
+  m: Mut(GraphStore), bc: Mut(BuildCtx), rid: u64, obj_addr: u64,
+  entry_id: u64, exit_id: u64,
+  en_s: Ref(Vec(u64)), en_l: Ref(Vec(u64)), en_t: Ref(Vec(TypeKind)),
+  ex_s: Ref(Vec(u64)), ex_l: Ref(Vec(u64)), ex_t: Ref(Vec(TypeKind)),
+  auto_dup_drop: bool, is_theta_body: bool
+) !{ OomErr } -> bool {
+  let aliases: Vec(PortAlias) = Vec(PortAlias)::new();
+  let reg_out_pids: Vec(u64) = Vec(u64)::new();
+  let reg_out_tys: Vec(TypeKind) = Vec(TypeKind)::new();
+
+  // Register entry Out ports
+  let ei: u64 = 0;
+  while ei < en_t.len() {
+    let ep: u64 = add_port(m, entry_id, Polarity::Out, en_t.get(ei));
+    reg_out_pids.push(ep)!;
+    reg_out_tys.push(en_t.get(ei))!;
+    push_indexed_alias(bc, mut_of(aliases), "entry", "out", ei, ep, Polarity::Out, en_t.get(ei))!;
+    let nm_sl: Slice(u8) = bctx_slice(ref_of(deref(bc)), en_s.get(ei), en_l.get(ei));
+    if nm_sl.len > 0 {
+      alias_push(bc, mut_of(aliases), "entry", nm_sl, ep, Polarity::Out, en_t.get(ei))!;
+    };
+    ei = ei + 1;
+  };
+
+  // Register exit In ports (theta body exit has leading bool `cond`)
+  let ex_off: u64 = 0;
+  if is_theta_body {
+    let cp: u64 = add_port(m, exit_id, Polarity::In, TypeKind::Bool);
+    alias_push(bc, mut_of(aliases), "exit", "cond", cp, Polarity::In, TypeKind::Bool)!;
+    alias_push(bc, mut_of(aliases), "exit", "in0", cp, Polarity::In, TypeKind::Bool)!;
+    ex_off = 1;
+  };
+  let xi: u64 = 0;
+  while xi < ex_t.len() {
+    let xp: u64 = add_port(m, exit_id, Polarity::In, ex_t.get(xi));
+    push_indexed_alias(bc, mut_of(aliases), "exit", "in", xi + ex_off, xp, Polarity::In, ex_t.get(xi))!;
+    let xnm: Slice(u8) = bctx_slice(ref_of(deref(bc)), ex_s.get(xi), ex_l.get(xi));
+    if xnm.len > 0 {
+      alias_push(bc, mut_of(aliases), "exit", xnm, xp, Polarity::In, ex_t.get(xi))!;
+    };
+    xi = xi + 1;
+  };
+
+  // Build nodes
+  let nodes_addr: u64 = jget(obj_addr, "nodes");
+  if nodes_addr != 0 {
+    let narr: Ref(json::JsonVal) = jv(nodes_addr);
+    if narr.kind != 5 {
+      fail_build(bc, "ERR_BAD_SPEC", "nodes", "", "");
+      aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+      return false;
+    };
+    let ncur: u64 = narr.child;
+    while ncur != 0 {
+      let nid_nm: Slice(u8) = field_str(ncur, "id");
+      let kind_s: Slice(u8) = field_str(ncur, "kind");
+      if nid_nm.len == 0 {
+        fail_build(bc, "ERR_MISSING_NODE_ID", kind_s, "", "");
+        aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+        return false;
+      };
+      if str::eq(kind_s, "const_i64") {
+        let v: i64 = field_i64(ncur, "value", 0);
+        let nd: u64 = add_node(m, rid, NodeKind::ConstI64(v as u64), 0, 0);
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::I64);
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out", po, Polarity::Out, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::I64)!;
+      } else if str::eq(kind_s, "prim") {
+        let ps: Slice(u8) = field_str(ncur, "prim");
+        let (ok_p, pop, arity, out_ty) = parse_prim(ps);
+        if ok_p == false {
+          fail_build(bc, "ERR_BAD_PRIM", nid_nm, ps, "");
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let use_lin: bool = str::eq(ps, "print_i64") and field_bool(ncur, "linear", true);
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(pop), 0, 0);
+        if str::eq(ps, "print_i64") {
+          let pval: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+          alias_push(bc, mut_of(aliases), nid_nm, "val", pval, Polarity::In, TypeKind::I64)!;
+          alias_push(bc, mut_of(aliases), nid_nm, "in0", pval, Polarity::In, TypeKind::I64)!;
+          if use_lin {
+            let pti: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(0));
+            let pto: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(0));
+            alias_push(bc, mut_of(aliases), nid_nm, "tok_in", pti, Polarity::In, TypeKind::LinearState(0))!;
+            alias_push(bc, mut_of(aliases), nid_nm, "in1", pti, Polarity::In, TypeKind::LinearState(0))!;
+            alias_push(bc, mut_of(aliases), nid_nm, "tok_out", pto, Polarity::Out, TypeKind::LinearState(0))!;
+            alias_push(bc, mut_of(aliases), nid_nm, "out0", pto, Polarity::Out, TypeKind::LinearState(0))!;
+            reg_out_pids.push(pto)!; reg_out_tys.push(TypeKind::LinearState(0))!;
+          } else {
+            let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::I64);
+            reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::I64)!;
+            alias_push(bc, mut_of(aliases), nid_nm, "out", po, Polarity::Out, TypeKind::I64)!;
+            alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::I64)!;
+          };
+        } else {
+          let pl: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+          let pr: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+          let po: u64 = add_port(m, nd, Polarity::Out, out_ty);
+          alias_push(bc, mut_of(aliases), nid_nm, "lhs", pl, Polarity::In, TypeKind::I64)!;
+          alias_push(bc, mut_of(aliases), nid_nm, "in0", pl, Polarity::In, TypeKind::I64)!;
+          alias_push(bc, mut_of(aliases), nid_nm, "rhs", pr, Polarity::In, TypeKind::I64)!;
+          alias_push(bc, mut_of(aliases), nid_nm, "in1", pr, Polarity::In, TypeKind::I64)!;
+          reg_out_pids.push(po)!; reg_out_tys.push(out_ty)!;
+          alias_push(bc, mut_of(aliases), nid_nm, "out", po, Polarity::Out, out_ty)!;
+          alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, out_ty)!;
+          let _ = arity;
+        };
+      } else if str::eq(kind_s, "dup") {
+        let ty_s: Slice(u8) = field_str(ncur, "ty");
+        let (ok_t, tk) = parse_type(if ty_s.len == 0 { "i64" } else { ty_s });
+        if ok_t == false {
+          fail_build(bc, "ERR_BAD_TYPE", nid_nm, ty_s, "");
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let nouts_i: i64 = field_i64(ncur, "outs", 2);
+        let nouts: u64 = if nouts_i > 0 { nouts_i as u64 } else { 2 };
+        let nd: u64 = add_node(m, rid, NodeKind::Dup, 0, 0);
+        let pi: u64 = add_port(m, nd, Polarity::In, tk);
+        alias_push(bc, mut_of(aliases), nid_nm, "in", pi, Polarity::In, tk)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pi, Polarity::In, tk)!;
+        let oi: u64 = 0;
+        while oi < nouts {
+          let po: u64 = add_port(m, nd, Polarity::Out, tk);
+          reg_out_pids.push(po)!; reg_out_tys.push(tk)!;
+          push_indexed_alias(bc, mut_of(aliases), nid_nm, "out", oi, po, Polarity::Out, tk)!;
+          oi = oi + 1;
+        };
+      } else if str::eq(kind_s, "drop") {
+        let ty_s: Slice(u8) = field_str(ncur, "ty");
+        let (ok_t, tk) = parse_type(if ty_s.len == 0 { "i64" } else { ty_s });
+        if ok_t == false {
+          fail_build(bc, "ERR_BAD_TYPE", nid_nm, ty_s, "");
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let nd: u64 = add_node(m, rid, NodeKind::Drop, 0, 0);
+        let pi: u64 = add_port(m, nd, Polarity::In, tk);
+        alias_push(bc, mut_of(aliases), nid_nm, "in", pi, Polarity::In, tk)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pi, Polarity::In, tk)!;
+      } else if str::eq(kind_s, "perform") {
+        let bit: u64 = field_i64(ncur, "eff_bit", 0) as u64;
+        let nd: u64 = add_node(m, rid, NodeKind::Perform(bit), 0, 0);
+        let pi: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(bit));
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(bit));
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_in", pi, Polarity::In, TypeKind::LinearState(bit))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pi, Polarity::In, TypeKind::LinearState(bit))!;
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::LinearState(bit))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_out", po, Polarity::Out, TypeKind::LinearState(bit))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::LinearState(bit))!;
+      } else if str::eq(kind_s, "put_byte") {
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::PutByte), 0, 0);
+        let pt: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(0));
+        let pv: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(0));
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_in", pt, Polarity::In, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pt, Polarity::In, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "val", pv, Polarity::In, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in1", pv, Polarity::In, TypeKind::I64)!;
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_out", po, Polarity::Out, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::LinearState(0))!;
+      } else if str::eq(kind_s, "get_byte") {
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::GetByte), 0, 0);
+        let pt: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(0));
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(0));
+        let pv: u64 = add_port(m, nd, Polarity::Out, TypeKind::I64);
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_in", pt, Polarity::In, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pt, Polarity::In, TypeKind::LinearState(0))!;
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_out", po, Polarity::Out, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::LinearState(0))!;
+        reg_out_pids.push(pv)!; reg_out_tys.push(TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "val", pv, Polarity::Out, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out1", pv, Polarity::Out, TypeKind::I64)!;
+      } else if str::eq(kind_s, "put_str") {
+        let text: Slice(u8) = field_str(ncur, "text");
+        if text.len == 0 {
+          fail_build(bc, "ERR_EMPTY_PUT_STR", nid_nm, "", "");
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let first_in: u64 = 0;
+        let prev_out: u64 = 0;
+        let si: u64 = 0;
+        while si < text.len {
+          let ch: u64 = text[si] as u64;
+          let cn: u64 = add_node(m, rid, NodeKind::ConstI64(ch), 0, 0);
+          let cp: u64 = add_port(m, cn, Polarity::Out, TypeKind::I64);
+          let pn: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::PutByte), 0, 0);
+          let pt: u64 = add_port(m, pn, Polarity::In, TypeKind::LinearState(0));
+          let pv: u64 = add_port(m, pn, Polarity::In, TypeKind::I64);
+          let po: u64 = add_port(m, pn, Polarity::Out, TypeKind::LinearState(0));
+          let _wc: ErrCode = wire_checked(m, rid, cp, pv);
+          if si == 0 {
+            first_in = pt;
+          } else {
+            let _wl: ErrCode = wire_checked(m, rid, prev_out, pt);
+          };
+          prev_out = po;
+          si = si + 1;
+        };
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_in", first_in, Polarity::In, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", first_in, Polarity::In, TypeKind::LinearState(0))!;
+        reg_out_pids.push(prev_out)!; reg_out_tys.push(TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "tok_out", prev_out, Polarity::Out, TypeKind::LinearState(0))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", prev_out, Polarity::Out, TypeKind::LinearState(0))!;
+      } else if str::eq(kind_s, "bool_and") {
+        let then_r: u64 = add_region(m, rid, RegionKind::GammaThen);
+        let else_r: u64 = add_region(m, rid, RegionKind::GammaElse);
+        let nd: u64 = add_node(m, rid, NodeKind::Gamma, then_r, else_r);
+        let pl: u64 = add_port(m, nd, Polarity::In, TypeKind::Bool);
+        let pr: u64 = add_port(m, nd, Polarity::In, TypeKind::Bool);
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::Bool);
+        let t_en: u64 = add_node(m, then_r, NodeKind::RegionEntry, 0, 0);
+        let t_in: u64 = add_port(m, t_en, Polarity::Out, TypeKind::Bool);
+        let t_ex: u64 = add_node(m, then_r, NodeKind::RegionExit, 0, 0);
+        let t_out: u64 = add_port(m, t_ex, Polarity::In, TypeKind::Bool);
+        let _wt: ErrCode = wire_checked(m, then_r, t_in, t_out);
+        let e_en: u64 = add_node(m, else_r, NodeKind::RegionEntry, 0, 0);
+        let e_in: u64 = add_port(m, e_en, Polarity::Out, TypeKind::Bool);
+        let e_dr: u64 = add_node(m, else_r, NodeKind::Drop, 0, 0);
+        let e_dp: u64 = add_port(m, e_dr, Polarity::In, TypeKind::Bool);
+        let _wd: ErrCode = wire_checked(m, else_r, e_in, e_dp);
+        let e_f: u64 = make_bool_const(m, else_r, false);
+        let e_ex: u64 = add_node(m, else_r, NodeKind::RegionExit, 0, 0);
+        let e_out: u64 = add_port(m, e_ex, Polarity::In, TypeKind::Bool);
+        let _we: ErrCode = wire_checked(m, else_r, e_f, e_out);
+        alias_push(bc, mut_of(aliases), nid_nm, "lhs", pl, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pl, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "rhs", pr, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in1", pr, Polarity::In, TypeKind::Bool)!;
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out", po, Polarity::Out, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::Bool)!;
+      } else if str::eq(kind_s, "bool_or") {
+        let then_r: u64 = add_region(m, rid, RegionKind::GammaThen);
+        let else_r: u64 = add_region(m, rid, RegionKind::GammaElse);
+        let nd: u64 = add_node(m, rid, NodeKind::Gamma, then_r, else_r);
+        let pl: u64 = add_port(m, nd, Polarity::In, TypeKind::Bool);
+        let pr: u64 = add_port(m, nd, Polarity::In, TypeKind::Bool);
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::Bool);
+        let t_en: u64 = add_node(m, then_r, NodeKind::RegionEntry, 0, 0);
+        let t_in: u64 = add_port(m, t_en, Polarity::Out, TypeKind::Bool);
+        let t_dr: u64 = add_node(m, then_r, NodeKind::Drop, 0, 0);
+        let t_dp: u64 = add_port(m, t_dr, Polarity::In, TypeKind::Bool);
+        let _wd: ErrCode = wire_checked(m, then_r, t_in, t_dp);
+        let t_t: u64 = make_bool_const(m, then_r, true);
+        let t_ex: u64 = add_node(m, then_r, NodeKind::RegionExit, 0, 0);
+        let t_out: u64 = add_port(m, t_ex, Polarity::In, TypeKind::Bool);
+        let _wt: ErrCode = wire_checked(m, then_r, t_t, t_out);
+        let e_en: u64 = add_node(m, else_r, NodeKind::RegionEntry, 0, 0);
+        let e_in: u64 = add_port(m, e_en, Polarity::Out, TypeKind::Bool);
+        let e_ex: u64 = add_node(m, else_r, NodeKind::RegionExit, 0, 0);
+        let e_out: u64 = add_port(m, e_ex, Polarity::In, TypeKind::Bool);
+        let _we: ErrCode = wire_checked(m, else_r, e_in, e_out);
+        alias_push(bc, mut_of(aliases), nid_nm, "lhs", pl, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pl, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "rhs", pr, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in1", pr, Polarity::In, TypeKind::Bool)!;
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out", po, Polarity::Out, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::Bool)!;
+      } else if str::eq(kind_s, "bool_not") {
+        let then_r: u64 = add_region(m, rid, RegionKind::GammaThen);
+        let else_r: u64 = add_region(m, rid, RegionKind::GammaElse);
+        let nd: u64 = add_node(m, rid, NodeKind::Gamma, then_r, else_r);
+        let pv: u64 = add_port(m, nd, Polarity::In, TypeKind::Bool);
+        let po: u64 = add_port(m, nd, Polarity::Out, TypeKind::Bool);
+        let _t_en: u64 = add_node(m, then_r, NodeKind::RegionEntry, 0, 0);
+        let t_f: u64 = make_bool_const(m, then_r, false);
+        let t_ex: u64 = add_node(m, then_r, NodeKind::RegionExit, 0, 0);
+        let t_out: u64 = add_port(m, t_ex, Polarity::In, TypeKind::Bool);
+        let _wt: ErrCode = wire_checked(m, then_r, t_f, t_out);
+        let _e_en: u64 = add_node(m, else_r, NodeKind::RegionEntry, 0, 0);
+        let e_t: u64 = make_bool_const(m, else_r, true);
+        let e_ex: u64 = add_node(m, else_r, NodeKind::RegionExit, 0, 0);
+        let e_out: u64 = add_port(m, e_ex, Polarity::In, TypeKind::Bool);
+        let _we: ErrCode = wire_checked(m, else_r, e_t, e_out);
+        alias_push(bc, mut_of(aliases), nid_nm, "val", pv, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pv, Polarity::In, TypeKind::Bool)!;
+        reg_out_pids.push(po)!; reg_out_tys.push(TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out", po, Polarity::Out, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", po, Polarity::Out, TypeKind::Bool)!;
+      } else if str::eq(kind_s, "buf_alloc") {
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::BufAlloc), 0, 0);
+        let psz: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+        let pb: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(BUF_TAG));
+        alias_push(bc, mut_of(aliases), nid_nm, "size", psz, Polarity::In, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", psz, Polarity::In, TypeKind::I64)!;
+        reg_out_pids.push(pb)!; reg_out_tys.push(TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "buf", pb, Polarity::Out, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", pb, Polarity::Out, TypeKind::LinearState(BUF_TAG))!;
+      } else if str::eq(kind_s, "buf_load") {
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::BufLoad), 0, 0);
+        let pbi: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(BUF_TAG));
+        let pidx: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+        let pbo: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(BUF_TAG));
+        let pv: u64 = add_port(m, nd, Polarity::Out, TypeKind::I64);
+        alias_push(bc, mut_of(aliases), nid_nm, "buf_in", pbi, Polarity::In, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pbi, Polarity::In, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "idx", pidx, Polarity::In, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in1", pidx, Polarity::In, TypeKind::I64)!;
+        reg_out_pids.push(pbo)!; reg_out_tys.push(TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "buf_out", pbo, Polarity::Out, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", pbo, Polarity::Out, TypeKind::LinearState(BUF_TAG))!;
+        reg_out_pids.push(pv)!; reg_out_tys.push(TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "val", pv, Polarity::Out, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out1", pv, Polarity::Out, TypeKind::I64)!;
+      } else if str::eq(kind_s, "buf_store") {
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::BufStore), 0, 0);
+        let pbi: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(BUF_TAG));
+        let pidx: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+        let pv: u64 = add_port(m, nd, Polarity::In, TypeKind::I64);
+        let pbo: u64 = add_port(m, nd, Polarity::Out, TypeKind::LinearState(BUF_TAG));
+        alias_push(bc, mut_of(aliases), nid_nm, "buf_in", pbi, Polarity::In, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pbi, Polarity::In, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "idx", pidx, Polarity::In, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in1", pidx, Polarity::In, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "val", pv, Polarity::In, TypeKind::I64)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in2", pv, Polarity::In, TypeKind::I64)!;
+        reg_out_pids.push(pbo)!; reg_out_tys.push(TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "buf_out", pbo, Polarity::Out, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "out0", pbo, Polarity::Out, TypeKind::LinearState(BUF_TAG))!;
+      } else if str::eq(kind_s, "buf_free") {
+        let nd: u64 = add_node(m, rid, NodeKind::Prim(PrimOp::BufFree), 0, 0);
+        let pbi: u64 = add_port(m, nd, Polarity::In, TypeKind::LinearState(BUF_TAG));
+        alias_push(bc, mut_of(aliases), nid_nm, "buf", pbi, Polarity::In, TypeKind::LinearState(BUF_TAG))!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pbi, Polarity::In, TypeKind::LinearState(BUF_TAG))!;
+      } else if str::eq(kind_s, "call_region") {
+        let tgt_name: Slice(u8) = field_str(ncur, "target");
+        let tgt_rid: u64 = 1000000000;
+        if tgt_name.len > 0 {
+          let found_r: i64 = find_region_by_name(ref_of(deref(m)), tgt_name);
+          if (found_r >= 0) and ((found_r as u64) < m.regions.len()) { tgt_rid = found_r as u64; };
+        } else {
+          let tid_i: i64 = field_i64(ncur, "target", -1);
+          if (tid_i >= 0) and ((tid_i as u64) < m.regions.len()) { tgt_rid = tid_i as u64; };
+        };
+        if tgt_rid >= m.regions.len() {
+          fail_build(bc, "ERR_BAD_REGION", nid_nm, tgt_name, "");
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let mask_addr: u64 = jget(ncur, "mask");
+        let mask: u64 = if mask_addr != 0 { field_i64(ncur, "mask", 0) as u64 } else { 18446744073709551615 };
+        let nd: u64 = add_node(m, rid, NodeKind::CallRegion(CallRef { target: tgt_rid, mask: mask }), 0, 0);
+        let t_en: u64 = 1000000000;
+        let t_ex: u64 = 1000000000;
+        let ti: u64 = 0;
+        while ti < m.nodes.len() {
+          let tnd: NodeRec = m.nodes.get(ti);
+          if tnd.region == tgt_rid {
+            match tnd.kind {
+              NodeKind::RegionEntry => { t_en = ti; },
+              NodeKind::RegionExit => { t_ex = ti; },
+              _ => {},
+            };
+          };
+          ti = ti + 1;
+        };
+        if t_en < m.nodes.len() {
+          let enr: NodeRec = m.nodes.get(t_en);
+          let ki: u64 = 0;
+          while ki < enr.port_len {
+            let pr: PortRec = m.ports.get(enr.port_start + ki);
+            if pr.polarity == Polarity::Out {
+              let cp: u64 = add_port(m, nd, Polarity::In, pr.ty);
+              push_indexed_alias(bc, mut_of(aliases), nid_nm, "in", ki, cp, Polarity::In, pr.ty)!;
+            };
+            ki = ki + 1;
+          };
+        };
+        if t_ex < m.nodes.len() {
+          let exr: NodeRec = m.nodes.get(t_ex);
+          let ko: u64 = 0;
+          while ko < exr.port_len {
+            let pr2: PortRec = m.ports.get(exr.port_start + ko);
+            if pr2.polarity == Polarity::In {
+              let cp2: u64 = add_port(m, nd, Polarity::Out, pr2.ty);
+              reg_out_pids.push(cp2)!; reg_out_tys.push(pr2.ty)!;
+              push_indexed_alias(bc, mut_of(aliases), nid_nm, "out", ko, cp2, Polarity::Out, pr2.ty)!;
+            };
+            ko = ko + 1;
+          };
+        };
+      } else if str::eq(kind_s, "theta") {
+        let st_s: Vec(u64) = Vec(u64)::new();
+        let st_l: Vec(u64) = Vec(u64)::new();
+        let st_t: Vec(TypeKind) = Vec(TypeKind)::new();
+        let ok_s: bool = parse_port_spec_list(jget(ncur, "states"), bc, mut_of(st_s), mut_of(st_l), mut_of(st_t), nid_nm)!;
+        if ok_s == false {
+          st_s.drop(); st_l.drop(); st_t.drop();
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let body_addr: u64 = jget(ncur, "body");
+        if body_addr == 0 {
+          fail_build(bc, "ERR_MISSING_BODY", nid_nm, "", "");
+          st_s.drop(); st_l.drop(); st_t.drop();
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let body_r: u64 = add_region(m, rid, RegionKind::ThetaBody);
+        let nd: u64 = add_node(m, rid, NodeKind::Theta, body_r, 0);
+        let si: u64 = 0;
+        while si < st_t.len() {
+          let ip: u64 = add_port(m, nd, Polarity::In, st_t.get(si));
+          push_indexed_alias(bc, mut_of(aliases), nid_nm, "in", si, ip, Polarity::In, st_t.get(si))!;
+          let snm: Slice(u8) = bctx_slice(ref_of(deref(bc)), st_s.get(si), st_l.get(si));
+          if snm.len > 0 { alias_push(bc, mut_of(aliases), nid_nm, snm, ip, Polarity::In, st_t.get(si))!; };
+          si = si + 1;
+        };
+        let so: u64 = 0;
+        while so < st_t.len() {
+          let op: u64 = add_port(m, nd, Polarity::Out, st_t.get(so));
+          reg_out_pids.push(op)!; reg_out_tys.push(st_t.get(so))!;
+          push_indexed_alias(bc, mut_of(aliases), nid_nm, "out", so, op, Polarity::Out, st_t.get(so))!;
+          let snm2: Slice(u8) = bctx_slice(ref_of(deref(bc)), st_s.get(so), st_l.get(so));
+          if snm2.len > 0 { alias_push(bc, mut_of(aliases), nid_nm, snm2, op, Polarity::Out, st_t.get(so))!; };
+          so = so + 1;
+        };
+        let b_en: u64 = add_node(m, body_r, NodeKind::RegionEntry, 0, 0);
+        let b_ex: u64 = add_node(m, body_r, NodeKind::RegionExit, 0, 0);
+        let ok_b: bool = build_region_into(
+          m, bc, body_r, body_addr, b_en, b_ex,
+          ref_of(st_s), ref_of(st_l), ref_of(st_t),
+          ref_of(st_s), ref_of(st_l), ref_of(st_t),
+          auto_dup_drop, true
+        )!;
+        st_s.drop(); st_l.drop(); st_t.drop();
+        if ok_b == false {
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+      } else if str::eq(kind_s, "gamma") {
+        let cap_s: Vec(u64) = Vec(u64)::new();
+        let cap_l: Vec(u64) = Vec(u64)::new();
+        let cap_t: Vec(TypeKind) = Vec(TypeKind)::new();
+        let out_s: Vec(u64) = Vec(u64)::new();
+        let out_l: Vec(u64) = Vec(u64)::new();
+        let out_t: Vec(TypeKind) = Vec(TypeKind)::new();
+        let ok_c: bool = parse_port_spec_list(jget(ncur, "captures"), bc, mut_of(cap_s), mut_of(cap_l), mut_of(cap_t), nid_nm)!;
+        let ok_o: bool = ok_c and parse_port_spec_list(jget(ncur, "outputs"), bc, mut_of(out_s), mut_of(out_l), mut_of(out_t), nid_nm)!;
+        if ok_o == false {
+          cap_s.drop(); cap_l.drop(); cap_t.drop(); out_s.drop(); out_l.drop(); out_t.drop();
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let then_addr: u64 = jget(ncur, "then");
+        let else_addr: u64 = jget(ncur, "else");
+        if (then_addr == 0) or (else_addr == 0) {
+          fail_build(bc, "ERR_MISSING_BRANCH", nid_nm, "", "");
+          cap_s.drop(); cap_l.drop(); cap_t.drop(); out_s.drop(); out_l.drop(); out_t.drop();
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+        let then_r: u64 = add_region(m, rid, RegionKind::GammaThen);
+        let else_r: u64 = add_region(m, rid, RegionKind::GammaElse);
+        let nd: u64 = add_node(m, rid, NodeKind::Gamma, then_r, else_r);
+        let pc: u64 = add_port(m, nd, Polarity::In, TypeKind::Bool);
+        alias_push(bc, mut_of(aliases), nid_nm, "cond", pc, Polarity::In, TypeKind::Bool)!;
+        alias_push(bc, mut_of(aliases), nid_nm, "in0", pc, Polarity::In, TypeKind::Bool)!;
+        let ci: u64 = 0;
+        while ci < cap_t.len() {
+          let cp: u64 = add_port(m, nd, Polarity::In, cap_t.get(ci));
+          push_indexed_alias(bc, mut_of(aliases), nid_nm, "cap", ci, cp, Polarity::In, cap_t.get(ci))!;
+          push_indexed_alias(bc, mut_of(aliases), nid_nm, "in", ci + 1, cp, Polarity::In, cap_t.get(ci))!;
+          let cnm: Slice(u8) = bctx_slice(ref_of(deref(bc)), cap_s.get(ci), cap_l.get(ci));
+          if cnm.len > 0 { alias_push(bc, mut_of(aliases), nid_nm, cnm, cp, Polarity::In, cap_t.get(ci))!; };
+          ci = ci + 1;
+        };
+        let oi: u64 = 0;
+        while oi < out_t.len() {
+          let op: u64 = add_port(m, nd, Polarity::Out, out_t.get(oi));
+          reg_out_pids.push(op)!; reg_out_tys.push(out_t.get(oi))!;
+          push_indexed_alias(bc, mut_of(aliases), nid_nm, "out", oi, op, Polarity::Out, out_t.get(oi))!;
+          let onm: Slice(u8) = bctx_slice(ref_of(deref(bc)), out_s.get(oi), out_l.get(oi));
+          if onm.len > 0 { alias_push(bc, mut_of(aliases), nid_nm, onm, op, Polarity::Out, out_t.get(oi))!; };
+          oi = oi + 1;
+        };
+        let t_en: u64 = add_node(m, then_r, NodeKind::RegionEntry, 0, 0);
+        let t_ex: u64 = add_node(m, then_r, NodeKind::RegionExit, 0, 0);
+        let ok_t: bool = build_region_into(
+          m, bc, then_r, then_addr, t_en, t_ex,
+          ref_of(cap_s), ref_of(cap_l), ref_of(cap_t),
+          ref_of(out_s), ref_of(out_l), ref_of(out_t),
+          auto_dup_drop, false
+        )!;
+        let e_en: u64 = add_node(m, else_r, NodeKind::RegionEntry, 0, 0);
+        let e_ex: u64 = add_node(m, else_r, NodeKind::RegionExit, 0, 0);
+        let ok_e: bool = ok_t and build_region_into(
+          m, bc, else_r, else_addr, e_en, e_ex,
+          ref_of(cap_s), ref_of(cap_l), ref_of(cap_t),
+          ref_of(out_s), ref_of(out_l), ref_of(out_t),
+          auto_dup_drop, false
+        )!;
+        cap_s.drop(); cap_l.drop(); cap_t.drop(); out_s.drop(); out_l.drop(); out_t.drop();
+        if ok_e == false {
+          aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+          return false;
+        };
+      } else {
+        fail_build(bc, "ERR_BAD_KIND", nid_nm, kind_s, "");
+        aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+        return false;
+      };
+      ncur = jv(ncur).next;
+    };
+  };
+
+  // Resolve wires
+  let w_srcs: Vec(u64) = Vec(u64)::new();
+  let w_dsts: Vec(u64) = Vec(u64)::new();
+  let w_from_s: Vec(u64) = Vec(u64)::new();
+  let w_from_l: Vec(u64) = Vec(u64)::new();
+  let w_to_s: Vec(u64) = Vec(u64)::new();
+  let w_to_l: Vec(u64) = Vec(u64)::new();
+  let wires_addr: u64 = jget(obj_addr, "wires");
+  if wires_addr != 0 {
+    let warr: Ref(json::JsonVal) = jv(wires_addr);
+    if warr.kind != 5 {
+      fail_build(bc, "ERR_BAD_SPEC", "wires", "", "");
+      w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+      aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+      return false;
+    };
+    let wcur: u64 = warr.child;
+    while wcur != 0 {
+      let from_str: Slice(u8) = "";
+      let to_str: Slice(u8) = "";
+      let wi_v: Ref(json::JsonVal) = jv(wcur);
+      if wi_v.kind == 5 {
+        let f_addr: u64 = wi_v.child;
+        let t_addr: u64 = if f_addr != 0 { jv(f_addr).next } else { 0 };
+        if (f_addr != 0) and (jv(f_addr).kind == 4) { from_str = jv(f_addr).str_val; };
+        if (t_addr != 0) and (jv(t_addr).kind == 4) { to_str = jv(t_addr).str_val; };
+      } else if wi_v.kind == 6 {
+        from_str = field_str(wcur, "from");
+        to_str = field_str(wcur, "to");
+      };
+      let (ok_f, spid, _sty) = alias_find(ref_of(deref(bc)), ref_of(aliases), from_str, Polarity::Out);
+      if ok_f == false {
+        fail_build(bc, "ERR_BAD_PORT_REF", "", from_str, to_str);
+        w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+        aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+        return false;
+      };
+      let (ok_t, dpid, _dty) = alias_find(ref_of(deref(bc)), ref_of(aliases), to_str, Polarity::In);
+      if ok_t == false {
+        fail_build(bc, "ERR_BAD_PORT_REF", "", from_str, to_str);
+        w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+        aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+        return false;
+      };
+      let (fs, fl) = bctx_intern(bc, from_str)!;
+      let (ts, tl) = bctx_intern(bc, to_str)!;
+      w_srcs.push(spid)!; w_dsts.push(dpid)!;
+      w_from_s.push(fs)!; w_from_l.push(fl)!;
+      w_to_s.push(ts)!; w_to_l.push(tl)!;
+      wcur = wi_v.next;
+    };
+  };
+
+  if auto_dup_drop {
+    // Count uses per output port in this region
+    let nouts_r: u64 = reg_out_pids.len();
+    let oi: u64 = 0;
+    while oi < nouts_r {
+      let spid: u64 = reg_out_pids.get(oi);
+      let sty: TypeKind = reg_out_tys.get(oi);
+      if is_pure_ty(sty) {
+        let uses: u64 = 0;
+        let wi: u64 = 0;
+        while wi < w_srcs.len() {
+          if w_srcs.get(wi) == spid { uses = uses + 1; };
+          wi = wi + 1;
+        };
+        if uses == 0 {
+          let drp: u64 = add_node(m, rid, NodeKind::Drop, 0, 0);
+          let drp_in: u64 = add_port(m, drp, Polarity::In, sty);
+          let rc_d: ErrCode = wire_checked(m, rid, spid, drp_in);
+          if rc_d != ErrCode::ERR_OK {
+            fail_build(bc, err_name(rc_d), "auto_drop", "", "");
+            w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+            aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+            return false;
+          };
+          bc.auto_drops = bc.auto_drops + 1;
+        } else if uses >= 2 {
+          let dup: u64 = add_node(m, rid, NodeKind::Dup, 0, 0);
+          let dup_in: u64 = add_port(m, dup, Polarity::In, sty);
+          let rc_u: ErrCode = wire_checked(m, rid, spid, dup_in);
+          if rc_u != ErrCode::ERR_OK {
+            fail_build(bc, err_name(rc_u), "auto_dup", "", "");
+            w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+            aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+            return false;
+          };
+          let u_idx: u64 = 0;
+          let wj: u64 = 0;
+          while wj < w_srcs.len() {
+            if w_srcs.get(wj) == spid {
+              let dup_out: u64 = add_port(m, dup, Polarity::Out, sty);
+              w_srcs.set(wj, dup_out);
+              u_idx = u_idx + 1;
+            };
+            wj = wj + 1;
+          };
+          bc.auto_dups = bc.auto_dups + 1;
+        };
+      };
+      oi = oi + 1;
+    };
+  };
+
+  // Emit wires through wire_checked
+  let wk: u64 = 0;
+  while wk < w_srcs.len() {
+    let rc: ErrCode = wire_checked(m, rid, w_srcs.get(wk), w_dsts.get(wk));
+    if rc != ErrCode::ERR_OK {
+      let fs_sl: Slice(u8) = bctx_slice(ref_of(deref(bc)), w_from_s.get(wk), w_from_l.get(wk));
+      let ts_sl: Slice(u8) = bctx_slice(ref_of(deref(bc)), w_to_s.get(wk), w_to_l.get(wk));
+      fail_build(bc, err_name(rc), "", fs_sl, ts_sl);
+      w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+      aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+      return false;
+    };
+    wk = wk + 1;
+  };
+
+  w_srcs.drop(); w_dsts.drop(); w_from_s.drop(); w_from_l.drop(); w_to_s.drop(); w_to_l.drop();
+  aliases.drop(); reg_out_pids.drop(); reg_out_tys.drop();
+  return true;
+};
+
+pub let handle_catalog = func(out: Mut(Vec(u8))) {
+  out.extend_slice("{\"ok\":true,\"version\":\"0.7.0\",\"types\":[\"i64\",\"bool\",\"void\",\"linear\",\"linear:<n>\",\"linear:buf\"],\"nodes\":[");
+  out.extend_slice("{\"kind\":\"const_i64\",\"fields\":[\"id\",\"value\"],\"in\":[],\"out\":[\"out:i64\"]},");
+  out.extend_slice("{\"kind\":\"prim\",\"fields\":[\"id\",\"prim\"],\"prims\":[\"add\",\"sub\",\"mul\",\"div\",\"mod\",\"bit_and\",\"bit_or\",\"bit_xor\",\"shl\",\"shr\"],\"in\":[\"lhs:i64\",\"rhs:i64\"],\"out\":[\"out:i64\"]},");
+  out.extend_slice("{\"kind\":\"prim\",\"fields\":[\"id\",\"prim\"],\"prims\":[\"eq\",\"ne\",\"le\",\"ge\",\"lt\"],\"in\":[\"lhs:i64\",\"rhs:i64\"],\"out\":[\"out:bool\"]},");
+  out.extend_slice("{\"kind\":\"prim\",\"fields\":[\"id\",\"prim\"],\"prims\":[\"print_i64\"],\"note\":\"in build_region defaults to linear:true\",\"in\":[\"val:i64\",\"tok_in:linear:0\"],\"out\":[\"tok_out:linear:0\"]},");
+  out.extend_slice("{\"kind\":\"dup\",\"fields\":[\"id\",\"ty\",\"outs\"],\"in\":[\"in:<ty>\"],\"out\":[\"out0..outN:<ty>\"]},");
+  out.extend_slice("{\"kind\":\"drop\",\"fields\":[\"id\",\"ty\"],\"in\":[\"in:<ty>\"],\"out\":[]},");
+  out.extend_slice("{\"kind\":\"perform\",\"fields\":[\"id\",\"eff_bit\"],\"in\":[\"tok_in:linear:<bit>\"],\"out\":[\"tok_out:linear:<bit>\"]},");
+  out.extend_slice("{\"kind\":\"put_byte\",\"fields\":[\"id\"],\"in\":[\"tok_in:linear:0\",\"val:i64\"],\"out\":[\"tok_out:linear:0\"]},");
+  out.extend_slice("{\"kind\":\"get_byte\",\"fields\":[\"id\"],\"in\":[\"tok_in:linear:0\"],\"out\":[\"tok_out:linear:0\",\"val:i64\"]},");
+  out.extend_slice("{\"kind\":\"put_str\",\"fields\":[\"id\",\"text\"],\"note\":\"macro expands non-empty ASCII text to chained put_byte nodes\",\"in\":[\"tok_in:linear:0\"],\"out\":[\"tok_out:linear:0\"]},");
+  out.extend_slice("{\"kind\":\"bool_and\",\"fields\":[\"id\"],\"note\":\"macro expands to gamma\",\"in\":[\"lhs:bool\",\"rhs:bool\"],\"out\":[\"out:bool\"]},");
+  out.extend_slice("{\"kind\":\"bool_or\",\"fields\":[\"id\"],\"note\":\"macro expands to gamma\",\"in\":[\"lhs:bool\",\"rhs:bool\"],\"out\":[\"out:bool\"]},");
+  out.extend_slice("{\"kind\":\"bool_not\",\"fields\":[\"id\"],\"note\":\"macro expands to gamma\",\"in\":[\"val:bool\"],\"out\":[\"out:bool\"]},");
+  out.extend_slice("{\"kind\":\"buf_alloc\",\"fields\":[\"id\"],\"in\":[\"size:i64\"],\"out\":[\"buf:linear:buf\"]},");
+  out.extend_slice("{\"kind\":\"buf_load\",\"fields\":[\"id\"],\"in\":[\"buf_in:linear:buf\",\"idx:i64\"],\"out\":[\"buf_out:linear:buf\",\"val:i64\"]},");
+  out.extend_slice("{\"kind\":\"buf_store\",\"fields\":[\"id\"],\"in\":[\"buf_in:linear:buf\",\"idx:i64\",\"val:i64\"],\"out\":[\"buf_out:linear:buf\"]},");
+  out.extend_slice("{\"kind\":\"buf_free\",\"fields\":[\"id\"],\"in\":[\"buf:linear:buf\"],\"out\":[]},");
+  out.extend_slice("{\"kind\":\"call_region\",\"fields\":[\"id\",\"target\",\"mask?\"],\"in\":[\"in0..\"],\"out\":[\"out0..\"]},");
+  out.extend_slice("{\"kind\":\"theta\",\"fields\":[\"id\",\"states:[{name,ty}]\",\"body:{nodes,wires}\"],\"in\":[\"<state_name>\"],\"out\":[\"<state_name>\"],\"body_entry\":[\"entry.<state_name>\"],\"body_exit\":[\"exit.cond:bool\",\"exit.<state_name>\"]},");
+  out.extend_slice("{\"kind\":\"gamma\",\"fields\":[\"id\",\"captures:[{name,ty}]\",\"outputs:[{name,ty}]\",\"then:{nodes,wires}\",\"else:{nodes,wires}\"],\"in\":[\"cond:bool\",\"<cap_name>\"],\"out\":[\"<out_name>\"],\"branch_entry\":[\"entry.<cap_name>\"],\"branch_exit\":[\"exit.<out_name>\"]}");
+  out.extend_slice("],\"build_region\":{\"required\":[\"op\"],\"optional\":[\"name\",\"inputs\",\"outputs\",\"nodes\",\"wires\",\"extern_regions:[{name,inputs,outputs}]\",\"auto_dup_drop (default true)\",\"commit (default true)\"],\"wire_syntax\":\"[\\\"node.port\\\",\\\"node.port\\\"] or {from,to}\",\"auto_dup_drop_rule\":\"pure i64/bool only; linear:* is never auto dup/drop\",\"type_notes\":\"eq/ne/le/ge/lt output bool; use bool_and/bool_or/bool_not for bool logic; bit_and/bit_or/bit_xor are i64 only\",\"theta_note\":\"theta is do-while (body executes at least once, repeats while exit.cond == true); guard with gamma when count may be 0\"}}");
+};
+
+pub let handle_build_region = func(
+  m: Mut(GraphStore), line: Slice(u8), out: Mut(Vec(u8))
+) !{ OomErr } -> (bool, u64) {
+  let arena_cap: u64 = 1048576;
+  let arena_base: u64 = mem::alloc_bytes(arena_cap);
+  if arena_base == 0 {
+    out.extend_slice("{\"ok\":false,\"err\":\"ERR_OOM\"}");
+    return (false, 0);
+  };
+  let arena: mem.BumpArena.Arena = mem.BumpArena.over(arena_base, arena_cap);
+  let root_val: json::JsonVal = json::JsonVal {
+    kind: 0, num: 0, str_val: "", key: "", child: 0, next: 0, tail: 0, count: 0
+  };
+  let parsed: bool = json::parse(mut_of(arena), line, mut_of(root_val));
+  if (parsed == false) or (root_val.kind != 6) {
+    mem::free_bytes(arena_base);
+    out.extend_slice("{\"ok\":false,\"err\":\"ERR_BAD_REQUEST\"}");
+    return (false, 0);
+  };
+  let root_addr: u64 = ptr_of(root_val) as u64;
+  let rname: Slice(u8) = field_str(root_addr, "name");
+  let auto_dd: bool = field_bool(root_addr, "auto_dup_drop", true);
+  let do_commit: bool = field_bool(root_addr, "commit", true);
+
+  let bc: BuildCtx = BuildCtx {
+    str_buf: Vec(u8)::new(),
+    err_code: "", err_node: "", err_from: "", err_to: "",
+    auto_dups: 0, auto_drops: 0, failed: false
+  };
+
+  tx_begin(m);
+  let in_s: Vec(u64) = Vec(u64)::new();
+  let in_l: Vec(u64) = Vec(u64)::new();
+  let in_t: Vec(TypeKind) = Vec(TypeKind)::new();
+  let out_s: Vec(u64) = Vec(u64)::new();
+  let out_l: Vec(u64) = Vec(u64)::new();
+  let out_t: Vec(TypeKind) = Vec(TypeKind)::new();
+  let ok_in: bool = parse_port_spec_list(jget(root_addr, "inputs"), mut_of(bc), mut_of(in_s), mut_of(in_l), mut_of(in_t), "inputs")!;
+  let ok_out: bool = ok_in and parse_port_spec_list(jget(root_addr, "outputs"), mut_of(bc), mut_of(out_s), mut_of(out_l), mut_of(out_t), "outputs")!;
+  let rid: u64 = 0;
+  let ok_b: bool = false;
+  if ok_out {
+    ok_b = register_extern_stubs(m, mut_of(bc), root_addr)!;
+  };
+  if ok_b {
+    rid = add_region(m, 0, RegionKind::Root);
+    if rname.len > 0 { set_region_name(m, rid, rname); };
+    let r_en: u64 = add_node(m, rid, NodeKind::RegionEntry, 0, 0);
+    let r_ex: u64 = add_node(m, rid, NodeKind::RegionExit, 0, 0);
+    ok_b = build_region_into(
+      m, mut_of(bc), rid, root_addr, r_en, r_ex,
+      ref_of(in_s), ref_of(in_l), ref_of(in_t),
+      ref_of(out_s), ref_of(out_l), ref_of(out_t),
+      auto_dd, false
+    )!;
+  };
+  in_s.drop(); in_l.drop(); in_t.drop(); out_s.drop(); out_l.drop(); out_t.drop();
+
+  if ok_b and do_commit {
+    let crc: ErrCode = tx_commit(m, rid);
+    if crc != ErrCode::ERR_OK {
+      fail_build(mut_of(bc), err_name(crc), "", "", "");
+      ok_b = false;
+    };
+  };
+
+  if ok_b == false {
+    tx_rollback(m);
+    out.extend_slice("{\"ok\":false,\"err\":");
+    append_escaped(out, bc.err_code);
+    if bc.err_node.len > 0 {
+      out.extend_slice(",\"node\":");
+      append_escaped(out, bc.err_node);
+    };
+    if bc.err_from.len > 0 {
+      out.extend_slice(",\"from\":");
+      append_escaped(out, bc.err_from);
+    };
+    if bc.err_to.len > 0 {
+      out.extend_slice(",\"to\":");
+      append_escaped(out, bc.err_to);
+    };
+    out.extend_slice("}");
+    bc.str_buf.drop();
+    mem::free_bytes(arena_base);
+    return (false, 0);
+  };
+
+  out.extend_slice("{\"ok\":true,\"region_id\":");
+  append_u64(out, rid);
+  if rname.len > 0 {
+    out.extend_slice(",\"name\":");
+    append_escaped(out, rname);
+  };
+  out.extend_slice(",\"required_effects\":");
+  append_u64(out, region_effects(ref_of(deref(m)), rid));
+  out.extend_slice(",\"node_count\":");
+  append_u64(out, m.nodes.len());
+  out.extend_slice(",\"wire_count\":");
+  append_u64(out, m.wires.len());
+  out.extend_slice(",\"port_count\":");
+  append_u64(out, m.ports.len());
+  out.extend_slice(",\"auto_dups\":");
+  append_u64(out, bc.auto_dups);
+  out.extend_slice(",\"auto_drops\":");
+  append_u64(out, bc.auto_drops);
+  out.extend_slice("}");
+  bc.str_buf.drop();
+  mem::free_bytes(arena_base);
+  return (true, rid);
+};

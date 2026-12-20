@@ -1,0 +1,2130 @@
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::target")::{ is_windows, is_vm };
+let mem = import("std::mem");
+let fs = import("std::fs");
+let str = import("std::str");
+let time = import("std::time");
+use import("std::path")::{ Path };
+
+comptime if is_windows() {
+  @extern(abi = "C", link = "FindFirstFileA")
+  let w_find_first = func(path: Ref(u8), data: Mut(u8)) -> Mut(u8);
+
+  @extern(abi = "C", link = "FindNextFileA")
+  let w_find_next = func(h: Mut(u8), data: Mut(u8)) -> c_int;
+
+  @extern(abi = "C", link = "FindClose")
+  let w_find_close = func(h: Mut(u8)) -> c_int;
+
+  @extern(abi = "C", link = "GetCurrentProcessId")
+  let w_get_pid = func() -> c_uint;
+
+  @extern(abi = "C", link = "MoveFileExA")
+  let w_move_file_ex = func(src: Ref(u8), dst: Ref(u8), flags: c_uint) -> c_int;
+} else if is_vm() {
+} else {
+  @extern(abi = "C", link = "opendir")
+  let p_opendir = func(path: Ref(u8)) -> Mut(u8);
+
+  @extern(abi = "C", link = "readdir")
+  let p_readdir = func(d: Mut(u8)) -> Mut(u8);
+
+  @extern(abi = "C", link = "closedir")
+  let p_closedir = func(d: Mut(u8)) -> c_int;
+
+  @extern(abi = "C", link = "rename")
+  let p_rename = func(a: Ref(u8), b: Ref(u8)) -> c_int;
+
+  @extern(abi = "C", link = "getpid")
+  let p_getpid = func() -> c_int;
+}
+use import("./store")::{
+  GraphStore, TypeKind, TypeDef, FieldDef, VariantDef, FieldRef, VariantRef, EnumPayloadRef,
+  CallRef, Polarity, PrimOp, NodeKind, RegionKind, RegionRec, NodeRec, PortRec, WireRec, Label,
+  add_region, add_node, add_port, add_struct_type, add_enum_type, find_type_by_name,
+  find_region_by_name, type_name_slice, label_slice, set_region_name, set_node_label,
+  set_port_label, intern_label
+};
+
+pub let PkgPublishRes = struct {
+  ok: bool,
+  err: Slice(u8),
+  hash: u64,
+  required_effects: u64,
+  skipped_slower: bool
+};
+
+pub let PkgLoadRes = struct {
+  ok: bool,
+  err: Slice(u8),
+  region_id: u64,
+  is_macro: bool,
+  macro_name: Slice(u8),
+  required_effects: u64,
+  fuel_hint: u64,
+  macro_count: u64
+};
+
+let PKG_MAGIC: u64 = 1464879687;
+let PKG_VERSION: u64 = 1;
+let PACK_MAGIC: u64 = 3551886686160374103;
+let PACK_VERSION: u64 = 1;
+let PACK_FOOTER_MAGIC: u64 = 3551886686160374104;
+let PACK_FILE_NAME: Slice(u8) = "wired.pack";
+
+let wr_u8 = func(out: Mut(Vec(u8)), v: u8) !{ OomErr } {
+  out.push(v);
+};
+
+let wr_u64 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+  let i: u64 = 0;
+  while i < 8 {
+    out.push((v >> (i * 8)) as u8);
+    i = i + 1;
+  };
+};
+
+let wr_bytes = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  wr_u64(out, s.len as u64);
+  let i: u64 = 0;
+  while i < s.len {
+    out.push(s[i]);
+    i = i + 1;
+  };
+};
+
+let append_u64_dec = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+  if v == 0 {
+    out.push(48);
+    return;
+  };
+  let buf: Array(u8, 32) = [0; 32];
+  let n: u64 = 0;
+  let x: u64 = v;
+  while x > 0 {
+    buf[n] = (48 + (x % 10)) as u8;
+    n = n + 1;
+    x = x / 10;
+  };
+  while n > 0 {
+    n = n - 1;
+    out.push(buf[n]);
+  };
+};
+
+let append_hex64 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+  let i: u64 = 16;
+  while i > 0 {
+    i = i - 1;
+    let nib: u64 = (v >> (i * 4)) & 15;
+    if nib < 10 {
+      out.push((48 + nib) as u8);
+    } else {
+      out.push((87 + nib) as u8);
+    };
+  };
+};
+
+pub let pkg_hash_hex = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+  append_hex64(out, v);
+};
+
+let PkgCur = struct { pos: u64, ok: bool };
+
+let rd_u8 = func(cur: Mut(PkgCur), data: Slice(u8)) -> u8 {
+  if cur.ok == false { return 0; }
+  if cur.pos >= data.len {
+    cur.ok = false;
+    return 0;
+  };
+  let v: u8 = data[cur.pos];
+  cur.pos = cur.pos + 1;
+  return v;
+};
+
+let rd_u64 = func(cur: Mut(PkgCur), data: Slice(u8)) -> u64 {
+  if cur.ok == false { return 0; }
+  if (data.len - cur.pos) < 8 {
+    cur.ok = false;
+    return 0;
+  };
+  let v: u64 = 0;
+  let i: u64 = 0;
+  while i < 8 {
+    let b: u64 = data[cur.pos + i] as u64;
+    v = v | (b << (i * 8));
+    i = i + 1;
+  };
+  cur.pos = cur.pos + 8;
+  return v;
+};
+
+let rd_bytes = func(cur: Mut(PkgCur), data: Slice(u8)) -> Slice(u8) {
+  let n: u64 = rd_u64(cur, data);
+  if cur.ok == false { return ""; }
+  if (data.len - cur.pos) < n {
+    cur.ok = false;
+    return "";
+  };
+  let st: u64 = cur.pos;
+  cur.pos = cur.pos + n;
+  return str::sub(data, st, cur.pos);
+};
+
+let fnv64 = func(data: Slice(u8)) -> u64 {
+  let h: u64 = 14695981039346656037;
+  let i: u64 = 0;
+  while i < data.len {
+    h = (h ^ (data[i] as u64)) * 1099511628211;
+    i = i + 1;
+  };
+  return h;
+};
+
+let type_desc_append = func(m: Ref(GraphStore), t: TypeKind, out: Mut(Vec(u8))) !{ OomErr } {
+  match t {
+    TypeKind::Void => { out.extend_slice("void"); },
+    TypeKind::I64 => { out.extend_slice("i64"); },
+    TypeKind::Bool => { out.extend_slice("bool"); },
+    TypeKind::LinearState(tag) => {
+      out.extend_slice("linear:");
+      append_u64_dec(out, tag);
+    },
+    TypeKind::Struct(tid) => {
+      out.extend_slice("struct:");
+      out.extend_slice(type_name_slice(m, tid));
+    },
+    TypeKind::Enum(tid) => {
+      out.extend_slice("enum:");
+      out.extend_slice(type_name_slice(m, tid));
+    },
+  };
+};
+
+let write_ty = func(out: Mut(Vec(u8)), t: TypeKind) !{ OomErr } {
+  match t {
+    TypeKind::Void => { wr_u8(out, 0); },
+    TypeKind::I64 => { wr_u8(out, 1); },
+    TypeKind::Bool => { wr_u8(out, 2); },
+    TypeKind::LinearState(tag) => {
+      wr_u8(out, 3);
+      wr_u64(out, tag);
+    },
+    TypeKind::Struct(tid) => {
+      wr_u8(out, 4);
+      wr_u64(out, tid);
+    },
+    TypeKind::Enum(tid) => {
+      wr_u8(out, 5);
+      wr_u64(out, tid);
+    },
+  };
+};
+
+let read_ty = func(cur: Mut(PkgCur), data: Slice(u8)) -> TypeKind {
+  let tag: u8 = rd_u8(cur, data);
+  if cur.ok == false { return TypeKind::Void; }
+  if tag == 1 { return TypeKind::I64; }
+  if tag == 2 { return TypeKind::Bool; }
+  if tag == 3 {
+    let v: u64 = rd_u64(cur, data);
+    return TypeKind::LinearState(v);
+  };
+  if tag == 4 {
+    let v: u64 = rd_u64(cur, data);
+    return TypeKind::Struct(v);
+  };
+  if tag == 5 {
+    let v: u64 = rd_u64(cur, data);
+    return TypeKind::Enum(v);
+  };
+  return TypeKind::Void;
+};
+
+let map_get = func(olds: Ref(Vec(u64)), news: Ref(Vec(u64)), old: u64) -> i64 {
+  let i: u64 = 0;
+  while i < olds.len() {
+    if olds.get(i) == old { return news.get(i) as i64; }
+    i = i + 1;
+  };
+  return -1 as i64;
+};
+
+let map_put = func(olds: Mut(Vec(u64)), news: Mut(Vec(u64)), old: u64, newv: u64) {
+  olds.push(old);
+  news.push(newv);
+};
+
+let remap_ty = func(t: TypeKind, olds: Ref(Vec(u64)), news: Ref(Vec(u64))) -> TypeKind {
+  return match t {
+    TypeKind::Void => TypeKind::Void,
+    TypeKind::I64 => TypeKind::I64,
+    TypeKind::Bool => TypeKind::Bool,
+    TypeKind::LinearState(tag) => TypeKind::LinearState(tag),
+    TypeKind::Struct(tid) => {
+      let v: i64 = map_get(olds, news, tid);
+      if v < 0 { TypeKind::Struct(tid) } else { TypeKind::Struct(v as u64) }
+    },
+    TypeKind::Enum(tid) => {
+      let v: i64 = map_get(olds, news, tid);
+      if v < 0 { TypeKind::Enum(tid) } else { TypeKind::Enum(v as u64) }
+    },
+  };
+};
+
+let vec_has = func(v: Ref(Vec(u64)), x: u64) -> bool {
+  let i: u64 = 0;
+  while i < v.len() {
+    if v.get(i) == x { return true; }
+    i = i + 1;
+  };
+  return false;
+};
+
+let region_is_desc = func(m: Ref(GraphStore), rid: u64, x: u64) -> bool {
+  if x == rid { return true; }
+  let cur: u64 = x;
+  let steps: u64 = 0;
+  while steps < 100000 {
+    let pr: u64 = m.regions.get(cur).parent;
+    if cur == pr { return false; }
+    if pr == rid { return true; }
+    cur = pr;
+    steps = steps + 1;
+  };
+  return false;
+};
+
+let build_closure = func(m: Ref(GraphStore), rid: u64) !{ OomErr } -> Vec(u64) {
+  let clos: Vec(u64) = Vec(u64)::new();
+  let i: u64 = 0;
+  while i < m.regions.len() {
+    if region_is_desc(m, rid, i) { clos.push(i); }
+    i = i + 1;
+  };
+  let changed: bool = true;
+  while changed {
+    changed = false;
+    let ci: u64 = 0;
+    while ci < clos.len() {
+      let rg: u64 = clos.get(ci);
+      let ni: u64 = 0;
+      while ni < m.nodes.len() {
+        let nd: NodeRec = m.nodes.get(ni);
+        if nd.region == rg {
+          let is_call: bool = match nd.kind { NodeKind::CallRegion(_) => true, _ => false };
+          if is_call {
+            let cr: CallRef = match nd.kind { NodeKind::CallRegion(c) => c, _ => CallRef { target: 0, mask: 0 } };
+            if (cr.target < m.regions.len()) and (vec_has(ref_of(clos), cr.target) == false) {
+              let ri: u64 = 0;
+              while ri < m.regions.len() {
+                if region_is_desc(m, cr.target, ri) and (vec_has(ref_of(clos), ri) == false) {
+                  clos.push(ri);
+                  changed = true;
+                };
+                ri = ri + 1;
+              };
+            };
+          };
+        };
+        ni = ni + 1;
+      };
+      ci = ci + 1;
+    };
+  };
+  return clos;
+};
+
+let collect_names = func(m: Ref(GraphStore), clos: Ref(Vec(u64)), out: Mut(Vec(u8))) !{ OomErr } {
+  out.clear();
+  let i: u64 = clos.len();
+  while i > 0 {
+    i = i - 1;
+    let rid: u64 = clos.get(i);
+    let rr: RegionRec = m.regions.get(rid);
+    let rn: Slice(u8) = label_slice(m, rr.name);
+    let ok: bool = rn.len > 0;
+    let k: u64 = 0;
+    while k < rn.len {
+      if (rn[k] == 10) or (rn[k] == 13) { ok = false; }
+      k = k + 1;
+    };
+    if ok {
+      out.extend_slice(rn);
+      out.push(10);
+    };
+  };
+};
+
+let path_build = func(a: Slice(u8), b: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  out.clear();
+  out.extend_slice(a);
+  out.push(47);
+  out.extend_slice(b);
+};
+
+let sanitize_name = func(name: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  out.clear();
+  let i: u64 = 0;
+  while i < name.len {
+    let b: u8 = name[i];
+    let ok: bool = ((b >= 65) and (b <= 90)) or ((b >= 97) and (b <= 122)) or ((b >= 48) and (b <= 57)) or (b == 95) or (b == 45) or (b == 46);
+    if ok { out.push(b); } else { out.push(95); }
+    i = i + 1;
+  };
+  out.extend_slice(".pkg");
+};
+
+let ensure_dir = func(dir: Slice(u8)) !{ OomErr } -> bool {
+  if fs::exists(Path::new(dir)) { return true; }
+  if fs::create_dir(Path::new(dir)) { return true; };
+  let idx: Vec(u8) = Vec(u8)::new();
+  path_build(dir, "index.txt", mut_of(idx));
+  let h: Mut(u8) = fs::open_handle(idx.as_slice(), "ab");
+  let ok: bool = (h as u64) != 0;
+  fs::close_handle(h);
+  idx.drop();
+  return ok;
+};
+
+let alloc_cstr = func(s: Slice(u8)) -> Mut(u8) {
+  let raw: u64 = mem::alloc_bytes(s.len + 1);
+  let p: Mut(u8) = ptr_cast(Mut(u8), raw);
+  let i: u64 = 0;
+  while i < s.len {
+    deref(p + i) = s[i];
+    i = i + 1;
+  };
+  deref(p + s.len) = 0;
+  return p;
+};
+
+let current_pid = func() -> u64 {
+  comptime if is_windows() {
+    return w_get_pid() as u64;
+  } else if is_vm() {
+    return 1;
+  } else {
+    return p_getpid() as u64;
+  };
+};
+
+let atomic_replace = func(src: Slice(u8), dst: Slice(u8)) -> bool {
+  comptime if is_windows() {
+    let cs: Mut(u8) = alloc_cstr(src);
+    let cd: Mut(u8) = alloc_cstr(dst);
+    let rc: c_int = w_move_file_ex(cs, cd, 9 as c_uint);
+    mem::free_bytes(cs as u64);
+    mem::free_bytes(cd as u64);
+    return rc != 0;
+  } else if is_vm() {
+    return false;
+  } else {
+    let cs2: Mut(u8) = alloc_cstr(src);
+    let cd2: Mut(u8) = alloc_cstr(dst);
+    let rc2: c_int = p_rename(cs2, cd2);
+    mem::free_bytes(cs2 as u64);
+    mem::free_bytes(cd2 as u64);
+    return rc2 == 0;
+  };
+};
+
+let dir_scan_names = func(dir: Slice(u8), names: Mut(Vec(u8))) !{ OomErr } -> bool {
+  names.clear();
+  comptime if is_vm() {
+    return false;
+  } else if is_windows() {
+    let pat: Vec(u8) = Vec(u8)::new();
+    pat.extend_slice(dir);
+    pat.extend_slice("/*.pkg");
+    let cpat: Mut(u8) = alloc_cstr(pat.as_slice());
+    pat.drop();
+    let data: Array(u8, 512) = [0; 512];
+    let h: Mut(u8) = w_find_first(cpat, mut_of(data[0]));
+    mem::free_bytes(cpat as u64);
+    if is_null(h) or ((h as u64) == 18446744073709551615) { return true; };
+    let more: bool = true;
+    while more {
+      let flen: u64 = 0;
+      while (44 + flen) < 512 {
+        if data[44 + flen] == 0 { break; }
+        flen = flen + 1;
+      };
+      if (flen >= 5) and (data[44] != 46) {
+        let base_off: u64 = 44 + flen - 4;
+        if (data[base_off] == 46) and (data[base_off + 1] == 112) and (data[base_off + 2] == 107) and (data[base_off + 3] == 103) {
+          let k: u64 = 0;
+          while k < flen {
+            names.push(data[44 + k]);
+            k = k + 1;
+          };
+          names.push(10);
+        };
+      };
+      let nxt: c_int = w_find_next(h, mut_of(data[0]));
+      if nxt == 0 { more = false; }
+    };
+    let _cl: c_int = w_find_close(h);
+    return true;
+  } else {
+    let cdir: Mut(u8) = alloc_cstr(dir);
+    let d: Mut(u8) = p_opendir(cdir);
+    mem::free_bytes(cdir as u64);
+    if is_null(d) { return true; }
+    let more2: bool = true;
+    while more2 {
+      let ent: Mut(u8) = p_readdir(d);
+      if is_null(ent) {
+        more2 = false;
+      } else {
+        let flen2: u64 = 0;
+        while flen2 < 255 {
+          if deref(ent + (19 + flen2)) == 0 { break; }
+          flen2 = flen2 + 1;
+        };
+        if (flen2 >= 5) and (deref(ent + 19) != 46) {
+          let bo2: u64 = 19 + flen2 - 4;
+          if (deref(ent + bo2) == 46) and (deref(ent + bo2 + 1) == 112) and (deref(ent + bo2 + 2) == 107) and (deref(ent + bo2 + 3) == 103) {
+            let k2: u64 = 0;
+            while k2 < flen2 {
+              names.push(deref(ent + 19 + k2));
+              k2 = k2 + 1;
+            };
+            names.push(10);
+          };
+        };
+      };
+    };
+    let _cl2: c_int = p_closedir(d);
+    return true;
+  };
+};
+
+pub let pkg_temp_count = func(dir: Slice(u8)) -> u64 {
+  comptime if is_vm() {
+    return 0;
+  } else if is_windows() {
+    let c1: u64 = 0;
+    let pat: Vec(u8) = Vec(u8)::new();
+    pat.extend_slice(dir);
+    pat.extend_slice("/.tmp_*");
+    let cpat: Mut(u8) = alloc_cstr(pat.as_slice());
+    pat.drop();
+    let data: Array(u8, 512) = [0; 512];
+    let h: Mut(u8) = w_find_first(cpat, mut_of(data[0]));
+    mem::free_bytes(cpat as u64);
+    if is_null(h) or ((h as u64) == 18446744073709551615) { return 0; };
+    let more: bool = true;
+    while more {
+      if (data[44] == 46) and (data[45] == 116) and (data[46] == 109) and (data[47] == 112) and (data[48] == 95) {
+        c1 = c1 + 1;
+      };
+      let nxt: c_int = w_find_next(h, mut_of(data[0]));
+      if nxt == 0 { more = false; }
+    };
+    let _cl: c_int = w_find_close(h);
+    return c1;
+  } else {
+    let c2: u64 = 0;
+    let cdir: Mut(u8) = alloc_cstr(dir);
+    let d: Mut(u8) = p_opendir(cdir);
+    mem::free_bytes(cdir as u64);
+    if is_null(d) { return 0; };
+    let more2: bool = true;
+    while more2 {
+      let ent: Mut(u8) = p_readdir(d);
+      if is_null(ent) {
+        more2 = false;
+      } else {
+        if (deref(ent + 19) == 46) and (deref(ent + 20) == 116) and (deref(ent + 21) == 109) and (deref(ent + 22) == 112) and (deref(ent + 23) == 95) {
+          c2 = c2 + 1;
+        };
+      };
+    };
+    let _cl2: c_int = p_closedir(d);
+    return c2;
+  };
+};
+
+let atomic_write_file = func(dir: Slice(u8), fname: Slice(u8), bytes: Slice(u8)) !{ OomErr } -> bool {
+  if ensure_dir(dir) == false { return false; }
+  let fpath: Vec(u8) = Vec(u8)::new();
+  path_build(dir, fname, mut_of(fpath));
+  let tmp: Vec(u8) = Vec(u8)::new();
+  tmp.extend_slice(dir);
+  tmp.extend_slice("/.tmp_");
+  tmp.extend_slice(fname);
+  tmp.push(95);
+  append_u64_dec(mut_of(tmp), current_pid());
+  tmp.push(95);
+  append_u64_dec(mut_of(tmp), time::monotonic_ns());
+  tmp.extend_slice(".pkg");
+  let wrote: bool = fs::write_bytes(tmp.as_slice(), bytes);
+  let ok: bool = false;
+  if wrote {
+    ok = atomic_replace(tmp.as_slice(), fpath.as_slice());
+  };
+  if ok == false {
+    let _rm: bool = fs::remove(Path::new(tmp.as_slice()));
+  };
+  tmp.drop();
+  fpath.drop();
+  return ok;
+};
+
+let bytes_eq = func(a: Slice(u8), b: Slice(u8)) -> bool {
+  if a.len != b.len { return false; }
+  let i: u64 = 0;
+  while i < a.len {
+    if a[i] != b[i] { return false; }
+    i = i + 1;
+  };
+  return true;
+};
+
+let PkgPackRes = struct {
+  ok: bool,
+  err: Slice(u8),
+  packed: u64,
+  removed: u64,
+  entries: u64
+};
+
+let ArchEntry = struct {
+  name: Slice(u8),
+  off: u64,
+  len: u64,
+  hash: u64
+};
+
+let ArchIdx = struct {
+  name: Vec(u8),
+  off: u64,
+  len: u64,
+  hash: u64
+};
+
+let ArchSrc = struct {
+  name: Vec(u8),
+  data: Vec(u8)
+};
+
+let pack_path = func(dir: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  path_build(dir, PACK_FILE_NAME, out);
+};
+
+let pack_exists = func(dir: Slice(u8)) -> bool {
+  let p: Vec(u8) = Vec(u8)::new();
+  path_build(dir, PACK_FILE_NAME, mut_of(p));
+  let ex: bool = fs::exists(Path::new(p.as_slice()));
+  p.drop();
+  return ex;
+};
+
+let arch_parse = func(data: Slice(u8), entries: Mut(Vec(ArchEntry))) -> bool {
+  entries.clear();
+  if data.len < 56 { return false; };
+  let h0: PkgCur = PkgCur { pos: 0, ok: true };
+  let h: Mut(PkgCur) = mut_of(h0);
+  let magic: u64 = rd_u64(h, data);
+  let ver: u64 = rd_u64(h, data);
+  if (h.ok == false) or (magic != PACK_MAGIC) or (ver != PACK_VERSION) { return false; };
+  let tp: u64 = data.len - 40;
+  let tr0: PkgCur = PkgCur { pos: tp, ok: true };
+  let tr: Mut(PkgCur) = mut_of(tr0);
+  let fm: u64 = rd_u64(tr, data);
+  let fv: u64 = rd_u64(tr, data);
+  let ioff: u64 = rd_u64(tr, data);
+  let ilen: u64 = rd_u64(tr, data);
+  let fcs: u64 = rd_u64(tr, data);
+  if (tr.ok == false) or (fm != PACK_FOOTER_MAGIC) or (fv != PACK_VERSION) { return false; };
+  if ioff < 16 { return false; };
+  if ioff > tp { return false; };
+  if ilen > (tp - ioff) { return false; };
+  if (ioff + ilen) != tp { return false; };
+  let cs: u64 = fnv64(str::sub(data, 0, tp));
+  if cs != fcs { return false; };
+  let idx: Slice(u8) = str::sub(data, ioff, tp);
+  let c0: PkgCur = PkgCur { pos: 0, ok: true };
+  let c: Mut(PkgCur) = mut_of(c0);
+  let count: u64 = rd_u64(c, idx);
+  if (c.ok == false) or (count > 10000000) { return false; };
+  let i: u64 = 0;
+  while (i < count) and c.ok {
+    let nm: Slice(u8) = rd_bytes(c, idx);
+    let off: u64 = rd_u64(c, idx);
+    let ln: u64 = rd_u64(c, idx);
+    let eh: u64 = rd_u64(c, idx);
+    if c.ok == false { return false; };
+    if nm.len == 0 { return false; };
+    if off < 16 { return false; };
+    if off > ioff { return false; };
+    if ln > (ioff - off) { return false; };
+    let payload: Slice(u8) = str::sub(data, off, off + ln);
+    if fnv64(payload) != eh { return false; };
+    entries.push(ArchEntry { name: nm, off: off, len: ln, hash: eh });
+    i = i + 1;
+  };
+  if c.ok == false { return false; };
+  if c.pos != idx.len { return false; };
+  return true;
+};
+
+let arch_entries_find = func(entries: Ref(Vec(ArchEntry)), name: Slice(u8)) -> i64 {
+  let i: u64 = 0;
+  while i < entries.len() {
+    let e: ArchEntry = entries.get(i);
+    if bytes_eq(e.name, name) { return i as i64; };
+    i = i + 1;
+  };
+  return -1 as i64;
+};
+
+let arch_srcs_has = func(srcs: Ref(Vec(ArchSrc)), name: Slice(u8)) -> bool {
+  let i: u64 = 0;
+  while i < srcs.len() {
+    let s: Ref(ArchSrc) = srcs.get_ref(i);
+    if bytes_eq(s.name.as_slice(), name) { return true; };
+    i = i + 1;
+  };
+  return false;
+};
+
+let arch_add_record = func(out: Mut(Vec(u8)), idxs: Mut(Vec(ArchIdx)), name: Slice(u8), payload: Slice(u8)) !{ OomErr } {
+  wr_bytes(out, name);
+  wr_u64(out, payload.len as u64);
+  let off: u64 = out.len();
+  out.extend_slice(payload);
+  let h: u64 = fnv64(payload);
+  let nm: Vec(u8) = Vec(u8)::new();
+  nm.extend_slice(name);
+  idxs.push(ArchIdx { name: reloc(nm), off: off, len: payload.len as u64, hash: h });
+};
+
+let arch_idx_drop = func(idxs: Mut(Vec(ArchIdx))) {
+  let i: u64 = 0;
+  while i < idxs.len() {
+    let im: Mut(ArchIdx) = idxs.get_mut(i);
+    im.name.drop();
+    i = i + 1;
+  };
+  idxs.drop();
+};
+
+let arch_srcs_drop = func(srcs: Mut(Vec(ArchSrc))) {
+  let i: u64 = 0;
+  while i < srcs.len() {
+    let sm: Mut(ArchSrc) = srcs.get_mut(i);
+    sm.name.drop();
+    sm.data.drop();
+    i = i + 1;
+  };
+  srcs.drop();
+};
+
+let arch_finish = func(out: Mut(Vec(u8)), idxs: Mut(Vec(ArchIdx))) !{ OomErr } {
+  let index_offset: u64 = out.len();
+  let idx: Vec(u8) = Vec(u8)::new();
+  wr_u64(mut_of(idx), idxs.len() as u64);
+  let i: u64 = 0;
+  while i < idxs.len() {
+    let e: Ref(ArchIdx) = idxs.get_ref(i);
+    wr_bytes(mut_of(idx), e.name.as_slice());
+    wr_u64(mut_of(idx), e.off);
+    wr_u64(mut_of(idx), e.len);
+    wr_u64(mut_of(idx), e.hash);
+    i = i + 1;
+  };
+  let index_len: u64 = idx.len() as u64;
+  out.extend_slice(idx.as_slice());
+  idx.drop();
+  let cs: u64 = fnv64(out.as_slice());
+  wr_u64(out, PACK_FOOTER_MAGIC);
+  wr_u64(out, PACK_VERSION);
+  wr_u64(out, index_offset);
+  wr_u64(out, index_len);
+  wr_u64(out, cs);
+};
+
+let arch_write_all = func(dir: Slice(u8), old_data: Slice(u8), old_entries: Ref(Vec(ArchEntry)), old_valid: bool, srcs: Ref(Vec(ArchSrc))) !{ OomErr } -> i64 {
+  let out: Vec(u8) = Vec(u8)::new();
+  wr_u64(mut_of(out), PACK_MAGIC);
+  wr_u64(mut_of(out), PACK_VERSION);
+  let idxs: Vec(ArchIdx) = Vec(ArchIdx)::new();
+  if old_valid {
+    let i: u64 = 0;
+    while i < old_entries.len() {
+      let e: ArchEntry = old_entries.get(i);
+      if arch_srcs_has(srcs, e.name) == false {
+        let payload: Slice(u8) = str::sub(old_data, e.off, e.off + e.len);
+        arch_add_record(mut_of(out), mut_of(idxs), e.name, payload);
+      };
+      i = i + 1;
+    };
+  };
+  let si: u64 = 0;
+  while si < srcs.len() {
+    let s: Ref(ArchSrc) = srcs.get_ref(si);
+    arch_add_record(mut_of(out), mut_of(idxs), s.name.as_slice(), s.data.as_slice());
+    si = si + 1;
+  };
+  arch_finish(mut_of(out), mut_of(idxs));
+  arch_idx_drop(mut_of(idxs));
+  let wrote: bool = atomic_write_file(dir, PACK_FILE_NAME, out.as_slice());
+  out.drop();
+  if wrote { return 1; };
+  return 0;
+};
+
+let arch_put = func(dir: Slice(u8), name: Slice(u8), payload: Slice(u8)) !{ OomErr } -> i64 {
+  let apath: Vec(u8) = Vec(u8)::new();
+  pack_path(dir, mut_of(apath));
+  let abuf: Vec(u8) = Vec(u8)::new();
+  let got: bool = fs::read_all_file(apath.as_slice(), mut_of(abuf));
+  apath.drop();
+  if got == false {
+    abuf.drop();
+    return -1;
+  };
+  let ents: Vec(ArchEntry) = Vec(ArchEntry)::new();
+  if arch_parse(abuf.as_slice(), mut_of(ents)) == false {
+    ents.drop();
+    abuf.drop();
+    return -1;
+  };
+  let srcs: Vec(ArchSrc) = Vec(ArchSrc)::new();
+  let nm: Vec(u8) = Vec(u8)::new();
+  nm.extend_slice(name);
+  let dt: Vec(u8) = Vec(u8)::new();
+  dt.extend_slice(payload);
+  srcs.push(ArchSrc { name: reloc(nm), data: reloc(dt) });
+  let rc: i64 = arch_write_all(dir, abuf.as_slice(), ref_of(ents), true, ref_of(srcs));
+  arch_srcs_drop(mut_of(srcs));
+  ents.drop();
+  abuf.drop();
+  return rc;
+};
+
+pub let pkg_init_dir = func(dir: Slice(u8)) !{ OomErr } -> bool {
+  return ensure_dir(dir);
+};
+
+let pack_fail = func(code: Slice(u8)) -> PkgPackRes {
+  return PkgPackRes { ok: false, err: code, packed: 0, removed: 0, entries: 0 };
+};
+
+pub let pkg_pack_dir = func(dir: Slice(u8)) !{ OomErr } -> PkgPackRes {
+  if ensure_dir(dir) == false { return pack_fail("ERR_IO"); };
+  let oldbuf: Vec(u8) = Vec(u8)::new();
+  let oldents: Vec(ArchEntry) = Vec(ArchEntry)::new();
+  let old_valid: bool = false;
+  if pack_exists(dir) {
+    let apath: Vec(u8) = Vec(u8)::new();
+    pack_path(dir, mut_of(apath));
+    let got: bool = fs::read_all_file(apath.as_slice(), mut_of(oldbuf));
+    apath.drop();
+    if got == false {
+      oldbuf.drop();
+      oldents.drop();
+      return pack_fail("ERR_IO");
+    };
+    if arch_parse(oldbuf.as_slice(), mut_of(oldents)) == false {
+      oldbuf.drop();
+      oldents.drop();
+      return pack_fail("ERR_BAD_ARCHIVE");
+    };
+    old_valid = true;
+  };
+  let names: Vec(u8) = Vec(u8)::new();
+  let from_scan: bool = dir_scan_names(dir, mut_of(names));
+  if from_scan == false {
+    let idxp: Vec(u8) = Vec(u8)::new();
+    path_build(dir, "index.txt", mut_of(idxp));
+    let goti: bool = fs::read_all_file(idxp.as_slice(), mut_of(names));
+    idxp.drop();
+    if goti == false { names.clear(); };
+  };
+  let srcs: Vec(ArchSrc) = Vec(ArchSrc)::new();
+  let st: u64 = 0;
+  let i: u64 = 0;
+  let bad_legacy: bool = false;
+  while i <= names.len() {
+    if (i == names.len()) or (names.as_slice()[i] == 10) {
+      if i > st {
+        let pname: Slice(u8) = str::sub(names.as_slice(), st, i);
+        let fname: Vec(u8) = Vec(u8)::new();
+        if from_scan {
+          fname.extend_slice(pname);
+        } else {
+          sanitize_name(pname, mut_of(fname));
+        };
+        let fpath: Vec(u8) = Vec(u8)::new();
+        path_build(dir, fname.as_slice(), mut_of(fpath));
+        fname.drop();
+        let pbuf: Vec(u8) = Vec(u8)::new();
+        let gotf: bool = fs::read_all_file(fpath.as_slice(), mut_of(pbuf));
+        fpath.drop();
+        if gotf == false {
+          bad_legacy = true;
+        } else {
+          let c0: PkgCur = PkgCur { pos: 0, ok: true };
+          let cur: Mut(PkgCur) = mut_of(c0);
+          let magic: u64 = rd_u64(cur, pbuf.as_slice());
+          let ver: u64 = rd_u64(cur, pbuf.as_slice());
+          let _kind: u8 = rd_u8(cur, pbuf.as_slice());
+          let pn: Slice(u8) = rd_bytes(cur, pbuf.as_slice());
+          if (cur.ok == false) or (magic != PKG_MAGIC) or (ver != PKG_VERSION) or (pn.len == 0) {
+            bad_legacy = true;
+            pbuf.drop();
+          } else {
+            let nv: Vec(u8) = Vec(u8)::new();
+            nv.extend_slice(pn);
+            srcs.push(ArchSrc { name: reloc(nv), data: reloc(pbuf) });
+          };
+        };
+      };
+      st = i + 1;
+    };
+    i = i + 1;
+  };
+  if bad_legacy {
+    names.drop();
+    arch_srcs_drop(mut_of(srcs));
+    oldents.drop();
+    oldbuf.drop();
+    return pack_fail("ERR_BAD_FORMAT");
+  };
+  let packed: u64 = srcs.len();
+  let rc: i64 = arch_write_all(dir, oldbuf.as_slice(), ref_of(oldents), old_valid, ref_of(srcs));
+  if rc != 1 {
+    names.drop();
+    arch_srcs_drop(mut_of(srcs));
+    oldents.drop();
+    oldbuf.drop();
+    if rc == -1 { return pack_fail("ERR_BAD_ARCHIVE"); };
+    return pack_fail("ERR_IO");
+  };
+  let removed: u64 = 0;
+  let si: u64 = 0;
+  let st2: u64 = 0;
+  while si <= names.len() {
+    if (si == names.len()) or (names.as_slice()[si] == 10) {
+      if si > st2 {
+        let fnm: Slice(u8) = str::sub(names.as_slice(), st2, si);
+        let fname2: Vec(u8) = Vec(u8)::new();
+        if from_scan {
+          fname2.extend_slice(fnm);
+        } else {
+          sanitize_name(fnm, mut_of(fname2));
+        };
+        let fp2: Vec(u8) = Vec(u8)::new();
+        path_build(dir, fname2.as_slice(), mut_of(fp2));
+        fname2.drop();
+        let rm: bool = fs::remove(Path::new(fp2.as_slice()));
+        fp2.drop();
+        if rm { removed = removed + 1; };
+      };
+      st2 = si + 1;
+    };
+    si = si + 1;
+  };
+  let entries: u64 = 0;
+  let ai: u64 = 0;
+  while ai < oldents.len() {
+    let oe: ArchEntry = oldents.get(ai);
+    if arch_srcs_has(ref_of(srcs), oe.name) == false { entries = entries + 1; };
+    ai = ai + 1;
+  };
+  entries = entries + packed;
+  arch_srcs_drop(mut_of(srcs));
+  oldents.drop();
+  oldbuf.drop();
+  names.drop();
+  return PkgPackRes { ok: true, err: "", packed: packed, removed: removed, entries: entries };
+};
+
+let index_has = func(buf: Slice(u8), name: Slice(u8)) -> bool {
+  let st: u64 = 0;
+  let i: u64 = 0;
+  while i <= buf.len {
+    if (i == buf.len) or (buf[i] == 10) {
+      let ln: u64 = i - st;
+      if ln == name.len {
+        let same: bool = true;
+        let k: u64 = 0;
+        while k < ln {
+          if buf[st + k] != name[k] { same = false; }
+          k = k + 1;
+        };
+        if same { return true; }
+      };
+      st = i + 1;
+    };
+    i = i + 1;
+  };
+  return false;
+};
+
+let index_add = func(dir: Slice(u8), name: Slice(u8)) !{ OomErr } -> bool {
+  if ensure_dir(dir) == false { return false; }
+  let idx: Vec(u8) = Vec(u8)::new();
+  path_build(dir, "index.txt", mut_of(idx));
+  let buf: Vec(u8) = Vec(u8)::new();
+  let got: bool = fs::read_all_file(idx.as_slice(), mut_of(buf));
+  if got and index_has(buf.as_slice(), name) {
+    buf.drop();
+    idx.drop();
+    return true;
+  };
+  if (buf.len() > 0) and (buf.as_slice()[buf.len() - 1] != 10) {
+    buf.push(10);
+  };
+  let i: u64 = 0;
+  while i < name.len {
+    buf.push(name[i]);
+    i = i + 1;
+  };
+  buf.push(10);
+  let ok: bool = fs::write_bytes(idx.as_slice(), buf.as_slice());
+  buf.drop();
+  idx.drop();
+  return ok;
+};
+
+let write_pkg_header = func(out: Mut(Vec(u8)), kind: u8, name: Slice(u8), hash: u64, fuel_hint: u64, required_effects: u64, target_old: u64, m: Ref(GraphStore), rid: u64) !{ OomErr } {
+  wr_u64(out, PKG_MAGIC);
+  wr_u64(out, PKG_VERSION);
+  wr_u8(out, kind);
+  wr_bytes(out, name);
+  wr_u64(out, hash);
+  wr_u64(out, fuel_hint);
+  wr_u64(out, required_effects);
+  wr_u64(out, target_old);
+  if kind == 0 {
+    let ins: Vec(TypeKind) = Vec(TypeKind)::new();
+    let outs: Vec(TypeKind) = Vec(TypeKind)::new();
+    let i: u64 = 0;
+    while i < m.nodes.len() {
+      let nd: NodeRec = m.nodes.get(i);
+      if nd.region == rid {
+        let is_in: bool = match nd.kind { NodeKind::RegionEntry => true, _ => false };
+        let is_out: bool = match nd.kind { NodeKind::RegionExit => true, _ => false };
+        if is_in or is_out {
+          let pi: u64 = 0;
+          while pi < nd.port_len {
+            let pr: PortRec = m.ports.get(nd.port_start + pi);
+            if is_in and (pr.polarity == Polarity::Out) { ins.push(pr.ty); }
+            if is_out and (pr.polarity == Polarity::In) { outs.push(pr.ty); }
+            pi = pi + 1;
+          };
+        };
+      };
+      i = i + 1;
+    };
+    wr_u64(out, ins.len());
+    let td: Vec(u8) = Vec(u8)::new();
+    let ii: u64 = 0;
+    while ii < ins.len() {
+      td.clear();
+      type_desc_append(m, ins.get(ii), mut_of(td));
+      wr_bytes(out, td.as_slice());
+      ii = ii + 1;
+    };
+    td.drop();
+    wr_u64(out, outs.len());
+    let tdo: Vec(u8) = Vec(u8)::new();
+    let oi: u64 = 0;
+    while oi < outs.len() {
+      tdo.clear();
+      type_desc_append(m, outs.get(oi), mut_of(tdo));
+      wr_bytes(out, tdo.as_slice());
+      oi = oi + 1;
+    };
+    tdo.drop();
+    ins.drop();
+    outs.drop();
+  } else {
+    wr_u64(out, 0);
+    wr_u64(out, 0);
+  };
+};
+
+let ser_types = func(m: Ref(GraphStore), out: Mut(Vec(u8))) !{ OomErr } {
+  wr_u64(out, m.types.defs.len());
+  let i: u64 = 0;
+  while i < m.types.defs.len() {
+    let td: Ref(TypeDef) = m.types.defs.get_ref(i);
+    wr_u64(out, i);
+    wr_u8(out, if td.is_enum { 1 } else { 0 });
+    wr_bytes(out, label_slice(m, Label { s: td.name_s, l: td.name_l }));
+    wr_u64(out, td.fields.len());
+    let fi: u64 = 0;
+    while fi < td.fields.len() {
+      let fd: Ref(FieldDef) = td.fields.get_ref(fi);
+      wr_bytes(out, label_slice(m, Label { s: fd.name_s, l: fd.name_l }));
+      write_ty(out, fd.ty);
+      fi = fi + 1;
+    };
+    wr_u64(out, td.variants.len());
+    let vi: u64 = 0;
+    while vi < td.variants.len() {
+      let vd: Ref(VariantDef) = td.variants.get_ref(vi);
+      wr_bytes(out, label_slice(m, Label { s: vd.name_s, l: vd.name_l }));
+      wr_u64(out, vd.payload.len());
+      let pi: u64 = 0;
+      while pi < vd.payload.len() {
+        write_ty(out, vd.payload.get(pi));
+        pi = pi + 1;
+      };
+      vi = vi + 1;
+    };
+    i = i + 1;
+  };
+};
+
+let region_kind_code = func(k: RegionKind) -> u8 {
+  return match k {
+    RegionKind::Root => 0,
+    RegionKind::GammaThen => 1,
+    RegionKind::GammaElse => 2,
+    RegionKind::ThetaBody => 3,
+  };
+};
+
+let region_kind_from = func(c: u8) -> RegionKind {
+  if c == 1 { return RegionKind::GammaThen; }
+  if c == 2 { return RegionKind::GammaElse; }
+  if c == 3 { return RegionKind::ThetaBody; }
+  return RegionKind::Root;
+};
+
+let ser_regions = func(m: Ref(GraphStore), clos: Ref(Vec(u64)), out: Mut(Vec(u8))) !{ OomErr } {
+  wr_u64(out, clos.len());
+  let i: u64 = 0;
+  while i < clos.len() {
+    let rid: u64 = clos.get(i);
+    let rr: RegionRec = m.regions.get(rid);
+    let p_old: u64 = rr.parent;
+    if vec_has(clos, p_old) == false { p_old = rid; }
+    wr_u64(out, rid);
+    wr_u64(out, p_old);
+    wr_u8(out, region_kind_code(rr.kind));
+    wr_u64(out, rr.required_effects);
+    wr_bytes(out, label_slice(m, rr.name));
+    wr_u8(out, if rr.committed { 1 } else { 0 });
+    i = i + 1;
+  };
+};
+
+let write_node_kind = func(out: Mut(Vec(u8)), k: NodeKind) !{ OomErr } {
+  match k {
+    NodeKind::RegionEntry => { wr_u8(out, 0); },
+    NodeKind::RegionExit => { wr_u8(out, 1); },
+    NodeKind::ConstI64(v) => { wr_u8(out, 2); wr_u64(out, v); },
+    NodeKind::Prim(op) => {
+      wr_u8(out, 3);
+      let c: u8 = match op {
+        PrimOp::Add => 0,
+        PrimOp::Sub => 1,
+        PrimOp::Mod => 2,
+        PrimOp::Eq => 3,
+        PrimOp::Lt => 4,
+        PrimOp::PrintI64 => 5,
+        PrimOp::Mul => 6,
+        PrimOp::Div => 7,
+        PrimOp::BitAnd => 8,
+        PrimOp::BitOr => 9,
+        PrimOp::BitXor => 10,
+        PrimOp::Shl => 11,
+        PrimOp::Shr => 12,
+        PrimOp::PutByte => 13,
+        PrimOp::BufAlloc => 14,
+        PrimOp::BufLoad => 15,
+        PrimOp::BufStore => 16,
+        PrimOp::BufFree => 17,
+        PrimOp::Ne => 18,
+        PrimOp::Le => 19,
+        PrimOp::Ge => 20,
+        PrimOp::GetByte => 21,
+      };
+      wr_u8(out, c);
+    },
+    NodeKind::Dup => { wr_u8(out, 4); },
+    NodeKind::Drop => { wr_u8(out, 5); },
+    NodeKind::Gamma => { wr_u8(out, 6); },
+    NodeKind::Theta => { wr_u8(out, 7); },
+    NodeKind::Perform(bit) => { wr_u8(out, 8); wr_u64(out, bit); },
+    NodeKind::StructMake(tid) => { wr_u8(out, 9); wr_u64(out, tid); },
+    NodeKind::StructGet(fr) => { wr_u8(out, 10); wr_u64(out, fr.type_id); wr_u64(out, fr.field_idx); },
+    NodeKind::EnumMake(vr) => { wr_u8(out, 11); wr_u64(out, vr.type_id); wr_u64(out, vr.variant_idx); },
+    NodeKind::EnumMakeEmpty(vr) => { wr_u8(out, 12); wr_u64(out, vr.type_id); wr_u64(out, vr.variant_idx); },
+    NodeKind::EnumPayload(pr) => {
+      wr_u8(out, 13);
+      wr_u64(out, pr.type_id);
+      wr_u64(out, pr.variant_idx);
+      wr_u64(out, pr.payload_idx);
+    },
+    NodeKind::EnumTag(tid) => { wr_u8(out, 14); wr_u64(out, tid); },
+    NodeKind::CallRegion(c) => { wr_u8(out, 15); wr_u64(out, c.target); wr_u64(out, c.mask); },
+  };
+};
+
+let ser_nodes = func(m: Ref(GraphStore), clos: Ref(Vec(u64)), out: Mut(Vec(u8))) !{ OomErr } {
+  let count: u64 = 0;
+  let ni: u64 = 0;
+  while ni < m.nodes.len() {
+    if vec_has(clos, m.nodes.get(ni).region) { count = count + 1; }
+    ni = ni + 1;
+  };
+  wr_u64(out, count);
+  ni = 0;
+  while ni < m.nodes.len() {
+    let nd: NodeRec = m.nodes.get(ni);
+    if vec_has(clos, nd.region) {
+      wr_u64(out, ni);
+      wr_u64(out, nd.region);
+      write_node_kind(out, nd.kind);
+      wr_u64(out, nd.child_a);
+      wr_u64(out, nd.child_b);
+      wr_bytes(out, label_slice(m, nd.label));
+      wr_u64(out, nd.port_len);
+      let pi: u64 = 0;
+      while pi < nd.port_len {
+        let pid: u64 = nd.port_start + pi;
+        let pr: PortRec = m.ports.get(pid);
+        wr_u64(out, pid);
+        wr_u8(out, if pr.polarity == Polarity::In { 0 } else { 1 });
+        write_ty(out, pr.ty);
+        wr_bytes(out, label_slice(m, pr.label));
+        pi = pi + 1;
+      };
+    };
+    ni = ni + 1;
+  };
+};
+
+let ser_wires = func(m: Ref(GraphStore), clos: Ref(Vec(u64)), out: Mut(Vec(u8))) !{ OomErr } {
+  let count: u64 = 0;
+  let wi: u64 = 0;
+  while wi < m.wires.len() {
+    let w: WireRec = m.wires.get(wi);
+    let sp: PortRec = m.ports.get(w.src_port);
+    let sn: NodeRec = m.nodes.get(sp.node);
+    if vec_has(clos, sn.region) { count = count + 1; }
+    wi = wi + 1;
+  };
+  wr_u64(out, count);
+  wi = 0;
+  while wi < m.wires.len() {
+    let w: WireRec = m.wires.get(wi);
+    let sp: PortRec = m.ports.get(w.src_port);
+    let sn: NodeRec = m.nodes.get(sp.node);
+    if vec_has(clos, sn.region) {
+      wr_u64(out, w.src_port);
+      wr_u64(out, w.dst_port);
+    };
+    wi = wi + 1;
+  };
+};
+
+let pub_fail = func(code: Slice(u8)) -> PkgPublishRes {
+  return PkgPublishRes { ok: false, err: code, hash: 0, required_effects: 0, skipped_slower: false };
+};
+
+let parse_pkg_fuel = func(data: Slice(u8), out_hash: Mut(u64), out_req: Mut(u64), out_fuel: Mut(u64)) -> bool {
+  let c0: PkgCur = PkgCur { pos: 0, ok: true };
+  let cur: Mut(PkgCur) = mut_of(c0);
+  let magic: u64 = rd_u64(cur, data);
+  let ver: u64 = rd_u64(cur, data);
+  let kind: u8 = rd_u8(cur, data);
+  let _pn: Slice(u8) = rd_bytes(cur, data);
+  let h: u64 = rd_u64(cur, data);
+  let fl: u64 = rd_u64(cur, data);
+  let rq: u64 = rd_u64(cur, data);
+  let _tid: u64 = rd_u64(cur, data);
+  let ok: bool = cur.ok and (magic == PKG_MAGIC) and (ver == PKG_VERSION) and (kind == 0) and (fl > 0);
+  if ok {
+    deref(out_hash) = h;
+    deref(out_req) = rq;
+    deref(out_fuel) = fl;
+  };
+  return ok;
+};
+
+let write_pkg_store = func(dir: Slice(u8), name: Slice(u8), file: Slice(u8)) !{ OomErr } -> u8 {
+  if pack_exists(dir) {
+    let r: i64 = arch_put(dir, name, file);
+    if r == 1 { return 1; };
+    if r < 0 { return 2; };
+    return 0;
+  };
+  let fname: Vec(u8) = Vec(u8)::new();
+  sanitize_name(name, mut_of(fname));
+  let wrote: bool = atomic_write_file(dir, fname.as_slice(), file);
+  fname.drop();
+  if wrote { return 1; };
+  return 0;
+};
+
+let existing_pkg_fuel = func(dir: Slice(u8), name: Slice(u8), out_hash: Mut(u64), out_req: Mut(u64), out_fuel: Mut(u64), out_bad: Mut(bool)) !{ OomErr } -> bool {
+  if pack_exists(dir) {
+    let apath: Vec(u8) = Vec(u8)::new();
+    pack_path(dir, mut_of(apath));
+    let abuf: Vec(u8) = Vec(u8)::new();
+    let gota: bool = fs::read_all_file(apath.as_slice(), mut_of(abuf));
+    apath.drop();
+    if gota == false {
+      abuf.drop();
+      deref(out_bad) = true;
+      return false;
+    };
+    let ents: Vec(ArchEntry) = Vec(ArchEntry)::new();
+    if arch_parse(abuf.as_slice(), mut_of(ents)) == false {
+      ents.drop();
+      abuf.drop();
+      deref(out_bad) = true;
+      return false;
+    };
+    let idx: i64 = arch_entries_find(ref_of(ents), name);
+    if idx >= 0 {
+      let en: ArchEntry = ents.get(idx as u64);
+      let pdata: Slice(u8) = str::sub(abuf.as_slice(), en.off, en.off + en.len);
+      let okp: bool = parse_pkg_fuel(pdata, out_hash, out_req, out_fuel);
+      ents.drop();
+      abuf.drop();
+      return okp;
+    };
+    ents.drop();
+    abuf.drop();
+  };
+  let fname: Vec(u8) = Vec(u8)::new();
+  sanitize_name(name, mut_of(fname));
+  let fpath: Vec(u8) = Vec(u8)::new();
+  path_build(dir, fname.as_slice(), mut_of(fpath));
+  fname.drop();
+  let ebuf: Vec(u8) = Vec(u8)::new();
+  let got: bool = fs::read_all_file(fpath.as_slice(), mut_of(ebuf));
+  fpath.drop();
+  if got == false {
+    ebuf.drop();
+    return false;
+  };
+  let ok: bool = parse_pkg_fuel(ebuf.as_slice(), out_hash, out_req, out_fuel);
+  ebuf.drop();
+  return ok;
+};
+
+pub let pkg_publish_topology_gate = func(m: Ref(GraphStore), dir: Slice(u8), name: Slice(u8), rid: u64, fuel_hint: u64, only_if_faster: bool, candidate_fuel: u64) !{ OomErr } -> PkgPublishRes {
+  if (name.len == 0) or (rid >= m.regions.len()) { return pub_fail("ERR_BAD_REGION"); }
+  let rr: RegionRec = m.regions.get(rid);
+  if rr.committed == false { return pub_fail("ERR_NOT_COMMITTED"); }
+  if ensure_dir(dir) == false { return pub_fail("ERR_IO"); };
+  if only_if_faster {
+    let efuel: u64 = 0;
+    let ehash: u64 = 0;
+    let ereq: u64 = 0;
+    let badarc: bool = false;
+    let _have: bool = existing_pkg_fuel(dir, name, mut_of(ehash), mut_of(ereq), mut_of(efuel), mut_of(badarc));
+    if badarc { return pub_fail("ERR_BAD_ARCHIVE"); };
+    if (efuel > 0) and (candidate_fuel >= efuel) {
+      return PkgPublishRes { ok: true, err: "", hash: ehash, required_effects: ereq, skipped_slower: true };
+    };
+  };
+  let clos: Vec(u64) = build_closure(m, rid);
+  let payload: Vec(u8) = Vec(u8)::new();
+  ser_types(m, mut_of(payload));
+  ser_regions(m, ref_of(clos), mut_of(payload));
+  ser_nodes(m, ref_of(clos), mut_of(payload));
+  ser_wires(m, ref_of(clos), mut_of(payload));
+  let h: u64 = fnv64(payload.as_slice());
+  let file: Vec(u8) = Vec(u8)::new();
+  write_pkg_header(mut_of(file), 0, name, h, fuel_hint, rr.required_effects, rid, m, rid);
+  wr_u64(mut_of(file), payload.len() as u64);
+  file.extend_slice(payload.as_slice());
+  let ws: u8 = write_pkg_store(dir, name, file.as_slice());
+  file.drop();
+  payload.drop();
+  clos.drop();
+  if ws == 2 { return pub_fail("ERR_BAD_ARCHIVE"); };
+  if ws == 0 { return pub_fail("ERR_IO"); };
+  return PkgPublishRes { ok: true, err: "", hash: h, required_effects: rr.required_effects, skipped_slower: false };
+};
+
+pub let pkg_publish_topology = func(m: Ref(GraphStore), dir: Slice(u8), name: Slice(u8), rid: u64, fuel_hint: u64) !{ OomErr } -> PkgPublishRes {
+  return pkg_publish_topology_gate(m, dir, name, rid, fuel_hint, false, 0);
+};
+
+let RawField = struct { name: Slice(u8), ty: TypeKind };
+let RawVariant = struct { name: Slice(u8), payload: Vec(TypeKind) };
+let RawType = struct {
+  old_id: u64,
+  is_enum: bool,
+  name: Slice(u8),
+  fields: Vec(RawField),
+  variants: Vec(RawVariant)
+};
+let RawRegion = struct {
+  old_id: u64,
+  parent_old: u64,
+  kind: RegionKind,
+  effects: u64,
+  name: Slice(u8),
+  committed: bool
+};
+
+let read_header_fields = func(cur: Mut(PkgCur), data: Slice(u8)) -> Slice(u8) {
+  return rd_bytes(cur, data);
+};
+
+let load_payload = func(m: Mut(GraphStore), data: Slice(u8), package_name: Slice(u8), target_old: u64) !{ OomErr } -> u64 {
+  let cur0: PkgCur = PkgCur { pos: 0, ok: true };
+  let cur: Mut(PkgCur) = mut_of(cur0);
+  let ty_olds: Vec(u64) = Vec(u64)::new();
+  let ty_news: Vec(u64) = Vec(u64)::new();
+  let reg_olds: Vec(u64) = Vec(u64)::new();
+  let reg_news: Vec(u64) = Vec(u64)::new();
+  let port_olds: Vec(u64) = Vec(u64)::new();
+  let port_news: Vec(u64) = Vec(u64)::new();
+  let type_count: u64 = rd_u64(cur, data);
+  let raw_types: Vec(RawType) = Vec(RawType)::new();
+  let ti: u64 = 0;
+  while (ti < type_count) and cur.ok {
+    let old_id: u64 = rd_u64(cur, data);
+    let is_enum: bool = rd_u8(cur, data) != 0;
+    let tnm: Slice(u8) = rd_bytes(cur, data);
+    let fc: u64 = rd_u64(cur, data);
+    let fields: Vec(RawField) = Vec(RawField)::new();
+    let fi: u64 = 0;
+    while (fi < fc) and cur.ok {
+      let fnm: Slice(u8) = rd_bytes(cur, data);
+      let fty: TypeKind = read_ty(cur, data);
+      fields.push(RawField { name: fnm, ty: fty });
+      fi = fi + 1;
+    };
+    let vc: u64 = rd_u64(cur, data);
+    let variants: Vec(RawVariant) = Vec(RawVariant)::new();
+    let vi: u64 = 0;
+    while (vi < vc) and cur.ok {
+      let vnm: Slice(u8) = rd_bytes(cur, data);
+      let pc: u64 = rd_u64(cur, data);
+      let payload: Vec(TypeKind) = Vec(TypeKind)::new();
+      let pi: u64 = 0;
+      while (pi < pc) and cur.ok {
+        let pt: TypeKind = read_ty(cur, data);
+        payload.push(pt);
+        pi = pi + 1;
+      };
+      variants.push(RawVariant { name: vnm, payload: reloc(payload) });
+      vi = vi + 1;
+    };
+    raw_types.push(RawType { old_id: old_id, is_enum: is_enum, name: tnm, fields: reloc(fields), variants: reloc(variants) });
+    ti = ti + 1;
+  };
+  let i: u64 = 0;
+  while (i < raw_types.len()) and cur.ok {
+    let rt: Ref(RawType) = raw_types.get_ref(i);
+    let existing: i64 = find_type_by_name(ref_of(deref(m)), rt.name);
+    if existing >= 0 {
+      map_put(mut_of(ty_olds), mut_of(ty_news), rt.old_id, existing as u64);
+    } else if rt.is_enum {
+      let vars: Vec(VariantDef) = Vec(VariantDef)::new();
+      let vi: u64 = 0;
+      while vi < rt.variants.len() {
+        let rv: Ref(RawVariant) = rt.variants.get_ref(vi);
+        let pl: Vec(TypeKind) = Vec(TypeKind)::new();
+        let pi: u64 = 0;
+        while pi < rv.payload.len() {
+          pl.push(remap_ty(rv.payload.get(pi), ref_of(ty_olds), ref_of(ty_news)));
+          pi = pi + 1;
+        };
+        let lab: Label = intern_label(m, rv.name);
+        vars.push(VariantDef { name_s: lab.s, name_l: lab.l, payload: reloc(pl) });
+        vi = vi + 1;
+      };
+      let tid: u64 = add_enum_type(m, rt.name, vars);
+      map_put(mut_of(ty_olds), mut_of(ty_news), rt.old_id, tid);
+    } else {
+      let flds: Vec(FieldDef) = Vec(FieldDef)::new();
+      let fi: u64 = 0;
+      while fi < rt.fields.len() {
+        let rf: Ref(RawField) = rt.fields.get_ref(fi);
+        let lab: Label = intern_label(m, rf.name);
+        let fty: TypeKind = remap_ty(rf.ty, ref_of(ty_olds), ref_of(ty_news));
+        flds.push(FieldDef { name_s: lab.s, name_l: lab.l, ty: fty });
+        fi = fi + 1;
+      };
+      let tid2: u64 = add_struct_type(m, rt.name, flds);
+      map_put(mut_of(ty_olds), mut_of(ty_news), rt.old_id, tid2);
+    };
+    i = i + 1;
+  };
+  let region_count: u64 = rd_u64(cur, data);
+  let raw_regions: Vec(RawRegion) = Vec(RawRegion)::new();
+  let ri: u64 = 0;
+  while (ri < region_count) and cur.ok {
+    let old_id: u64 = rd_u64(cur, data);
+    let parent_old: u64 = rd_u64(cur, data);
+    let kind: RegionKind = region_kind_from(rd_u8(cur, data));
+    let eff: u64 = rd_u64(cur, data);
+    let rnm: Slice(u8) = rd_bytes(cur, data);
+    let committed: bool = rd_u8(cur, data) != 0;
+    raw_regions.push(RawRegion { old_id: old_id, parent_old: parent_old, kind: kind, effects: eff, name: rnm, committed: committed });
+    ri = ri + 1;
+  };
+  ri = 0;
+  while ri < raw_regions.len() {
+    let rr: Ref(RawRegion) = raw_regions.get_ref(ri);
+    let nr: u64 = add_region(m, 0, rr.kind);
+    set_region_name(m, nr, rr.name);
+    let rm: Mut(RegionRec) = m.regions.get_mut(nr);
+    rm.required_effects = rr.effects;
+    rm.committed = rr.committed;
+    map_put(mut_of(reg_olds), mut_of(reg_news), rr.old_id, nr);
+    ri = ri + 1;
+  };
+  ri = 0;
+  while ri < raw_regions.len() {
+    let rr: Ref(RawRegion) = raw_regions.get_ref(ri);
+    let pid: i64 = map_get(ref_of(reg_olds), ref_of(reg_news), rr.parent_old);
+    let nid: u64 = map_get(ref_of(reg_olds), ref_of(reg_news), rr.old_id) as u64;
+    let rm: Mut(RegionRec) = m.regions.get_mut(nid);
+    if pid >= 0 { rm.parent = pid as u64; } else { rm.parent = nid; };
+    ri = ri + 1;
+  };
+  let node_count: u64 = rd_u64(cur, data);
+  let ni: u64 = 0;
+  while (ni < node_count) and cur.ok {
+    let old_nid: u64 = rd_u64(cur, data);
+    let old_rid: u64 = rd_u64(cur, data);
+    let ktag: u8 = rd_u8(cur, data);
+    let k: NodeKind = match ktag {
+      0 => NodeKind::RegionEntry,
+      1 => NodeKind::RegionExit,
+      2 => { let v: u64 = rd_u64(cur, data); NodeKind::ConstI64(v) },
+      3 => {
+        let pc: u8 = rd_u8(cur, data);
+        NodeKind::Prim(if pc == 0 { PrimOp::Add } else if pc == 1 { PrimOp::Sub } else if pc == 2 { PrimOp::Mod } else if pc == 3 { PrimOp::Eq } else if pc == 4 { PrimOp::Lt } else if pc == 5 { PrimOp::PrintI64 } else if pc == 6 { PrimOp::Mul } else if pc == 7 { PrimOp::Div } else if pc == 8 { PrimOp::BitAnd } else if pc == 9 { PrimOp::BitOr } else if pc == 10 { PrimOp::BitXor } else if pc == 11 { PrimOp::Shl } else if pc == 12 { PrimOp::Shr } else if pc == 13 { PrimOp::PutByte } else if pc == 14 { PrimOp::BufAlloc } else if pc == 15 { PrimOp::BufLoad } else if pc == 16 { PrimOp::BufStore } else if pc == 17 { PrimOp::BufFree } else if pc == 18 { PrimOp::Ne } else if pc == 19 { PrimOp::Le } else if pc == 20 { PrimOp::Ge } else { PrimOp::GetByte })
+      },
+      4 => NodeKind::Dup,
+      5 => NodeKind::Drop,
+      6 => NodeKind::Gamma,
+      7 => NodeKind::Theta,
+      8 => { let bit: u64 = rd_u64(cur, data); NodeKind::Perform(bit) },
+      9 => {
+        let ot: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(ty_olds), ref_of(ty_news), ot);
+        NodeKind::StructMake(if nt >= 0 { nt as u64 } else { ot })
+      },
+      10 => {
+        let ot: u64 = rd_u64(cur, data);
+        let fi: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(ty_olds), ref_of(ty_news), ot);
+        NodeKind::StructGet(FieldRef { type_id: if nt >= 0 { nt as u64 } else { ot }, field_idx: fi })
+      },
+      11 => {
+        let ot: u64 = rd_u64(cur, data);
+        let vi: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(ty_olds), ref_of(ty_news), ot);
+        NodeKind::EnumMake(VariantRef { type_id: if nt >= 0 { nt as u64 } else { ot }, variant_idx: vi })
+      },
+      12 => {
+        let ot: u64 = rd_u64(cur, data);
+        let vi: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(ty_olds), ref_of(ty_news), ot);
+        NodeKind::EnumMakeEmpty(VariantRef { type_id: if nt >= 0 { nt as u64 } else { ot }, variant_idx: vi })
+      },
+      13 => {
+        let ot: u64 = rd_u64(cur, data);
+        let vi: u64 = rd_u64(cur, data);
+        let pi: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(ty_olds), ref_of(ty_news), ot);
+        NodeKind::EnumPayload(EnumPayloadRef { type_id: if nt >= 0 { nt as u64 } else { ot }, variant_idx: vi, payload_idx: pi })
+      },
+      14 => {
+        let ot: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(ty_olds), ref_of(ty_news), ot);
+        NodeKind::EnumTag(if nt >= 0 { nt as u64 } else { ot })
+      },
+      _ => {
+        let ot: u64 = rd_u64(cur, data);
+        let mask: u64 = rd_u64(cur, data);
+        let nt: i64 = map_get(ref_of(reg_olds), ref_of(reg_news), ot);
+        NodeKind::CallRegion(CallRef { target: if nt >= 0 { nt as u64 } else { ot }, mask: mask })
+      },
+    };
+    let ca_old: u64 = rd_u64(cur, data);
+    let cb_old: u64 = rd_u64(cur, data);
+    let nlabel: Slice(u8) = rd_bytes(cur, data);
+    let mca: i64 = map_get(ref_of(reg_olds), ref_of(reg_news), ca_old);
+    let mcb: i64 = map_get(ref_of(reg_olds), ref_of(reg_news), cb_old);
+    let new_rid: i64 = map_get(ref_of(reg_olds), ref_of(reg_news), old_rid);
+    if (new_rid >= 0) and cur.ok {
+      let nid: u64 = add_node(m, new_rid as u64, k, if mca >= 0 { mca as u64 } else { 0 }, if mcb >= 0 { mcb as u64 } else { 0 });
+      if nlabel.len > 0 { set_node_label(m, nid, nlabel); };
+      let pc_all: u64 = rd_u64(cur, data);
+      let pi2: u64 = 0;
+      while (pi2 < pc_all) and cur.ok {
+        let old_pid: u64 = rd_u64(cur, data);
+        let pol: Polarity = if rd_u8(cur, data) == 0 { Polarity::In } else { Polarity::Out };
+        let pty: TypeKind = remap_ty(read_ty(cur, data), ref_of(ty_olds), ref_of(ty_news));
+        let plabel: Slice(u8) = rd_bytes(cur, data);
+        let npid: u64 = add_port(m, nid, pol, pty);
+        if plabel.len > 0 { set_port_label(m, npid, plabel); };
+        map_put(mut_of(port_olds), mut_of(port_news), old_pid, npid);
+        pi2 = pi2 + 1;
+      };
+      let _unused_old_nid: u64 = old_nid;
+    } else {
+      let pc_skip: u64 = rd_u64(cur, data);
+      let pi3: u64 = 0;
+      while (pi3 < pc_skip) and cur.ok {
+        let _op: u64 = rd_u64(cur, data);
+        let _pol: u8 = rd_u8(cur, data);
+        let _ty: TypeKind = read_ty(cur, data);
+        let _pl: Slice(u8) = rd_bytes(cur, data);
+        pi3 = pi3 + 1;
+      };
+    };
+    ni = ni + 1;
+  };
+  let wire_count: u64 = rd_u64(cur, data);
+  let wi: u64 = 0;
+  while (wi < wire_count) and cur.ok {
+    let old_s: u64 = rd_u64(cur, data);
+    let old_d: u64 = rd_u64(cur, data);
+    let ns: i64 = map_get(ref_of(port_olds), ref_of(port_news), old_s);
+    let ndp: i64 = map_get(ref_of(port_olds), ref_of(port_news), old_d);
+    if (ns >= 0) and (ndp >= 0) and cur.ok {
+      m.wires.push(WireRec { src_port: ns as u64, dst_port: ndp as u64 });
+      let sm: Mut(PortRec) = m.ports.get_mut(ns as u64);
+      sm.wired = true;
+      let dm: Mut(PortRec) = m.ports.get_mut(ndp as u64);
+      dm.wired = true;
+    };
+    wi = wi + 1;
+  };
+  let target_new: i64 = map_get(ref_of(reg_olds), ref_of(reg_news), target_old);
+  let out_rid: u64 = if target_new >= 0 { target_new as u64 } else { 0 };
+  if (cur.ok == false) or (target_new < 0) {
+    port_olds.drop();
+    port_news.drop();
+    reg_olds.drop();
+    reg_news.drop();
+    ty_olds.drop();
+    ty_news.drop();
+    let rti: u64 = 0;
+    while rti < raw_types.len() {
+      let rtm: Mut(RawType) = raw_types.get_mut(rti);
+      rtm.fields.drop();
+      let rvi: u64 = 0;
+      while rvi < rtm.variants.len() {
+        let rvm: Mut(RawVariant) = rtm.variants.get_mut(rvi);
+        rvm.payload.drop();
+        rvi = rvi + 1;
+      };
+      rtm.variants.drop();
+      rti = rti + 1;
+    };
+    raw_types.drop();
+    raw_regions.drop();
+    return 0;
+  };
+  if package_name.len > 0 {
+    set_region_name(m, out_rid, package_name);
+  };
+  let trm: Mut(RegionRec) = m.regions.get_mut(out_rid);
+  trm.committed = true;
+  port_olds.drop();
+  port_news.drop();
+  reg_olds.drop();
+  reg_news.drop();
+  ty_olds.drop();
+  ty_news.drop();
+  let rti2: u64 = 0;
+  while rti2 < raw_types.len() {
+    let rtm2: Mut(RawType) = raw_types.get_mut(rti2);
+    rtm2.fields.drop();
+    let rvi2: u64 = 0;
+    while rvi2 < rtm2.variants.len() {
+      let rvm2: Mut(RawVariant) = rtm2.variants.get_mut(rvi2);
+      rvm2.payload.drop();
+      rvi2 = rvi2 + 1;
+    };
+    rtm2.variants.drop();
+    rti2 = rti2 + 1;
+  };
+  raw_types.drop();
+  raw_regions.drop();
+  return out_rid;
+};
+
+let read_file_buf = func(path: Slice(u8), buf: Mut(Vec(u8))) -> bool {
+  buf.clear();
+  return fs::read_all_file(path, buf);
+};
+
+let parse_header_begin = func(cur: Mut(PkgCur), data: Slice(u8)) -> bool {
+  let magic: u64 = rd_u64(cur, data);
+  let ver: u64 = rd_u64(cur, data);
+  let _kind: u8 = rd_u8(cur, data);
+  let _name: Slice(u8) = rd_bytes(cur, data);
+  let _hash: u64 = rd_u64(cur, data);
+  let _fuel: u64 = rd_u64(cur, data);
+  let _req: u64 = rd_u64(cur, data);
+  let _tid: u64 = rd_u64(cur, data);
+  return cur.ok and (magic == PKG_MAGIC) and (ver == PKG_VERSION);
+};
+
+let skip_type_list = func(cur: Mut(PkgCur), data: Slice(u8)) -> bool {
+  let n: u64 = rd_u64(cur, data);
+  let i: u64 = 0;
+  while (i < n) and cur.ok {
+    let _s: Slice(u8) = rd_bytes(cur, data);
+    i = i + 1;
+  };
+  return cur.ok;
+};
+
+let load_fail = func(code: Slice(u8)) -> PkgLoadRes {
+  return PkgLoadRes { ok: false, err: code, region_id: 0, is_macro: false, macro_name: "", required_effects: 0, fuel_hint: 0, macro_count: 0 };
+};
+
+let load_pkg_bytes = func(m: Mut(GraphStore), data: Slice(u8), name: Slice(u8)) !{ OomErr } -> PkgLoadRes {
+  let cur0: PkgCur = PkgCur { pos: 0, ok: true };
+  let cur: Mut(PkgCur) = mut_of(cur0);
+  let magic: u64 = rd_u64(cur, data);
+  let ver: u64 = rd_u64(cur, data);
+  let kind: u8 = rd_u8(cur, data);
+  let pname: Slice(u8) = rd_bytes(cur, data);
+  let hash: u64 = rd_u64(cur, data);
+  let fuel: u64 = rd_u64(cur, data);
+  let req: u64 = rd_u64(cur, data);
+  let target_old: u64 = rd_u64(cur, data);
+  if (cur.ok == false) or (magic != PKG_MAGIC) or (ver != PKG_VERSION) {
+    return load_fail("ERR_BAD_FORMAT");
+  };
+  let in_ok: bool = skip_type_list(cur, data);
+  let out_ok: bool = skip_type_list(cur, data);
+  let payload_len: u64 = rd_u64(cur, data);
+  if (cur.ok == false) or (in_ok == false) or (out_ok == false) or ((data.len - cur.pos) < payload_len) {
+    return load_fail("ERR_BAD_FORMAT");
+  };
+  let payload: Slice(u8) = str::sub(data, cur.pos, cur.pos + payload_len);
+  if kind != 0 { return load_fail("ERR_BAD_FORMAT"); };
+  let rid: u64 = load_payload(m, payload, pname, target_old);
+  let ok: bool = rid < m.regions.len();
+  if (ok == false) { return load_fail("ERR_BAD_PAYLOAD"); };
+  return PkgLoadRes { ok: true, err: "", region_id: rid, is_macro: false, macro_name: "", required_effects: req, fuel_hint: fuel, macro_count: 0 };
+};
+
+pub let pkg_load_topology_into = func(m: Mut(GraphStore), dir: Slice(u8), name: Slice(u8)) !{ OomErr } -> PkgLoadRes {
+  if name.len == 0 { return load_fail("ERR_BAD_NAME"); }
+  let existing: i64 = find_region_by_name(ref_of(deref(m)), name);
+  if existing >= 0 {
+    let rr: RegionRec = m.regions.get(existing as u64);
+    return PkgLoadRes { ok: true, err: "", region_id: existing as u64, is_macro: false, macro_name: "", required_effects: rr.required_effects, fuel_hint: 0, macro_count: 0 };
+  };
+  if pack_exists(dir) {
+    let apath: Vec(u8) = Vec(u8)::new();
+    pack_path(dir, mut_of(apath));
+    let abuf: Vec(u8) = Vec(u8)::new();
+    let gota: bool = fs::read_all_file(apath.as_slice(), mut_of(abuf));
+    apath.drop();
+    if gota == false {
+      abuf.drop();
+      return load_fail("ERR_BAD_ARCHIVE");
+    };
+    let ents: Vec(ArchEntry) = Vec(ArchEntry)::new();
+    if arch_parse(abuf.as_slice(), mut_of(ents)) == false {
+      ents.drop();
+      abuf.drop();
+      return load_fail("ERR_BAD_ARCHIVE");
+    };
+    let idx: i64 = arch_entries_find(ref_of(ents), name);
+    if idx >= 0 {
+      let en: ArchEntry = ents.get(idx as u64);
+      let pdata: Slice(u8) = str::sub(abuf.as_slice(), en.off, en.off + en.len);
+      let res: PkgLoadRes = load_pkg_bytes(m, pdata, name);
+      ents.drop();
+      abuf.drop();
+      return res;
+    };
+    ents.drop();
+    abuf.drop();
+  };
+  let fname: Vec(u8) = Vec(u8)::new();
+  sanitize_name(name, mut_of(fname));
+  let fpath: Vec(u8) = Vec(u8)::new();
+  path_build(dir, fname.as_slice(), mut_of(fpath));
+  fname.drop();
+  let buf: Vec(u8) = Vec(u8)::new();
+  let got: bool = read_file_buf(fpath.as_slice(), mut_of(buf));
+  fpath.drop();
+  if got == false {
+    buf.drop();
+    return load_fail("ERR_NOT_FOUND");
+  };
+  let res2: PkgLoadRes = load_pkg_bytes(m, buf.as_slice(), name);
+  buf.drop();
+  return res2;
+};
+
+pub let pkg_publish_blob = func(dir: Slice(u8), name: Slice(u8), kind: u8, payload: Slice(u8), fuel_hint: u64) !{ OomErr } -> PkgPublishRes {
+  if (name.len == 0) or (payload.len == 0) { return pub_fail("ERR_BAD_NAME"); }
+  if ensure_dir(dir) == false { return pub_fail("ERR_IO"); };
+  let h: u64 = fnv64(payload);
+  let file: Vec(u8) = Vec(u8)::new();
+  wr_u64(mut_of(file), PKG_MAGIC);
+  wr_u64(mut_of(file), PKG_VERSION);
+  wr_u8(mut_of(file), kind);
+  wr_bytes(mut_of(file), name);
+  wr_u64(mut_of(file), h);
+  wr_u64(mut_of(file), fuel_hint);
+  wr_u64(mut_of(file), 0);
+  wr_u64(mut_of(file), 0);
+  wr_u64(mut_of(file), 0);
+  wr_u64(mut_of(file), 0);
+  wr_u64(mut_of(file), payload.len as u64);
+  file.extend_slice(payload);
+  let ws: u8 = write_pkg_store(dir, name, file.as_slice());
+  file.drop();
+  if ws == 2 { return pub_fail("ERR_BAD_ARCHIVE"); };
+  if ws == 0 { return pub_fail("ERR_IO"); };
+  return PkgPublishRes { ok: true, err: "", hash: h, required_effects: 0, skipped_slower: false };
+};
+
+let parse_blob_bytes = func(data: Slice(u8), out_payload: Mut(Vec(u8)), out_kind: Mut(u64), out_fuel: Mut(u64)) !{ OomErr } -> Slice(u8) {
+  let c0: PkgCur = PkgCur { pos: 0, ok: true };
+  let cur: Mut(PkgCur) = mut_of(c0);
+  let magic: u64 = rd_u64(cur, data);
+  let ver: u64 = rd_u64(cur, data);
+  let kind: u8 = rd_u8(cur, data);
+  let _pn: Slice(u8) = rd_bytes(cur, data);
+  let _hash: u64 = rd_u64(cur, data);
+  let fuel: u64 = rd_u64(cur, data);
+  let _req: u64 = rd_u64(cur, data);
+  let _tid: u64 = rd_u64(cur, data);
+  if (cur.ok == false) or (magic != PKG_MAGIC) or (ver != PKG_VERSION) {
+    return "ERR_BAD_FORMAT";
+  };
+  let in_ok: bool = skip_type_list(cur, data);
+  let out_ok: bool = skip_type_list(cur, data);
+  let plen: u64 = rd_u64(cur, data);
+  if (cur.ok == false) or (in_ok == false) or (out_ok == false) or ((data.len - cur.pos) < plen) {
+    return "ERR_BAD_FORMAT";
+  };
+  out_payload.extend_slice(str::sub(data, cur.pos, cur.pos + plen));
+  deref(out_kind) = kind as u64;
+  deref(out_fuel) = fuel;
+  return "";
+};
+
+pub let pkg_load_blob = func(dir: Slice(u8), name: Slice(u8), out_payload: Mut(Vec(u8)), out_kind: Mut(u64), out_fuel: Mut(u64), out_err: Mut(Slice(u8))) !{ OomErr } -> bool {
+  if name.len == 0 {
+    deref(out_err) = "ERR_BAD_NAME";
+    return false;
+  };
+  if pack_exists(dir) {
+    let apath: Vec(u8) = Vec(u8)::new();
+    pack_path(dir, mut_of(apath));
+    let abuf: Vec(u8) = Vec(u8)::new();
+    let gota: bool = fs::read_all_file(apath.as_slice(), mut_of(abuf));
+    apath.drop();
+    if gota == false {
+      abuf.drop();
+      deref(out_err) = "ERR_BAD_ARCHIVE";
+      return false;
+    };
+    let ents: Vec(ArchEntry) = Vec(ArchEntry)::new();
+    if arch_parse(abuf.as_slice(), mut_of(ents)) == false {
+      ents.drop();
+      abuf.drop();
+      deref(out_err) = "ERR_BAD_ARCHIVE";
+      return false;
+    };
+    let idx: i64 = arch_entries_find(ref_of(ents), name);
+    if idx >= 0 {
+      let en: ArchEntry = ents.get(idx as u64);
+      let pdata: Slice(u8) = str::sub(abuf.as_slice(), en.off, en.off + en.len);
+      let err: Slice(u8) = parse_blob_bytes(pdata, out_payload, out_kind, out_fuel);
+      ents.drop();
+      abuf.drop();
+      if err.len > 0 {
+        deref(out_err) = err;
+        return false;
+      };
+      deref(out_err) = "";
+      return true;
+    };
+    ents.drop();
+    abuf.drop();
+  };
+  let fname: Vec(u8) = Vec(u8)::new();
+  sanitize_name(name, mut_of(fname));
+  let fpath: Vec(u8) = Vec(u8)::new();
+  path_build(dir, fname.as_slice(), mut_of(fpath));
+  fname.drop();
+  let buf: Vec(u8) = Vec(u8)::new();
+  let got: bool = read_file_buf(fpath.as_slice(), mut_of(buf));
+  fpath.drop();
+  if got == false {
+    buf.drop();
+    deref(out_err) = "ERR_NOT_FOUND";
+    return false;
+  };
+  let err2: Slice(u8) = parse_blob_bytes(buf.as_slice(), out_payload, out_kind, out_fuel);
+  buf.drop();
+  if err2.len > 0 {
+    deref(out_err) = err2;
+    return false;
+  };
+  deref(out_err) = "";
+  return true;
+};
+
+let append_macro_sig = func(out: Mut(Vec(u8)), entry: Slice(u8)) !{ OomErr } -> bool {
+  let c0: PkgCur = PkgCur { pos: 0, ok: true };
+  let c: Mut(PkgCur) = mut_of(c0);
+  let nm: Slice(u8) = rd_bytes(c, entry);
+  let pc: u64 = rd_u64(c, entry);
+  if c.ok == false { return false; };
+  let base: Slice(u8) = nm;
+  let i: u64 = 0;
+  while i < nm.len {
+    if nm[i] == '/' { base = str::sub(nm, i + 1, nm.len); };
+    i = i + 1;
+  };
+  out.push('"');
+  out.extend_slice(base);
+  out.push('(');
+  let j: u64 = 0;
+  while (j < pc) and c.ok {
+    let p: Slice(u8) = rd_bytes(c, entry);
+    if c.ok {
+      if j > 0 { out.push(','); };
+      out.extend_slice(p);
+    };
+    j = j + 1;
+  };
+  out.push(')');
+  out.push('"');
+  return c.ok;
+};
+
+let append_macro_sigs = func(out: Mut(Vec(u8)), kind: u8, payload: Slice(u8)) !{ OomErr } -> bool {
+  if kind == 1 {
+    out.extend_slice(",\"macro_sigs\":[");
+    let ok1: bool = append_macro_sig(out, payload);
+    out.extend_slice("]");
+    return ok1;
+  };
+  if kind == 2 {
+    out.extend_slice(",\"macro_sigs\":[");
+    let c0: PkgCur = PkgCur { pos: 0, ok: true };
+    let c: Mut(PkgCur) = mut_of(c0);
+    let cnt: u64 = rd_u64(c, payload);
+    let ok2: bool = c.ok;
+    let i: u64 = 0;
+    while (i < cnt) and ok2 {
+      let eb: Slice(u8) = rd_bytes(c, payload);
+      if c.ok == false {
+        ok2 = false;
+      } else {
+        if i > 0 { out.push(','); };
+        let sok: bool = append_macro_sig(out, eb);
+        if sok == false { ok2 = false; };
+      };
+      i = i + 1;
+    };
+    out.extend_slice("]");
+    return ok2;
+  };
+  return true;
+};
+
+let pkg_header_name = func(data: Slice(u8)) -> Slice(u8) {
+  let c0: PkgCur = PkgCur { pos: 0, ok: true };
+  let cur: Mut(PkgCur) = mut_of(c0);
+  let magic: u64 = rd_u64(cur, data);
+  let ver: u64 = rd_u64(cur, data);
+  let _kind: u8 = rd_u8(cur, data);
+  let pn: Slice(u8) = rd_bytes(cur, data);
+  if (cur.ok == false) or (magic != PKG_MAGIC) or (ver != PKG_VERSION) { return ""; };
+  return pn;
+};
+
+let build_pkg_card = func(data: Slice(u8), card: Mut(Vec(u8))) !{ OomErr } -> bool {
+  card.clear();
+  let c0: PkgCur = PkgCur { pos: 0, ok: true };
+  let cur: Mut(PkgCur) = mut_of(c0);
+  let magic: u64 = rd_u64(cur, data);
+  let ver: u64 = rd_u64(cur, data);
+  let kind: u8 = rd_u8(cur, data);
+  let pn: Slice(u8) = rd_bytes(cur, data);
+  let hash: u64 = rd_u64(cur, data);
+  let fuel: u64 = rd_u64(cur, data);
+  let req: u64 = rd_u64(cur, data);
+  let _tid: u64 = rd_u64(cur, data);
+  if (cur.ok == false) or (magic != PKG_MAGIC) or (ver != PKG_VERSION) { return false; };
+  card.extend_slice("{\"name\":\"");
+  card.extend_slice(pn);
+  card.extend_slice("\",\"hash\":\"");
+  append_hex64(card, hash);
+  card.extend_slice("\",\"inputs\":[");
+  let inc: u64 = rd_u64(cur, data);
+  let ii: u64 = 0;
+  while (ii < inc) and cur.ok {
+    let ts: Slice(u8) = rd_bytes(cur, data);
+    if ii > 0 { card.push(44); };
+    card.push(34);
+    card.extend_slice(ts);
+    card.push(34);
+    ii = ii + 1;
+  };
+  card.extend_slice("],\"outputs\":[");
+  let outc: u64 = rd_u64(cur, data);
+  let oi: u64 = 0;
+  while (oi < outc) and cur.ok {
+    let ts2: Slice(u8) = rd_bytes(cur, data);
+    if oi > 0 { card.push(44); };
+    card.push(34);
+    card.extend_slice(ts2);
+    card.push(34);
+    oi = oi + 1;
+  };
+  let plen: u64 = rd_u64(cur, data);
+  if (cur.ok == false) or ((data.len - cur.pos) < plen) { card.clear(); return false; };
+  let payload: Slice(u8) = str::sub(data, cur.pos, cur.pos + plen);
+  cur.pos = cur.pos + plen;
+  card.extend_slice("],\"required_effects\":");
+  append_u64_dec(card, req);
+  card.extend_slice(",\"fuel_hint\":");
+  append_u64_dec(card, fuel);
+  card.extend_slice(",\"kind\":\"");
+  if (kind == 1) or (kind == 2) { card.extend_slice("macro"); } else { card.extend_slice("topology"); };
+  card.extend_slice("\"");
+  let mok: bool = append_macro_sigs(card, kind, payload);
+  if mok == false { card.clear(); return false; };
+  card.extend_slice("}");
+  return true;
+};
+
+let buf_has_line = func(buf: Slice(u8), name: Slice(u8)) -> bool {
+  let st: u64 = 0;
+  let i: u64 = 0;
+  while i <= buf.len {
+    if (i == buf.len) or (buf[i] == 10) {
+      let ln: u64 = i - st;
+      if ln == name.len {
+        let same: bool = true;
+        let k: u64 = 0;
+        while k < ln {
+          if buf[st + k] != name[k] { same = false; };
+          k = k + 1;
+        };
+        if same { return true; };
+      };
+      st = i + 1;
+    };
+    i = i + 1;
+  };
+  return false;
+};
+
+let buf_add_line = func(buf: Mut(Vec(u8)), name: Slice(u8)) !{ OomErr } {
+  if buf_has_line(buf.as_slice(), name) { return; };
+  buf.extend_slice(name);
+  buf.push(10);
+};
+
+pub let pkg_list_response = func(dir: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  let abuf: Vec(u8) = Vec(u8)::new();
+  let aents: Vec(ArchEntry) = Vec(ArchEntry)::new();
+  let have_archive: bool = false;
+  if pack_exists(dir) {
+    let apath: Vec(u8) = Vec(u8)::new();
+    pack_path(dir, mut_of(apath));
+    let gota: bool = fs::read_all_file(apath.as_slice(), mut_of(abuf));
+    apath.drop();
+    if (gota == false) or (arch_parse(abuf.as_slice(), mut_of(aents)) == false) {
+      aents.drop();
+      abuf.drop();
+      out.extend_slice("{\"ok\":false,\"err\":\"ERR_BAD_ARCHIVE\"}\n");
+      return false;
+    };
+    have_archive = true;
+  };
+  out.extend_slice("{\"ok\":true,\"packages\":[");
+  let first: bool = true;
+  let seen: Vec(u8) = Vec(u8)::new();
+  if have_archive {
+    let ai: u64 = 0;
+    while ai < aents.len() {
+      let en: ArchEntry = aents.get(ai);
+      let pdata: Slice(u8) = str::sub(abuf.as_slice(), en.off, en.off + en.len);
+      let card: Vec(u8) = Vec(u8)::new();
+      if build_pkg_card(pdata, mut_of(card)) {
+        if first == false { out.push(44); };
+        first = false;
+        out.extend_slice(card.as_slice());
+        buf_add_line(mut_of(seen), en.name);
+      };
+      card.drop();
+      ai = ai + 1;
+    };
+  };
+  let ibuf: Vec(u8) = Vec(u8)::new();
+  let from_scan: bool = dir_scan_names(dir, mut_of(ibuf));
+  if from_scan == false {
+    let idx: Vec(u8) = Vec(u8)::new();
+    path_build(dir, "index.txt", mut_of(idx));
+    let got: bool = fs::read_all_file(idx.as_slice(), mut_of(ibuf));
+    idx.drop();
+    if got == false { ibuf.clear(); };
+  };
+  let st: u64 = 0;
+  let i: u64 = 0;
+  while i <= ibuf.len() {
+    if (i == ibuf.len()) or (ibuf.as_slice()[i] == 10) {
+      if i > st {
+        let pname: Slice(u8) = str::sub(ibuf.as_slice(), st, i);
+        let fname: Vec(u8) = Vec(u8)::new();
+        if from_scan {
+          fname.extend_slice(pname);
+        } else {
+          sanitize_name(pname, mut_of(fname));
+        };
+        let fpath: Vec(u8) = Vec(u8)::new();
+        path_build(dir, fname.as_slice(), mut_of(fpath));
+        fname.drop();
+        let fbuf: Vec(u8) = Vec(u8)::new();
+        let okf: bool = fs::read_all_file(fpath.as_slice(), mut_of(fbuf));
+        fpath.drop();
+        if okf {
+          let data: Slice(u8) = fbuf.as_slice();
+          let pn: Slice(u8) = pkg_header_name(data);
+          if (pn.len > 0) and (buf_has_line(seen.as_slice(), pn) == false) {
+            let card2: Vec(u8) = Vec(u8)::new();
+            if build_pkg_card(data, mut_of(card2)) {
+              if first == false { out.push(44); };
+              first = false;
+              out.extend_slice(card2.as_slice());
+              buf_add_line(mut_of(seen), pn);
+            };
+            card2.drop();
+          };
+        };
+        fbuf.drop();
+      };
+      st = i + 1;
+    };
+    i = i + 1;
+  };
+  ibuf.drop();
+  seen.drop();
+  aents.drop();
+  abuf.drop();
+  out.extend_slice("]}\n");
+  return true;
+};

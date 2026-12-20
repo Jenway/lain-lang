@@ -1,0 +1,1820 @@
+let io = import("std::io");
+let fs = import("std::fs");
+let str = import("std::str");
+let cli = import("std::cli");
+let json = import("std::json");
+let mem = import("std::mem");
+use import("std::collections")::{ Vec };
+use import("std::path")::{ Path };
+use import("std::mem")::{ OomErr };
+use cli::{ cli_env };
+
+let PortRec = struct {
+  id: u64 = 0,
+  ty: Slice(u8) = "",
+  label: Slice(u8) = "",
+  wired: bool = false,
+  wire_id: i64 = -1,
+  is_out: bool = false,
+  index_in_dir: u64 = 0,
+};
+
+let NodeRec = struct {
+  id: u64 = 0,
+  kind: Slice(u8) = "",
+  label: Slice(u8) = "",
+  op: Slice(u8) = "",
+  value: i64 = 0,
+  has_value: bool = false,
+  call_name: Slice(u8) = "",
+  call_region: i64 = -1,
+  body_region: i64 = -1,
+  then_region: i64 = -1,
+  else_region: i64 = -1,
+  region_id: i64 = -1,
+  region_kind: Slice(u8) = "",
+  signature: Slice(u8) = "",
+  in_start: u64 = 0,
+  in_count: u64 = 0,
+  out_start: u64 = 0,
+  out_count: u64 = 0,
+  level: u64 = 0,
+  x: i64 = 0,
+  y: i64 = 0,
+  w: i64 = 0,
+  h: i64 = 0,
+};
+
+let RegionRec = struct {
+  id: u64 = 0,
+  name: Slice(u8) = "",
+  kind: Slice(u8) = "",
+  parent: i64 = -1,
+  inputs_addr: u64 = 0,
+  outputs_addr: u64 = 0,
+  effects_addr: u64 = 0,
+  required_effects: i64 = 0,
+  node_count: u64 = 0,
+  wire_count: u64 = 0,
+  port_count: u64 = 0,
+  subregion_count: u64 = 0,
+  svg_w: i64 = 0,
+  svg_h: i64 = 0,
+  max_level: u64 = 0,
+  depth: u64 = 0,
+  ov_x: i64 = 0,
+  ov_y: i64 = 0,
+  ov_w: i64 = 0,
+  ov_h: i64 = 0,
+  cluster_x: i64 = 0,
+  cluster_y: i64 = 0,
+  cluster_w: i64 = 0,
+  cluster_h: i64 = 0,
+};
+
+let WireRec = struct {
+  id: u64 = 0,
+  region_id: u64 = 0,
+  src_port: u64 = 0,
+  dst_port: u64 = 0,
+  src_node: u64 = 0,
+  dst_node: u64 = 0,
+  src_label: Slice(u8) = "",
+  dst_label: Slice(u8) = "",
+  ty: Slice(u8) = "",
+};
+
+let Atlas = struct {
+  regions: Vec(RegionRec),
+  nodes: Vec(NodeRec),
+  wires: Vec(WireRec),
+  ports: Vec(PortRec),
+  meta_name: Slice(u8),
+  meta_engine: Slice(u8),
+  meta_generated_at: Slice(u8),
+  meta_source: Slice(u8),
+  meta_elapsed_ms: i64,
+};
+
+let jv = func(addr: u64) -> Ref(json::JsonVal) {
+  return ptr_cast(Ref(json::JsonVal), addr);
+};
+
+let jget = func(obj_addr: u64, key: Slice(u8)) -> u64 {
+  if obj_addr == 0 { return 0; }
+  let obj: Ref(json::JsonVal) = jv(obj_addr);
+  let cur: u64 = obj.child;
+  while cur != 0 {
+    let c: Ref(json::JsonVal) = jv(cur);
+    if str::eq(c.key, key) { return cur; }
+    cur = c.next;
+  };
+  return 0;
+};
+
+let jstr = func(addr: u64) -> Slice(u8) {
+  if addr == 0 { return ""; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 4 { return v.str_val; }
+  return "";
+};
+
+let field_str = func(obj_addr: u64, key: Slice(u8)) -> Slice(u8) {
+  return jstr(jget(obj_addr, key));
+};
+
+let field_int = func(obj_addr: u64, key: Slice(u8), def: i64) -> i64 {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return def; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 3 { return v.num; }
+  return def;
+};
+
+let field_bool = func(obj_addr: u64, key: Slice(u8), def: bool) -> bool {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return def; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 1 { return true; }
+  if v.kind == 2 { return false; }
+  return def;
+};
+
+let field_arr = func(obj_addr: u64, key: Slice(u8)) -> u64 {
+  let addr: u64 = jget(obj_addr, key);
+  if addr == 0 { return 0; }
+  let v: Ref(json::JsonVal) = jv(addr);
+  if v.kind == 5 { return addr; }
+  return 0;
+};
+
+let arr_first = func(arr_addr: u64) -> u64 {
+  if arr_addr == 0 { return 0; }
+  return jv(arr_addr).child;
+};
+
+let arr_next = func(item_addr: u64) -> u64 {
+  if item_addr == 0 { return 0; }
+  return jv(item_addr).next;
+};
+
+let arr_count = func(arr_addr: u64) -> u64 {
+  if arr_addr == 0 { return 0; }
+  return jv(arr_addr).count;
+};
+
+let parse_port = func(addr: u64, is_out: bool, idx: u64, ports: Mut(Vec(PortRec))) !{ OomErr } {
+  let p: PortRec = PortRec {};
+  p.id = field_int(addr, "id", 0) as u64;
+  p.ty = field_str(addr, "ty");
+  p.label = field_str(addr, "label");
+  p.wired = field_bool(addr, "wired", false);
+  p.wire_id = field_int(addr, "wire_id", -1);
+  p.is_out = is_out;
+  p.index_in_dir = idx;
+  ports.push(p);
+};
+
+let parse_node = func(addr: u64, nodes: Mut(Vec(NodeRec)), ports: Mut(Vec(PortRec))) !{ OomErr } {
+  let nd: NodeRec = NodeRec {};
+  nd.id = field_int(addr, "id", 0) as u64;
+  nd.kind = field_str(addr, "kind");
+  nd.label = field_str(addr, "label");
+  nd.op = field_str(addr, "op");
+  nd.region_id = field_int(addr, "regionId", -1);
+  nd.region_kind = field_str(addr, "regionKind");
+  nd.signature = field_str(addr, "signature");
+  nd.body_region = field_int(addr, "body_region", -1);
+  nd.then_region = field_int(addr, "then_region", -1);
+  nd.else_region = field_int(addr, "else_region", -1);
+  let val_addr: u64 = jget(addr, "val");
+  if val_addr != 0 {
+    let vv: Ref(json::JsonVal) = jv(val_addr);
+    if vv.kind == 3 {
+      nd.has_value = true;
+      nd.value = vv.num;
+    }
+  }
+  let ct_addr: u64 = jget(addr, "callTarget");
+  if ct_addr != 0 {
+    let ctv: Ref(json::JsonVal) = jv(ct_addr);
+    if ctv.kind == 6 {
+      nd.call_name = field_str(ct_addr, "name");
+      nd.call_region = field_int(ct_addr, "regionId", -1);
+    }
+  }
+  nd.in_start = ports.len;
+  let in_arr: u64 = field_arr(addr, "in");
+  nd.in_count = arr_count(in_arr);
+  let cur: u64 = arr_first(in_arr);
+  let pi: u64 = 0;
+  while cur != 0 {
+    parse_port(cur, false, pi, ports);
+    cur = arr_next(cur);
+    pi = pi + 1;
+  };
+  nd.out_start = ports.len;
+  let out_arr: u64 = field_arr(addr, "out");
+  nd.out_count = arr_count(out_arr);
+  cur = arr_first(out_arr);
+  pi = 0;
+  while cur != 0 {
+    parse_port(cur, true, pi, ports);
+    cur = arr_next(cur);
+    pi = pi + 1;
+  };
+  nodes.push(nd);
+};
+
+let parse_region = func(addr: u64, regions: Mut(Vec(RegionRec))) !{ OomErr } {
+  let r: RegionRec = RegionRec {};
+  r.id = field_int(addr, "id", 0) as u64;
+  r.name = field_str(addr, "name");
+  r.kind = field_str(addr, "kind");
+  r.parent = field_int(addr, "parentId", -1);
+  r.inputs_addr = field_arr(addr, "inputs");
+  r.outputs_addr = field_arr(addr, "outputs");
+  r.effects_addr = field_arr(addr, "effects");
+  r.required_effects = field_int(addr, "requiredEffects", 0);
+  regions.push(r);
+};
+
+let parse_wire = func(addr: u64, wires: Mut(Vec(WireRec))) !{ OomErr } {
+  let w: WireRec = WireRec {};
+  w.id = field_int(addr, "id", 0) as u64;
+  w.region_id = field_int(addr, "regionId", 0) as u64;
+  w.src_port = field_int(addr, "srcPort", 0) as u64;
+  w.dst_port = field_int(addr, "dstPort", 0) as u64;
+  w.src_node = field_int(addr, "srcNode", 0) as u64;
+  w.dst_node = field_int(addr, "dstNode", 0) as u64;
+  w.src_label = field_str(addr, "srcLabel");
+  w.dst_label = field_str(addr, "dstLabel");
+  w.ty = field_str(addr, "ty");
+  wires.push(w);
+};
+
+let extract_atlas = func(root_addr: u64) !{ OomErr } -> Atlas {
+  let regions: Vec(RegionRec) = Vec(RegionRec)::new();
+  let nodes: Vec(NodeRec) = Vec(NodeRec)::new();
+  let wires: Vec(WireRec) = Vec(WireRec)::new();
+  let ports: Vec(PortRec) = Vec(PortRec)::new();
+  let meta_addr: u64 = jget(root_addr, "meta");
+  let r_arr: u64 = field_arr(root_addr, "regions");
+  let cur: u64 = arr_first(r_arr);
+  while cur != 0 {
+    parse_region(cur, mut_of(regions));
+    cur = arr_next(cur);
+  };
+  let n_arr: u64 = field_arr(root_addr, "nodes");
+  cur = arr_first(n_arr);
+  while cur != 0 {
+    parse_node(cur, mut_of(nodes), mut_of(ports));
+    cur = arr_next(cur);
+  };
+  let w_arr: u64 = field_arr(root_addr, "wires");
+  cur = arr_first(w_arr);
+  while cur != 0 {
+    parse_wire(cur, mut_of(wires));
+    cur = arr_next(cur);
+  };
+  return Atlas {
+    regions: reloc(regions),
+    nodes: reloc(nodes),
+    wires: reloc(wires),
+    ports: reloc(ports),
+    meta_name: field_str(meta_addr, "name"),
+    meta_engine: field_str(meta_addr, "engine"),
+    meta_generated_at: field_str(meta_addr, "generatedAt"),
+    meta_source: field_str(meta_addr, "source"),
+    meta_elapsed_ms: field_int(meta_addr, "elapsedMs", 0),
+  };
+};
+
+let find_region_idx = func(atlas: Ref(Atlas), id: u64) -> i64 {
+  let i: u64 = 0;
+  while i < atlas.regions.len {
+    if atlas.regions.get(i).id == id { return i as i64; }
+    i = i + 1;
+  };
+  return -1;
+};
+
+let find_node_idx = func(atlas: Ref(Atlas), id: u64) -> i64 {
+  let i: u64 = 0;
+  while i < atlas.nodes.len {
+    if atlas.nodes.get(i).id == id { return i as i64; }
+    i = i + 1;
+  };
+  return -1;
+};
+
+let port_pos = func(atlas: Ref(Atlas), nd: NodeRec, port_id: u64, is_out: bool) -> i64 {
+  let start: u64 = if is_out { nd.out_start } else { nd.in_start };
+  let count: u64 = if is_out { nd.out_count } else { nd.in_count };
+  let i: u64 = 0;
+  while i < count {
+    let p: PortRec = atlas.ports.get(start + i);
+    if p.id == port_id { return i as i64; }
+    i = i + 1;
+  };
+  return -1;
+};
+
+let compute_counts = func(atlas: Mut(Atlas)) {
+  let ni: u64 = 0;
+  while ni < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(ni);
+    let ri: i64 = find_region_idx(atlas, if nd.region_id >= 0 { nd.region_id as u64 } else { 0 });
+    if (ri >= 0) and (nd.region_id >= 0) {
+      let rm: Mut(RegionRec) = atlas.regions.get_mut(ri as u64);
+      rm.node_count = rm.node_count + 1;
+      rm.port_count = rm.port_count + nd.in_count + nd.out_count;
+    };
+    ni = ni + 1;
+  };
+  let wi: u64 = 0;
+  while wi < atlas.wires.len {
+    let w: WireRec = atlas.wires.get(wi);
+    let ri2: i64 = find_region_idx(atlas, w.region_id);
+    if ri2 >= 0 {
+      let rm2: Mut(RegionRec) = atlas.regions.get_mut(ri2 as u64);
+      rm2.wire_count = rm2.wire_count + 1;
+    };
+    wi = wi + 1;
+  };
+  let ri3: u64 = 0;
+  while ri3 < atlas.regions.len {
+    let p: i64 = atlas.regions.get(ri3).parent;
+    if p >= 0 {
+      let pi: i64 = find_region_idx(atlas, p as u64);
+      if pi >= 0 {
+        let pm: Mut(RegionRec) = atlas.regions.get_mut(pi as u64);
+        pm.subregion_count = pm.subregion_count + 1;
+      };
+    };
+    ri3 = ri3 + 1;
+  };
+};
+
+let region_depth = func(atlas: Ref(Atlas), rid: u64) -> u64 {
+  let d: u64 = 0;
+  let cur: i64 = find_region_idx(atlas, rid);
+  let guard: u64 = 0;
+  while (cur >= 0) and (guard < 128) {
+    let p: i64 = atlas.regions.get(cur as u64).parent;
+    if p < 0 { return d; }
+    cur = find_region_idx(atlas, p as u64);
+    d = d + 1;
+    guard = guard + 1;
+  };
+  return d;
+};
+
+let root_region_of = func(atlas: Ref(Atlas), rid: u64) -> u64 {
+  let cur: i64 = find_region_idx(atlas, rid);
+  let guard: u64 = 0;
+  while (cur >= 0) and (guard < 128) {
+    let p: i64 = atlas.regions.get(cur as u64).parent;
+    if p < 0 { return atlas.regions.get(cur as u64).id; }
+    cur = find_region_idx(atlas, p as u64);
+    guard = guard + 1;
+  };
+  return rid;
+};
+
+let node_height = func(nd: NodeRec) -> i64 {
+  let m: u64 = if nd.in_count > nd.out_count { nd.in_count } else { nd.out_count };
+  return 56 + (m as i64) * 15;
+};
+
+let layout_region = func(atlas: Mut(Atlas), rid: u64) !{ OomErr } {
+  let region_idx: i64 = find_region_idx(atlas, rid);
+  if region_idx < 0 { return; }
+  // Reset levels and sizes for nodes in this region.
+  let i: u64 = 0;
+  while i < atlas.nodes.len {
+    if atlas.nodes.get(i).region_id == rid as i64 {
+      let nm: Mut(NodeRec) = atlas.nodes.get_mut(i);
+      nm.level = 0;
+      nm.w = 240;
+      nm.h = node_height(atlas.nodes.get(i));
+    };
+    i = i + 1;
+  };
+  let n: u64 = atlas.nodes.len;
+  let pass: u64 = 0;
+  while pass < n {
+    let changed: bool = false;
+    let wi: u64 = 0;
+    while wi < atlas.wires.len {
+      let w: WireRec = atlas.wires.get(wi);
+      if w.region_id == rid {
+        let si: i64 = find_node_idx(atlas, w.src_node);
+        let di: i64 = find_node_idx(atlas, w.dst_node);
+        if (si >= 0) and (di >= 0) and (si != di) {
+          let sl: u64 = atlas.nodes.get(si as u64).level;
+          let dl: u64 = atlas.nodes.get(di as u64).level;
+          if dl < sl + 1 {
+            let dm: Mut(NodeRec) = atlas.nodes.get_mut(di as u64);
+            dm.level = sl + 1;
+            changed = true;
+          };
+        };
+      };
+      wi = wi + 1;
+    };
+    if changed == false { break; }
+    pass = pass + 1;
+  };
+  // Find max level.
+  let max_level: u64 = 0;
+  i = 0;
+  while i < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(i);
+    if nd.region_id == rid as i64 {
+      if nd.level > max_level { max_level = nd.level; }
+    };
+    i = i + 1;
+  };
+  let nlevels: u64 = max_level + 1;
+  let col_h: Vec(u64) = Vec(u64)::new();
+  let li: u64 = 0;
+  while li < nlevels {
+    col_h.push(0);
+    li = li + 1;
+  };
+  let vgap: u64 = 28;
+  i = 0;
+  while i < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(i);
+    if nd.region_id == rid as i64 {
+      let cm: Mut(u64) = col_h.get_mut(nd.level);
+      deref(cm) = deref(cm) + (nd.h as u64) + vgap;
+    };
+    i = i + 1;
+  };
+  let max_h: u64 = 0;
+  li = 0;
+  while li < nlevels {
+    let h: u64 = col_h.get(li);
+    if h > max_h { max_h = h; }
+    li = li + 1;
+  };
+  let margin_side: i64 = 40;
+  let margin_top: i64 = 64;
+  let margin_bottom: i64 = 40;
+  let node_w: i64 = 240;
+  let col_gap: i64 = 110;
+  let cur_y: Vec(i64) = Vec(i64)::new();
+  li = 0;
+  while li < nlevels {
+    let h: u64 = col_h.get(li);
+    let start: i64 = margin_top + ((max_h - h) / 2) as i64;
+    cur_y.push(start);
+    li = li + 1;
+  };
+  i = 0;
+  while i < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(i);
+    if nd.region_id == rid as i64 {
+      let x: i64 = margin_side + (nd.level as i64) * (node_w + col_gap);
+      let cy: i64 = cur_y.get(nd.level);
+      let nm: Mut(NodeRec) = atlas.nodes.get_mut(i);
+      nm.x = x;
+      nm.y = cy;
+      cur_y.set(nd.level, cy + nd.h + vgap as i64);
+    };
+    i = i + 1;
+  };
+  let total_w: i64 = margin_side * 2 + (max_level as i64) * (node_w + col_gap) + node_w;
+  let total_h: i64 = margin_top + (max_h as i64) + margin_bottom;
+  let rm: Mut(RegionRec) = atlas.regions.get_mut(region_idx as u64);
+  rm.max_level = max_level;
+  rm.svg_w = total_w;
+  rm.svg_h = total_h;
+  col_h.drop();
+  cur_y.drop();
+};
+
+let layout_overview = func(atlas: Mut(Atlas)) -> (i64, i64) {
+  let margin: i64 = 40;
+  let block_y: i64 = margin;
+  let max_w: i64 = 0;
+  let ri: u64 = 0;
+  while ri < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(ri);
+    if r.parent < 0 {
+      // Count slots per depth inside this root's subtree.
+      let counts: Vec(u64) = Vec(u64)::new();
+      let j: u64 = 0;
+      let max_depth: u64 = 0;
+      while j < atlas.regions.len {
+        let rj: RegionRec = atlas.regions.get(j);
+        if root_region_of(atlas, rj.id) == r.id {
+          let d: u64 = region_depth(atlas, rj.id);
+          if d > max_depth { max_depth = d; }
+          while counts.len <= d { counts.push(0); };
+          let cm: Mut(u64) = counts.get_mut(d);
+          deref(cm) = deref(cm) + 1;
+          let rjm: Mut(RegionRec) = atlas.regions.get_mut(j);
+          rjm.depth = d;
+        };
+        j = j + 1;
+      };
+      let rows: u64 = 0;
+      let d: u64 = 0;
+      while d < counts.len {
+        if counts.get(d) > rows { rows = counts.get(d); }
+        d = d + 1;
+      };
+      let box_w: i64 = 260;
+      let box_h: i64 = 72;
+      let step_x: i64 = 300;
+      let step_y: i64 = 86;
+      let cluster_x: i64 = margin;
+      let cluster_y: i64 = block_y;
+      let cluster_w: i64 = 40 + (max_depth as i64) * step_x + box_w;
+      let cluster_h: i64 = 44 + (rows as i64) * step_y;
+      if cluster_w > max_w { max_w = cluster_w; }
+      let rmut: Mut(RegionRec) = atlas.regions.get_mut(ri);
+      rmut.cluster_x = cluster_x;
+      rmut.cluster_y = cluster_y;
+      rmut.cluster_w = cluster_w;
+      rmut.cluster_h = cluster_h;
+      let slots: Vec(u64) = Vec(u64)::new();
+      d = 0;
+      while d < counts.len {
+        slots.push(0);
+        d = d + 1;
+      };
+      j = 0;
+      while j < atlas.regions.len {
+        let rj: RegionRec = atlas.regions.get(j);
+        if root_region_of(atlas, rj.id) == r.id {
+          let dj: u64 = rj.depth;
+          let slot: u64 = slots.get(dj);
+          let rjm: Mut(RegionRec) = atlas.regions.get_mut(j);
+          rjm.ov_x = cluster_x + 20 + (dj as i64) * step_x;
+          rjm.ov_y = cluster_y + 32 + (slot as i64) * step_y;
+          rjm.ov_w = box_w;
+          rjm.ov_h = box_h;
+          slots.set(dj, slot + 1);
+        };
+        j = j + 1;
+      };
+      slots.drop();
+      counts.drop();
+      block_y = block_y + cluster_h + 36;
+    };
+    ri = ri + 1;
+  };
+  let total_w: i64 = margin * 2 + max_w;
+  let total_h: i64 = block_y + margin;
+  return (total_w, total_h);
+};
+
+// ---- HTML output helpers ----
+
+let put = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  let i: u64 = 0;
+  while i < s.len {
+    out.push(s[i]);
+    i = i + 1;
+  };
+};
+
+let put_line = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  put(out, s);
+  out.push(10);
+};
+
+let put_u64 = func(out: Mut(Vec(u8)), v: u64) !{ OomErr } {
+  if v == 0 {
+    out.push(48);
+    return;
+  };
+  let buf: Array(u8, 32) = [0; 32];
+  let n: u64 = 0;
+  let x: u64 = v;
+  while x > 0 {
+    buf[n] = (48 + (x % 10)) as u8;
+    n = n + 1;
+    x = x / 10;
+  };
+  while n > 0 {
+    n = n - 1;
+    out.push(buf[n]);
+  };
+};
+
+let put_i64 = func(out: Mut(Vec(u8)), v: i64) !{ OomErr } {
+  if v < 0 {
+    out.push(45);
+    put_u64(out, 0 - (v as u64));
+    return;
+  };
+  put_u64(out, v as u64);
+};
+
+let put_esc = func(out: Mut(Vec(u8)), s: Slice(u8)) !{ OomErr } {
+  let i: u64 = 0;
+  while i < s.len {
+    let ch: u8 = s[i];
+    if ch == 38 {
+      put(out, "&amp;");
+    } else if ch == 60 {
+      put(out, "&lt;");
+    } else if ch == 62 {
+      put(out, "&gt;");
+    } else if ch == 34 {
+      put(out, "&quot;");
+    } else if ch == 39 {
+      put(out, "&#39;");
+    } else {
+      out.push(ch);
+    };
+    i = i + 1;
+  };
+};
+
+let put_esc_n = func(out: Mut(Vec(u8)), s: Slice(u8), max_bytes: u64) !{ OomErr } {
+  let lim: u64 = if s.len > max_bytes { max_bytes } else { s.len };
+  let i: u64 = 0;
+  while i < lim {
+    let ch: u8 = s[i];
+    if ch == 38 {
+      put(out, "&amp;");
+    } else if ch == 60 {
+      put(out, "&lt;");
+    } else if ch == 62 {
+      put(out, "&gt;");
+    } else if ch == 34 {
+      put(out, "&quot;");
+    } else if ch == 39 {
+      put(out, "&#39;");
+    } else {
+      out.push(ch);
+    };
+    i = i + 1;
+  };
+  if s.len > max_bytes {
+    put(out, "...");
+  };
+};
+
+let put_port_text = func(out: Mut(Vec(u8)), label: Slice(u8), ty: Slice(u8)) !{ OomErr } {
+  let budget: u64 = 19;
+  let used: u64 = 0;
+  let truncated: bool = false;
+  if label.len > 0 {
+    let i: u64 = 0;
+    while (i < label.len) and (used < budget) {
+      let ch: u8 = label[i];
+      if ch == 38 { put(out, "&amp;"); used = used + 5; }
+      else if ch == 60 { put(out, "&lt;"); used = used + 4; }
+      else if ch == 62 { put(out, "&gt;"); used = used + 4; }
+      else if ch == 34 { put(out, "&quot;"); used = used + 6; }
+      else if ch == 39 { put(out, "&#39;"); used = used + 5; }
+      else { out.push(ch); used = used + 1; }
+      i = i + 1;
+    };
+    if i < label.len { truncated = true; }
+    if used + 1 <= budget { out.push(58); used = used + 1; }
+  };
+  let j: u64 = 0;
+  while (j < ty.len) and (used < budget) {
+    let ch: u8 = ty[j];
+    if ch == 38 { put(out, "&amp;"); used = used + 5; }
+    else if ch == 60 { put(out, "&lt;"); used = used + 4; }
+    else if ch == 62 { put(out, "&gt;"); used = used + 4; }
+    else if ch == 34 { put(out, "&quot;"); used = used + 6; }
+    else if ch == 39 { put(out, "&#39;"); used = used + 5; }
+    else { out.push(ch); used = used + 1; }
+    j = j + 1;
+  };
+  if j < ty.len { truncated = true; }
+  if truncated { put(out, ".."); }
+};
+
+let hash_pal = func(s: Slice(u8), mod: u64) -> u64 {
+  let h: u64 = 0;
+  let i: u64 = 0;
+  while i < s.len {
+    h = (h * 131 + (s[i] as u64)) & 0x7fffffff;
+    i = i + 1;
+  };
+  return h % mod;
+};
+
+let emit_head = func(out: Mut(Vec(u8)), title: Slice(u8)) !{ OomErr } {
+  put_line(out, "<!DOCTYPE html>");
+  put_line(out, "<html lang=\"en\">");
+  put_line(out, "<head>");
+  put_line(out, "<meta charset=\"utf-8\">");
+  put_line(out, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+  put(out, "<title>");
+  put_esc(out, title);
+  put_line(out, "</title>");
+  put_line(out, "<link rel=\"stylesheet\" href=\"styles.css\">");
+  put_line(out, "</head>");
+  put_line(out, "<body>");
+};
+
+let emit_footer = func(out: Mut(Vec(u8))) !{ OomErr } {
+  put_line(out, "</body>");
+  put_line(out, "</html>");
+};
+
+let write_styles = func(out_dir: Slice(u8)) -> bool {
+  let out: Vec(u8) = Vec(u8)::new();
+  let ok_h: bool = handle write_styles_inner(mut_of(out)) with {
+    return(_) => true,
+    oom(_) => false,
+  };
+  if ok_h == false {
+    out.drop();
+    return false;
+  };
+  let ok_w: bool = write_in_dir(out_dir, "styles.css", out.as_slice());
+  out.drop();
+  return ok_w;
+};
+
+let write_styles_inner = func(out: Mut(Vec(u8))) !{ OomErr } {
+  put_line(out, "/* Wired Graph Atlas static stylesheet (no JavaScript). */");
+  put_line(out, ":root { --bg: #eef2f7; --panel: #ffffff; --ink: #172033; --muted: #5b6780; --line: #cbd5e1; --accent: #1d4ed8; }");
+  put_line(out, "* { box-sizing: border-box; }");
+  put_line(out, "html { scroll-behavior: smooth; }");
+  put_line(out, "body { margin: 0; font-family: 'Segoe UI', 'Noto Sans', Arial, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.45; }");
+  put_line(out, "a { color: var(--accent); text-decoration: none; }");
+  put_line(out, "a:hover { text-decoration: underline; }");
+  put_line(out, "header.topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 14px 24px; background: #0f172a; color: #f8fafc; position: sticky; top: 0; z-index: 20; box-shadow: 0 2px 8px rgba(15,23,42,.25); }");
+  put_line(out, "header.topbar a { color: #dbeafe; }");
+  put_line(out, "header.topbar .brand { font-weight: 700; font-size: 18px; color: #ffffff; letter-spacing: .2px; }");
+  put_line(out, "header.topbar nav { display: flex; flex-wrap: wrap; gap: 10px; font-size: 13px; }");
+  put_line(out, "header.topbar nav a { padding: 4px 9px; border-radius: 999px; background: rgba(255,255,255,.10); }");
+  put_line(out, "header.topbar nav a:hover { background: rgba(255,255,255,.22); text-decoration: none; }");
+  put_line(out, "main.layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 22px; padding: 22px; align-items: start; max-width: 1800px; margin: 0 auto; }");
+  put_line(out, "main.overview { max-width: 1400px; margin: 0 auto; padding: 22px; }");
+  put_line(out, "aside.sidebar { position: sticky; top: 72px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; max-height: calc(100vh - 96px); overflow: auto; }");
+  put_line(out, "aside.sidebar h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }");
+  put_line(out, "ul.region-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }");
+  put_line(out, "ul.region-list a { display: block; padding: 6px 8px; border-radius: 7px; font-size: 13px; color: #1e293b; }");
+  put_line(out, "ul.region-list a:hover { background: #e2e8f0; text-decoration: none; }");
+  put_line(out, "ul.region-list a.current { background: #dbeafe; color: #1e3a8a; font-weight: 600; }");
+  put_line(out, ".sidebar .small { font-size: 11px; color: var(--muted); margin-left: 6px; }");
+  put_line(out, "section.content { min-width: 0; display: flex; flex-direction: column; gap: 18px; }");
+  put_line(out, ".panel, .region-head, .graph-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; box-shadow: 0 1px 3px rgba(15,23,42,.06); }");
+  put_line(out, "h1 { margin: 0 0 8px; font-size: 26px; }");
+  put_line(out, "h2 { margin: 0 0 12px; font-size: 18px; }");
+  put_line(out, "p { margin: 6px 0; }");
+  put_line(out, ".badges { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }");
+  put_line(out, ".badge { display: inline-block; padding: 3px 9px; border-radius: 999px; background: #e2e8f0; color: #334155; font-size: 12px; font-weight: 600; }");
+  put_line(out, ".badge.blue { background: #dbeafe; color: #1e40af; }");
+  put_line(out, ".badge.green { background: #dcfce7; color: #166534; }");
+  put_line(out, ".badge.amber { background: #fef3c7; color: #92400e; }");
+  put_line(out, ".meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 12px 0; }");
+  put_line(out, ".stat { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 9px; padding: 8px 10px; }");
+  put_line(out, ".stat b { display: block; font-size: 19px; }");
+  put_line(out, ".stat span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }");
+  put_line(out, ".small, .hint { color: var(--muted); font-size: 12px; }");
+  put_line(out, ".svg-scroll { overflow: auto; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }");
+  put_line(out, "svg.atlas-svg { display: block; min-width: 100%; height: auto; font-family: 'Segoe UI', 'Noto Sans', Arial, sans-serif; }");
+  put_line(out, ".region-cluster { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 6 4; }");
+  put_line(out, ".cluster-title { font-size: 14px; font-weight: 700; fill: #0f172a; }");
+  put_line(out, ".cluster-sub { font-size: 11px; fill: #64748b; }");
+  put_line(out, ".node { cursor: default; outline: none; }");
+  put_line(out, ".node-box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }");
+  put_line(out, ".node-head { fill: #334155; }");
+  put_line(out, ".node.k0 .node-head { fill: #334155; } .node.k1 .node-head { fill: #1d4ed8; } .node.k2 .node-head { fill: #7c3aed; } .node.k3 .node-head { fill: #0f766e; } .node.k4 .node-head { fill: #b45309; } .node.k5 .node-head { fill: #be123c; } .node.k6 .node-head { fill: #4d7c0f; } .node.k7 .node-head { fill: #475569; }");
+  put_line(out, ".node:hover .node-box, .node:focus .node-box { stroke: #0f172a; stroke-width: 2.5; }");
+  put_line(out, ".node-title { font-size: 12px; font-weight: 700; fill: #ffffff; pointer-events: none; }");
+  put_line(out, ".node-sub { font-size: 10px; fill: #e2e8f0; pointer-events: none; }");
+  put_line(out, ".port-dot { fill: #ffffff; stroke: #475569; stroke-width: 1.5; }");
+  put_line(out, ".port-label { font-size: 9px; fill: #334155; pointer-events: none; }");
+  put_line(out, ".wire { outline: none; }");
+  put_line(out, ".wire-line { fill: none; stroke-width: 2; opacity: .9; }");
+  put_line(out, ".wire-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; }");
+  put_line(out, ".wire-line.w0 { stroke: #2563eb; } .wire-line.w1 { stroke: #dc2626; } .wire-line.w2 { stroke: #059669; } .wire-line.w3 { stroke: #d97706; } .wire-line.w4 { stroke: #7c3aed; } .wire-line.w5 { stroke: #0891b2; }");
+  put_line(out, ".wire:hover .wire-line, .wire:focus .wire-line { stroke-width: 4; opacity: 1; }");
+  put_line(out, ".tip, .wire-tip { opacity: 0; transition: opacity .12s ease; pointer-events: none; }");
+  put_line(out, ".node:hover .tip, .node:focus .tip, .wire:hover .wire-tip, .wire:focus .wire-tip { opacity: 1; }");
+  put_line(out, ".tip-box, .wire-tip-box { fill: #0f172a; stroke: #334155; stroke-width: 1; rx: 6; opacity: .96; }");
+  put_line(out, ".tip-text, .wire-tip-text { font-size: 10px; fill: #f8fafc; }");
+  put_line(out, ".region-box { cursor: pointer; outline: none; }");
+  put_line(out, ".region-box-box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }");
+  put_line(out, ".region-box:hover .region-box-box, .region-box:focus .region-box-box { stroke: #1d4ed8; stroke-width: 2.5; }");
+  put_line(out, ".region-box-head { fill: #1e293b; } .region-box.rk0 .region-box-head { fill: #1e293b; } .region-box.rk1 .region-box-head { fill: #1d4ed8; } .region-box.rk2 .region-box-head { fill: #7c3aed; } .region-box.rk3 .region-box-head { fill: #0f766e; }");
+  put_line(out, ".region-box-title { font-size: 12px; font-weight: 700; fill: #ffffff; pointer-events: none; }");
+  put_line(out, ".region-box-sub { font-size: 10px; fill: #e2e8f0; pointer-events: none; }");
+  put_line(out, ".region-box-stats { font-size: 10px; fill: #334155; pointer-events: none; }");
+  put_line(out, ".parent-edge { fill: none; stroke: #64748b; stroke-width: 1.5; opacity: .8; }");
+  put_line(out, ".call-edge-path { fill: none; stroke: #b45309; stroke-width: 1.8; stroke-dasharray: 6 4; opacity: .9; }");
+  put_line(out, ".tree { margin: 8px 0 0; padding-left: 20px; }");
+  put_line(out, ".tree li { margin: 4px 0; }");
+  put_line(out, ".tree .kind { color: var(--muted); font-size: 12px; margin-left: 6px; }");
+  put_line(out, "details.panel { padding: 0; overflow: hidden; }");
+  put_line(out, "details.panel > summary { cursor: pointer; padding: 14px 18px; font-weight: 700; background: #f8fafc; border-bottom: 1px solid #e2e8f0; list-style-position: inside; }");
+  put_line(out, "details.panel[open] > summary { border-bottom: 1px solid #e2e8f0; }");
+  put_line(out, ".details-body { padding: 12px 18px 18px; }");
+  put_line(out, "details.node-item { border: 1px solid #e2e8f0; border-radius: 8px; margin: 8px 0; background: #ffffff; }");
+  put_line(out, "details.node-item > summary { cursor: pointer; padding: 8px 10px; font-size: 13px; background: #f8fafc; border-radius: 8px; }");
+  put_line(out, "details.node-item[open] > summary { border-bottom: 1px solid #e2e8f0; border-radius: 8px 8px 0 0; }");
+  put_line(out, ".node-detail-body { padding: 10px 12px; font-size: 13px; }");
+  put_line(out, "table.data-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0; }");
+  put_line(out, "table.data-table th, table.data-table td { border: 1px solid #e2e8f0; padding: 5px 7px; text-align: left; vertical-align: top; }");
+  put_line(out, "table.data-table th { background: #f1f5f9; font-weight: 600; }");
+  put_line(out, "table.data-table tr:target { background: #fef9c3; }");
+  put_line(out, "code, pre { font-family: 'Cascadia Mono', Consolas, monospace; font-size: 12px; }");
+  put_line(out, "pre.source { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow: auto; white-space: pre-wrap; }");
+  put_line(out, ".pill { display: inline-block; padding: 1px 6px; border-radius: 999px; background: #e2e8f0; font-size: 11px; }");
+  put_line(out, ".wired { color: #166534; } .unwired { color: #b91c1c; }");
+  put_line(out, "@media (max-width: 900px) { main.layout { grid-template-columns: 1fr; } aside.sidebar { position: static; max-height: none; } }");
+  put_line(out, "@media print { header.topbar, aside.sidebar { display: none; } main.layout { display: block; } .svg-scroll { overflow: visible; } }");
+};
+
+let write_in_dir = func(out_dir: Slice(u8), name: Slice(u8), data: Slice(u8)) -> bool {
+  let pb: Vec(u8) = Vec(u8)::new();
+  let ok_b: bool = handle path_push(mut_of(pb), out_dir, name) with {
+    return(_) => true,
+    oom(_) => false,
+  };
+  if ok_b == false {
+    pb.drop();
+    return false;
+  };
+  let ok: bool = fs::write_bytes(pb.as_slice(), data);
+  pb.drop();
+  return ok;
+};
+
+let path_push = func(pb: Mut(Vec(u8)), dir: Slice(u8), name: Slice(u8)) !{ OomErr } {
+  put(pb, dir);
+  if dir.len > 0 {
+    if dir[dir.len - 1] != 47 {
+      pb.push(47);
+    };
+  };
+  put(pb, name);
+};
+
+let write_region_file = func(out_dir: Slice(u8), rid: u64, data: Slice(u8)) -> bool {
+  let pb: Vec(u8) = Vec(u8)::new();
+  let ok_b: bool = handle region_file_name(mut_of(pb), rid) with {
+    return(_) => true,
+    oom(_) => false,
+  };
+  if ok_b == false {
+    pb.drop();
+    return false;
+  };
+  let ok: bool = write_in_dir(out_dir, pb.as_slice(), data);
+  pb.drop();
+  return ok;
+};
+
+let region_file_name = func(pb: Mut(Vec(u8)), rid: u64) !{ OomErr } {
+  put(pb, "region-");
+  put_u64(pb, rid);
+  put(pb, ".html");
+};
+
+let put_link_region = func(out: Mut(Vec(u8)), rid: u64, label: Slice(u8)) !{ OomErr } {
+  put(out, "<a href=\"");
+  put(out, "region-");
+  put_u64(out, rid);
+  put(out, ".html\">");
+  put_esc(out, label);
+  put(out, "</a>");
+};
+
+let region_name_by_id = func(atlas: Ref(Atlas), rid: u64) -> Slice(u8) {
+  let ri: i64 = find_region_idx(atlas, rid);
+  if ri < 0 { return "?"; }
+  return atlas.regions.get(ri as u64).name;
+};
+
+let emit_json_array_strings = func(out: Mut(Vec(u8)), arr_addr: u64) !{ OomErr } {
+  let cur: u64 = arr_first(arr_addr);
+  let first: bool = true;
+  if cur == 0 {
+    put(out, "<span class=\"small\">(none)</span>");
+    return;
+  };
+  while cur != 0 {
+    if first == false { put(out, ", "); }
+    first = false;
+    let item: Ref(json::JsonVal) = jv(cur);
+    if item.kind == 4 {
+      put(out, "<code>");
+      put_esc(out, item.str_val);
+      put(out, "</code>");
+    } else if item.kind == 3 {
+      put(out, "<code>");
+      put_i64(out, item.num);
+      put(out, "</code>");
+    } else if item.kind == 1 {
+      put(out, "<code>true</code>");
+    } else if item.kind == 2 {
+      put(out, "<code>false</code>");
+    } else {
+      put(out, "<span class=\"small\">object</span>");
+    };
+    cur = arr_next(cur);
+  };
+};
+
+let emit_sidebar = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), current: i64) !{ OomErr } {
+  put_line(out, "<aside class=\"sidebar\">");
+  put_line(out, "<h2>Regions</h2>");
+  put_line(out, "<ul class=\"region-list\">");
+  let i: u64 = 0;
+  while i < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(i);
+    put(out, "<li><a href=\"region-");
+    put_u64(out, r.id);
+    put(out, ".html\"");
+    if current >= 0 and i == current as u64 {
+      put(out, " class=\"current\"");
+    };
+    put(out, ">");
+    put_esc(out, r.name);
+    put(out, "</a><span class=\"small\">#");
+    put_u64(out, r.id);
+    put(out, " · ");
+    put(out, "</span><span class=\"small\">");
+    put_esc(out, r.kind);
+    put_line(out, "</span></li>");
+    i = i + 1;
+  };
+  put_line(out, "</ul>");
+  put_line(out, "<p class=\"small\"><a href=\"index.html\">Back to overview</a></p>");
+  put_line(out, "</aside>");
+};
+
+let emit_topbar = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), current: i64) !{ OomErr } {
+  put_line(out, "<header class=\"topbar\">");
+  put_line(out, "<a class=\"brand\" href=\"index.html\">Wired Graph Atlas</a>");
+  put_line(out, "<nav>");
+  put_line(out, "<a href=\"index.html\">Overview</a>");
+  let i: u64 = 0;
+  while i < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(i);
+    if r.parent < 0 {
+      put_link_region(out, r.id, r.name);
+      put_line(out, "");
+    };
+    i = i + 1;
+  };
+  put_line(out, "</nav>");
+  put_line(out, "</header>");
+};
+
+let emit_node_meta = func(out: Mut(Vec(u8)), nd: NodeRec) !{ OomErr } {
+  let first: bool = true;
+  if nd.label.len > 0 {
+    put_esc_n(out, nd.label, 24);
+    first = false;
+  };
+  if nd.op.len > 0 {
+    if first == false { put(out, " · "); }
+    put(out, "op=");
+    put_esc_n(out, nd.op, 16);
+    first = false;
+  };
+  if nd.has_value {
+    if first == false { put(out, " · "); }
+    put(out, "val=");
+    put_i64(out, nd.value);
+    first = false;
+  };
+  if nd.call_name.len > 0 {
+    if first == false { put(out, " · "); }
+    put(out, "call @");
+    put_esc_n(out, nd.call_name, 18);
+    first = false;
+  };
+  if nd.body_region >= 0 {
+    if first == false { put(out, " · "); }
+    put(out, "body r");
+    put_i64(out, nd.body_region);
+    first = false;
+  };
+  if nd.then_region >= 0 {
+    if first == false { put(out, " · "); }
+    put(out, "then r");
+    put_i64(out, nd.then_region);
+    put(out, " else r");
+    put_i64(out, nd.else_region);
+    first = false;
+  };
+  if first {
+    put(out, nd.kind);
+  };
+};
+
+let emit_region_page = func(atlas: Ref(Atlas), rid: u64) !{ OomErr } -> Vec(u8) {
+  let out: Vec(u8) = Vec(u8)::new();
+  let ri_i: i64 = find_region_idx(atlas, rid);
+  if ri_i < 0 {
+    emit_head(mut_of(out), "Missing region");
+    put_line(mut_of(out), "<main class=\"overview\"><h1>Region not found</h1><p><a href=\"index.html\">Overview</a></p></main>");
+  } else {
+  let ri: u64 = ri_i as u64;
+  let r: RegionRec = atlas.regions.get(ri);
+  emit_head(mut_of(out), r.name);
+  emit_topbar(mut_of(out), atlas, ri_i);
+  put_line(mut_of(out), "<main class=\"layout\">");
+  emit_sidebar(mut_of(out), atlas, ri_i);
+  put_line(mut_of(out), "<section class=\"content\">");
+  // Region header
+  put_line(mut_of(out), "<div class=\"region-head\">");
+  put(mut_of(out), "<h1>");
+  put_esc(mut_of(out), r.name);
+  put_line(mut_of(out), "</h1>");
+  put_line(mut_of(out), "<div class=\"badges\">");
+  put(mut_of(out), "<span class=\"badge blue\">id ");
+  put_u64(mut_of(out), r.id);
+  put_line(mut_of(out), "</span>");
+  put(mut_of(out), "<span class=\"badge\">");
+  put_esc(mut_of(out), r.kind);
+  put_line(mut_of(out), "</span>");
+  put(mut_of(out), "<span class=\"badge green\">required effects ");
+  put_i64(mut_of(out), r.required_effects);
+  put_line(mut_of(out), "</span></div>");
+  if r.parent >= 0 {
+    put(mut_of(out), "<p>Parent region: ");
+    put_link_region(mut_of(out), r.parent as u64, region_name_by_id(atlas, r.parent as u64));
+    put_line(mut_of(out), "</p>");
+  } else {
+    put_line(mut_of(out), "<p>Parent region: <span class=\"small\">none (root region)</span></p>");
+  };
+  put_line(mut_of(out), "<div class=\"meta-grid\">");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), r.node_count); put_line(mut_of(out), "</b><span>nodes</span></div>");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), r.wire_count); put_line(mut_of(out), "</b><span>wires</span></div>");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), r.port_count); put_line(mut_of(out), "</b><span>ports</span></div>");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), r.subregion_count); put_line(mut_of(out), "</b><span>direct subregions</span></div>");
+  put_line(mut_of(out), "</div>");
+  put_line(mut_of(out), "<p><strong>Inputs:</strong> ");
+  emit_json_array_strings(mut_of(out), r.inputs_addr);
+  put_line(mut_of(out), " &nbsp; <strong>Outputs:</strong> ");
+  emit_json_array_strings(mut_of(out), r.outputs_addr);
+  put_line(mut_of(out), "</p>");
+  put_line(mut_of(out), "<p><strong>Effects:</strong> ");
+  emit_json_array_strings(mut_of(out), r.effects_addr);
+  put(mut_of(out), " <span class=\"small\">(required effect bitmap: ");
+  put_i64(mut_of(out), r.required_effects);
+  put_line(mut_of(out), ")</span></p>");
+  // Subregions
+  let has_sub: bool = false;
+  let j: u64 = 0;
+  while j < atlas.regions.len {
+    if atlas.regions.get(j).parent == r.id as i64 { has_sub = true; }
+    j = j + 1;
+  };
+  if has_sub {
+    put_line(mut_of(out), "<p><strong>Direct subregions:</strong> ");
+    let first: bool = true;
+    j = 0;
+    while j < atlas.regions.len {
+      let rj: RegionRec = atlas.regions.get(j);
+      if rj.parent == r.id as i64 {
+        if first == false { put(mut_of(out), ", "); }
+        first = false;
+        put_link_region(mut_of(out), rj.id, rj.name);
+      };
+      j = j + 1;
+    };
+    put_line(mut_of(out), "</p>");
+  };
+  // Call targets in this region
+  let has_calls: bool = false;
+  let ni: u64 = 0;
+  while ni < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(ni);
+    if (nd.region_id == r.id as i64) and (nd.call_region >= 0) { has_calls = true; }
+    ni = ni + 1;
+  };
+  if has_calls {
+    put_line(mut_of(out), "<p><strong>Call targets:</strong> ");
+    let first2: bool = true;
+    ni = 0;
+    while ni < atlas.nodes.len {
+      let nd: NodeRec = atlas.nodes.get(ni);
+      if (nd.region_id == r.id as i64) and (nd.call_region >= 0) {
+        if first2 == false { put(mut_of(out), ", "); }
+        first2 = false;
+        put(mut_of(out), "node #");
+        put_u64(mut_of(out), nd.id);
+        put(mut_of(out), " → ");
+        put_link_region(mut_of(out), nd.call_region as u64, if nd.call_name.len > 0 { nd.call_name } else { region_name_by_id(atlas, nd.call_region as u64) });
+      };
+      ni = ni + 1;
+    };
+    put_line(mut_of(out), "</p>");
+  };
+  put_line(mut_of(out), "</div>");
+  // Graph panel
+  put_line(mut_of(out), "<div class=\"graph-panel\">");
+  put_line(mut_of(out), "<h2>Topology</h2>");
+  put_line(mut_of(out), "<div class=\"svg-scroll\">");
+  emit_region_svg(mut_of(out), atlas, r);
+  put_line(mut_of(out), "</div>");
+  put_line(mut_of(out), "<p class=\"hint\">Hover or focus a node or wire for a CSS tooltip. Tab moves focus; anchors link nodes, ports, wires and details below. No client-side pan/zoom or live editing is included.</p>");
+  put_line(mut_of(out), "</div>");
+  // Node details
+  put_line(mut_of(out), "<details class=\"panel\">");
+  put(mut_of(out), "<summary>Node details (");
+  put_u64(mut_of(out), r.node_count);
+  put_line(mut_of(out), ")</summary>");
+  put_line(mut_of(out), "<div class=\"details-body\">");
+  let any_node: bool = false;
+  ni = 0;
+  while ni < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(ni);
+    if nd.region_id == r.id as i64 {
+      any_node = true;
+      emit_node_detail(mut_of(out), atlas, nd, ni);
+    };
+    ni = ni + 1;
+  };
+  if any_node == false { put_line(mut_of(out), "<p class=\"small\">No local nodes.</p>"); };
+  put_line(mut_of(out), "</div></details>");
+  // Wire details
+  put_line(mut_of(out), "<details class=\"panel\">");
+  put(mut_of(out), "<summary>Wire details (");
+  put_u64(mut_of(out), r.wire_count);
+  put_line(mut_of(out), ")</summary>");
+  put_line(mut_of(out), "<div class=\"details-body\">");
+  put_line(mut_of(out), "<table class=\"data-table\"><thead><tr><th>id</th><th>source</th><th>destination</th><th>type</th></tr></thead><tbody>");
+  let any_wire: bool = false;
+  let wi: u64 = 0;
+  while wi < atlas.wires.len {
+    let w: WireRec = atlas.wires.get(wi);
+    if w.region_id == r.id {
+      any_wire = true;
+      put(mut_of(out), "<tr id=\"wire-");
+      put_u64(mut_of(out), w.id);
+      put(mut_of(out), "\"><td>");
+      put_u64(mut_of(out), w.id);
+      put(mut_of(out), "</td><td><a href=\"#node-");
+      put_u64(mut_of(out), w.src_node);
+      put(mut_of(out), "\">#");
+      put_u64(mut_of(out), w.src_node);
+      put(mut_of(out), "</a> port ");
+      put_u64(mut_of(out), w.src_port);
+      if w.src_label.len > 0 { put(mut_of(out), " <code>"); put_esc(mut_of(out), w.src_label); put(mut_of(out), "</code>"); };
+      put(mut_of(out), "</td><td><a href=\"#node-");
+      put_u64(mut_of(out), w.dst_node);
+      put(mut_of(out), "\">#");
+      put_u64(mut_of(out), w.dst_node);
+      put(mut_of(out), "</a> port ");
+      put_u64(mut_of(out), w.dst_port);
+      if w.dst_label.len > 0 { put(mut_of(out), " <code>"); put_esc(mut_of(out), w.dst_label); put(mut_of(out), "</code>"); };
+      put(mut_of(out), "</td><td><code>");
+      put_esc(mut_of(out), w.ty);
+      put_line(mut_of(out), "</code></td></tr>");
+    };
+    wi = wi + 1;
+  };
+  if any_wire == false { put_line(mut_of(out), "</tbody></table><p class=\"small\">No local wires.</p>"); }
+  else { put_line(mut_of(out), "</tbody></table>"); };
+  put_line(mut_of(out), "</div></details>");
+  put_line(mut_of(out), "</section>");
+  put_line(mut_of(out), "</main>");
+  };
+  emit_footer(mut_of(out));
+  return reloc(out);
+};
+
+let emit_node_detail = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), nd: NodeRec, node_idx: u64) !{ OomErr } {
+  let kpal: u64 = hash_pal(nd.kind, 8);
+  put(out, "<details class=\"node-item\" id=\"detail-node-");
+  put_u64(out, nd.id);
+  put_line(out, "\">");
+  put(out, "<summary><a href=\"#node-");
+  put_u64(out, nd.id);
+  put(out, "\">#");
+  put_u64(out, nd.id);
+  put(out, "</a> <span class=\"pill\">");
+  put_esc(out, nd.kind);
+  put(out, "</span> ");
+  if nd.label.len > 0 {
+    put_esc(out, nd.label);
+    put(out, " ");
+  };
+  if nd.op.len > 0 {
+    put(out, "<code>"); put_esc(out, nd.op); put(out, "</code> ");
+  };
+  if nd.call_name.len > 0 {
+    put(out, "@"); put_esc(out, nd.call_name); put(out, " ");
+  };
+  put(out, "<span class=\"small\">node id ");
+  put_u64(out, nd.id);
+  put(out, " · region ");
+  put_esc(out, if nd.region_id >= 0 { region_name_by_id(atlas, nd.region_id as u64) } else { "?" });
+  put_line(out, "</span></summary>");
+  put_line(out, "<div class=\"node-detail-body\">");
+  put(out, "<p><strong>Kind:</strong> <code>");
+  put_esc(out, nd.kind);
+  put(out, "</code> &nbsp; <strong>Region kind:</strong> <code>");
+  put_esc(out, nd.region_kind);
+  put(out, "</code> &nbsp; <strong>Signature:</strong> <code>");
+  put_esc(out, nd.signature);
+  put_line(out, "</code></p>");
+  if nd.label.len > 0 {
+    put(out, "<p><strong>Label:</strong> <code>");
+    put_esc(out, nd.label);
+    put_line(out, "</code></p>");
+  };
+  if nd.op.len > 0 {
+    put(out, "<p><strong>Op:</strong> <code>");
+    put_esc(out, nd.op);
+    put_line(out, "</code></p>");
+  };
+  if nd.has_value {
+    put(out, "<p><strong>Value:</strong> <code>");
+    put_i64(out, nd.value);
+    put_line(out, "</code></p>");
+  };
+  if nd.call_region >= 0 {
+    put(out, "<p><strong>Call target:</strong> ");
+    put_link_region(out, nd.call_region as u64, nd.call_name);
+    put(out, " (#");
+    put_i64(out, nd.call_region);
+    put_line(out, ")</p>");
+  };
+  if nd.body_region >= 0 {
+    put(out, "<p><strong>Body subregion:</strong> ");
+    put_link_region(out, nd.body_region as u64, region_name_by_id(atlas, nd.body_region as u64));
+    put_line(out, "</p>");
+  };
+  if nd.then_region >= 0 {
+    put(out, "<p><strong>Then subregion:</strong> ");
+    put_link_region(out, nd.then_region as u64, region_name_by_id(atlas, nd.then_region as u64));
+    put(out, " &nbsp; <strong>Else subregion:</strong> ");
+    put_link_region(out, nd.else_region as u64, region_name_by_id(atlas, nd.else_region as u64));
+    put_line(out, "</p>");
+  };
+  put_line(out, "<table class=\"data-table\"><thead><tr><th>dir</th><th>port</th><th>label</th><th>type</th><th>wired</th><th>wire</th></tr></thead><tbody>");
+  let p: u64 = 0;
+  while p < nd.in_count + nd.out_count {
+    let pr: PortRec = atlas.ports.get(nd.in_start + p);
+    put(out, "<tr><td>");
+    put(out, if pr.is_out { "out" } else { "in" });
+    put(out, "</td><td>"); put_u64(out, pr.id);
+    put(out, "</td><td>"); if pr.label.len > 0 { put(out, "<code>"); put_esc(out, pr.label); put(out, "</code>"); };
+    put(out, "</td><td><code>"); put_esc(out, pr.ty); put(out, "</code></td><td>");
+    if pr.wired { put(out, "<span class=\"wired\">yes</span>"); } else { put(out, "<span class=\"unwired\">no</span>"); };
+    put(out, "</td><td>");
+    if pr.wire_id >= 0 {
+      put(out, "<a href=\"#wire-");
+      put_i64(out, pr.wire_id);
+      put(out, "\">");
+      put_i64(out, pr.wire_id);
+      put(out, "</a>");
+    } else { put(out, "-"); };
+    put_line(out, "</td></tr>");
+    p = p + 1;
+  };
+  put_line(out, "</tbody></table>");
+  put_line(out, "</div></details>");
+};
+
+let emit_region_svg = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), r: RegionRec) !{ OomErr } {
+  let W: i64 = r.svg_w;
+  let H: i64 = r.svg_h;
+  put(out, "<svg class=\"atlas-svg\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
+  put_i64(out, W); put(out, " "); put_i64(out, H);
+  put(out, "\" width=\"");
+  put_i64(out, W); put(out, "\" height=\"");
+  put_i64(out, H);
+  put_line(out, "\" role=\"img\" aria-label=\"Wired region topology\">");
+  put_line(out, "<defs>");
+  let pi: u64 = 0;
+  while pi < 6 {
+    put(out, "<marker id=\"arrow");
+    put_u64(out, pi);
+    put(out, "\" markerWidth=\"8\" markerHeight=\"8\" refX=\"7\" refY=\"3\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,0 L8,3 L0,6 z\" fill=\"");
+    if pi == 0 { put(out, "#2563eb"); } else if pi == 1 { put(out, "#dc2626"); } else if pi == 2 { put(out, "#059669"); } else if pi == 3 { put(out, "#d97706"); } else if pi == 4 { put(out, "#7c3aed"); } else { put(out, "#0891b2"); };
+    put_line(out, "\"/></marker>");
+    pi = pi + 1;
+  };
+  put_line(out, "</defs>");
+  put_line(out, "<rect class=\"region-cluster\" x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" rx=\"14\"/>");
+  put(out, "<text class=\"cluster-title\" x=\"18\" y=\"24\">Region: ");
+  put_esc(out, r.name);
+  put_line(out, "</text>");
+  put(out, "<text class=\"cluster-sub\" x=\"18\" y=\"42\">");
+  put_u64(out, r.node_count); put(out, " nodes · "); put_u64(out, r.wire_count); put(out, " wires · "); put_u64(out, r.port_count); put(out, " ports · kind "); put_esc(out, r.kind);
+  put_line(out, "</text>");
+  // Nodes first.
+  let ni: u64 = 0;
+  while ni < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(ni);
+    if nd.region_id == r.id as i64 {
+      emit_svg_node(out, atlas, nd, W);
+    };
+    ni = ni + 1;
+  };
+  // Wires on top (forward edges span gaps; tooltips stay visible).
+  let wi: u64 = 0;
+  while wi < atlas.wires.len {
+    let w: WireRec = atlas.wires.get(wi);
+    if w.region_id == r.id {
+      emit_svg_wire(out, atlas, w, W, H);
+    };
+    wi = wi + 1;
+  };
+  put_line(out, "</svg>");
+};
+
+let emit_svg_node = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), nd: NodeRec, total_w: i64) !{ OomErr } {
+  let kpal: u64 = hash_pal(nd.kind, 8);
+  put(out, "<g class=\"node k");
+  put_u64(out, kpal);
+  put(out, "\" id=\"node-");
+  put_u64(out, nd.id);
+  put(out, "\" tabindex=\"0\" focusable=\"true\" transform=\"translate(");
+  put_i64(out, nd.x); put(out, ","); put_i64(out, nd.y); put(out, ")\">");
+  // Native title fallback.
+  put(out, "<title>node #");
+  put_u64(out, nd.id);
+  put(out, " · ");
+  put_esc(out, nd.kind);
+  if nd.label.len > 0 { put(out, " · "); put_esc(out, nd.label); };
+  put(out, " · region "); put_esc(out, region_name_by_id(atlas, if nd.region_id >= 0 { nd.region_id as u64 } else { 0 }));
+  put(out, " · in "); put_u64(out, nd.in_count); put(out, " out "); put_u64(out, nd.out_count);
+  put_line(out, "</title>");
+  put(out, "<rect class=\"node-box\" width=\""); put_i64(out, nd.w); put(out, "\" height=\""); put_i64(out, nd.h); put_line(out, "\" rx=\"8\"/>");
+  put_line(out, "<rect class=\"node-head\" width=\"240\" height=\"34\" rx=\"8\"/>");
+  put(out, "<text class=\"node-title\" x=\"10\" y=\"15\">#");
+  put_u64(out, nd.id);
+  put(out, " ");
+  put_esc_n(out, nd.kind, 22);
+  put_line(out, "</text>");
+  put(out, "<text class=\"node-sub\" x=\"10\" y=\"28\">");
+  emit_node_meta(out, nd);
+  put_line(out, "</text>");
+  // Port rows.
+  let i: u64 = 0;
+  while i < nd.in_count {
+    let pr: PortRec = atlas.ports.get(nd.in_start + i);
+    let py: i64 = 48 + (i as i64) * 15;
+    put(out, "<circle class=\"port-dot\" cx=\"0\" cy=\""); put_i64(out, py); put_line(out, "\" r=\"3.5\"/>");
+    put(out, "<text class=\"port-label\" x=\"8\" y=\""); put_i64(out, py + 3); put(out, "\" text-anchor=\"start\">");
+    put_port_text(out, pr.label, pr.ty);
+    put_line(out, "</text>");
+    i = i + 1;
+  };
+  i = 0;
+  while i < nd.out_count {
+    let pr: PortRec = atlas.ports.get(nd.out_start + i);
+    let py: i64 = 48 + (i as i64) * 15;
+    put(out, "<circle class=\"port-dot\" cx=\"240\" cy=\""); put_i64(out, py); put_line(out, "\" r=\"3.5\"/>");
+    put(out, "<text class=\"port-label\" x=\"232\" y=\""); put_i64(out, py + 3); put(out, "\" text-anchor=\"end\">");
+    put_port_text(out, pr.label, pr.ty);
+    put_line(out, "</text>");
+    i = i + 1;
+  };
+  // CSS-only tooltip box.
+  let tip_dx: i64 = if nd.x + nd.w + 10 + 220 <= total_w { 250 } else { -230 };
+  put(out, "<g class=\"tip\" transform=\"translate(");
+  put_i64(out, tip_dx); put_line(out, ", 4)\">");
+  put_line(out, "<rect class=\"tip-box\" width=\"220\" height=\"78\" rx=\"6\"/>");
+  put(out, "<text class=\"tip-text\" x=\"8\" y=\"14\">#");
+  put_u64(out, nd.id); put(out, " · "); put_esc_n(out, nd.kind, 24); put_line(out, "</text>");
+  put(out, "<text class=\"tip-text\" x=\"8\" y=\"29\">region: ");
+  put_esc_n(out, region_name_by_id(atlas, if nd.region_id >= 0 { nd.region_id as u64 } else { 0 }), 26);
+  put_line(out, "</text>");
+  put(out, "<text class=\"tip-text\" x=\"8\" y=\"44\">in "); put_u64(out, nd.in_count); put(out, " / out "); put_u64(out, nd.out_count); put(out, " · "); emit_node_meta(out, nd); put_line(out, "</text>");
+  put(out, "<text class=\"tip-text\" x=\"8\" y=\"59\">sig: "); put_esc_n(out, nd.signature, 30); put_line(out, "</text>");
+  put(out, "<text class=\"tip-text\" x=\"8\" y=\"73\">click details below · anchor #node-"); put_u64(out, nd.id); put_line(out, "</text>");
+  put_line(out, "</g>");
+  put_line(out, "</g>");
+};
+
+let emit_svg_wire = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), w: WireRec, total_w: i64, total_h: i64) !{ OomErr } {
+  let si: i64 = find_node_idx(atlas, w.src_node);
+  let di: i64 = find_node_idx(atlas, w.dst_node);
+  if (si < 0) or (di < 0) { return; };
+  let sn: NodeRec = atlas.nodes.get(si as u64);
+  let dn: NodeRec = atlas.nodes.get(di as u64);
+  let sp: i64 = port_pos(atlas, sn, w.src_port, true);
+  let dp: i64 = port_pos(atlas, dn, w.dst_port, false);
+  if (sp < 0) or (dp < 0) { return; };
+  let sx: i64 = sn.x + sn.w;
+  let sy: i64 = sn.y + 48 + sp * 15;
+  let dx: i64 = dn.x;
+  let dy: i64 = dn.y + 48 + dp * 15;
+  let c1x: i64 = sx + 70;
+  let c2x: i64 = dx - 70;
+  if dx <= sx + 20 {
+    c1x = sx + 90;
+    c2x = dx - 90;
+  };
+  let wpal: u64 = hash_pal(w.ty, 6);
+  put(out, "<g class=\"wire\" id=\"svg-wire-");
+  put_u64(out, w.id);
+  put_line(out, "\" tabindex=\"0\" focusable=\"true\">");
+  put(out, "<title>wire #");
+  put_u64(out, w.id); put(out, ": node #"); put_u64(out, w.src_node); put(out, " → node #"); put_u64(out, w.dst_node); put(out, " : "); put_esc(out, w.ty); put_line(out, "</title>");
+  put(out, "<path class=\"wire-line w"); put_u64(out, wpal);
+  emit_wire_d(out, sx, sy, c1x, sy, c2x, dy, dx, dy);
+  put(out, "\" marker-end=\"url(#arrow"); put_u64(out, wpal); put_line(out, ")\"/>");
+  put(out, "<path class=\"wire-hit\"");
+  emit_wire_d(out, sx, sy, c1x, sy, c2x, dy, dx, dy);
+  put_line(out, "\"/>");
+  // Tooltip near midpoint, clamped inside canvas.
+  let mx: i64 = (sx + dx) / 2 - 110;
+  if mx < 8 { mx = 8; }
+  if mx + 230 > total_w { mx = total_w - 230; }
+  if mx < 8 { mx = 8; }
+  let my: i64 = (sy + dy) / 2 - 34;
+  if my < 8 { my = 8; }
+  if my + 68 > total_h { my = total_h - 68; }
+  if my < 8 { my = 8; }
+  put(out, "<g class=\"wire-tip\" transform=\"translate(");
+  put_i64(out, mx); put(out, ","); put_i64(out, my); put_line(out, ")\">");
+  put_line(out, "<rect class=\"wire-tip-box\" width=\"230\" height=\"68\" rx=\"6\"/>");
+  put(out, "<text class=\"wire-tip-text\" x=\"8\" y=\"14\">wire #"); put_u64(out, w.id); put(out, " · type "); put_esc_n(out, w.ty, 24); put_line(out, "</text>");
+  put(out, "<text class=\"wire-tip-text\" x=\"8\" y=\"29\">#"); put_u64(out, w.src_node); put(out, "["); put_u64(out, w.src_port); put(out, "] ");
+  if w.src_label.len > 0 { put_esc_n(out, w.src_label, 16); } else { put(out, "out"); };
+  put_line(out, "</text>");
+  put(out, "<text class=\"wire-tip-text\" x=\"8\" y=\"44\">→ #"); put_u64(out, w.dst_node); put(out, "["); put_u64(out, w.dst_port); put(out, "] ");
+  if w.dst_label.len > 0 { put_esc_n(out, w.dst_label, 16); } else { put(out, "in"); };
+  put_line(out, "</text>");
+  put(out, "<text class=\"wire-tip-text\" x=\"8\" y=\"59\">region "); put_esc_n(out, region_name_by_id(atlas, w.region_id), 28); put_line(out, "</text>");
+  put_line(out, "</g>");
+  put_line(out, "</g>");
+};
+
+let emit_wire_d = func(out: Mut(Vec(u8)), sx: i64, sy: i64, c1x: i64, c1y: i64, c2x: i64, c2y: i64, dx: i64, dy: i64) !{ OomErr } {
+  put(out, " d=\"M "); put_i64(out, sx); put(out, " "); put_i64(out, sy);
+  put(out, " C "); put_i64(out, c1x); put(out, " "); put_i64(out, c1y);
+  put(out, " "); put_i64(out, c2x); put(out, " "); put_i64(out, c2y);
+  put(out, " "); put_i64(out, dx); put(out, " "); put_i64(out, dy); put(out, "\"");
+};
+
+let emit_overview_page = func(atlas: Ref(Atlas), ov_w: i64, ov_h: i64) !{ OomErr } -> Vec(u8) {
+  let out: Vec(u8) = Vec(u8)::new();
+  emit_head(mut_of(out), "Wired Graph Atlas");
+  emit_topbar(mut_of(out), atlas, -1);
+  put_line(mut_of(out), "<main class=\"overview\">");
+  put_line(mut_of(out), "<div class=\"region-head\">");
+  put_line(mut_of(out), "<h1>Wired Graph Atlas</h1>");
+  put(mut_of(out), "<p class=\"small\">Static offline atlas generated from real Wired graph JSON. Name: ");
+  put_esc(mut_of(out), atlas.meta_name);
+  put(mut_of(out), " · engine: <code>"); put_esc(mut_of(out), atlas.meta_engine);
+  put(mut_of(out), "</code> · generated: <code>"); put_esc(mut_of(out), atlas.meta_generated_at);
+  put(mut_of(out), "</code> · elapsed: "); put_i64(mut_of(out), atlas.meta_elapsed_ms); put_line(mut_of(out), " ms</p>");
+  put_line(mut_of(out), "<div class=\"meta-grid\">");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), atlas.regions.len); put_line(mut_of(out), "</b><span>regions</span></div>");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), atlas.nodes.len); put_line(mut_of(out), "</b><span>nodes</span></div>");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), atlas.wires.len); put_line(mut_of(out), "</b><span>wires</span></div>");
+  put(mut_of(out), "<div class=\"stat\"><b>"); put_u64(mut_of(out), atlas.ports.len); put_line(mut_of(out), "</b><span>ports</span></div>");
+  put_line(mut_of(out), "</div>");
+  put_line(mut_of(out), "</div>");
+  // Overview SVG
+  put_line(mut_of(out), "<div class=\"graph-panel\">");
+  put_line(mut_of(out), "<h2>Region overview</h2>");
+  put_line(mut_of(out), "<div class=\"svg-scroll\">");
+  put(mut_of(out), "<svg class=\"atlas-svg\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
+  put_i64(mut_of(out), ov_w); put(mut_of(out), " "); put_i64(mut_of(out), ov_h);
+  put(mut_of(out), "\" width=\""); put_i64(mut_of(out), ov_w); put(mut_of(out), "\" height=\""); put_i64(mut_of(out), ov_h);
+  put_line(mut_of(out), "\" role=\"img\" aria-label=\"Wired region overview\">");
+  put_line(mut_of(out), "<defs>");
+  put_line(mut_of(out), "<marker id=\"arrow-call\" markerWidth=\"8\" markerHeight=\"8\" refX=\"7\" refY=\"3\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,0 L8,3 L0,6 z\" fill=\"#b45309\"/></marker>");
+  put_line(mut_of(out), "<marker id=\"arrow-parent\" markerWidth=\"7\" markerHeight=\"7\" refX=\"6\" refY=\"2.5\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,0 L7,2.5 L0,5 z\" fill=\"#64748b\"/></marker>");
+  put_line(mut_of(out), "</defs>");
+  // Root clusters.
+  let ri: u64 = 0;
+  while ri < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(ri);
+    if r.parent < 0 {
+      put(mut_of(out), "<rect class=\"region-cluster\" x=\""); put_i64(mut_of(out), r.cluster_x); put(mut_of(out), "\" y=\""); put_i64(mut_of(out), r.cluster_y); put(mut_of(out), "\" width=\""); put_i64(mut_of(out), r.cluster_w); put(mut_of(out), "\" height=\""); put_i64(mut_of(out), r.cluster_h); put_line(mut_of(out), "\" rx=\"14\"/>");
+      put(mut_of(out), "<text class=\"cluster-title\" x=\""); put_i64(mut_of(out), r.cluster_x + 14); put(mut_of(out), "\" y=\""); put_i64(mut_of(out), r.cluster_y + 21); put(mut_of(out), "\">");
+      put_esc(mut_of(out), r.name);
+      put(mut_of(out), " <tspan class=\"cluster-sub\">root cluster · "); put_u64(mut_of(out), r.node_count); put(mut_of(out), " direct nodes · "); put_u64(mut_of(out), r.subregion_count); put_line(mut_of(out), " subregions</tspan></text>");
+    };
+    ri = ri + 1;
+  };
+  // Parent-child connectors.
+  ri = 0;
+  while ri < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(ri);
+    if r.parent >= 0 {
+      let pi: i64 = find_region_idx(atlas, r.parent as u64);
+      if pi >= 0 {
+        let pr: RegionRec = atlas.regions.get(pi as u64);
+        let x1: i64 = pr.ov_x + pr.ov_w;
+        let y1: i64 = pr.ov_y + pr.ov_h / 2;
+        let x2: i64 = r.ov_x;
+        let y2: i64 = r.ov_y + r.ov_h / 2;
+        let midx: i64 = (x1 + x2) / 2;
+        put(mut_of(out), "<path class=\"parent-edge\" d=\"M "); put_i64(mut_of(out), x1); put(mut_of(out), " "); put_i64(mut_of(out), y1);
+        put(mut_of(out), " C "); put_i64(mut_of(out), midx); put(mut_of(out), " "); put_i64(mut_of(out), y1);
+        put(mut_of(out), " "); put_i64(mut_of(out), midx); put(mut_of(out), " "); put_i64(mut_of(out), y2);
+        put(mut_of(out), " "); put_i64(mut_of(out), x2); put(mut_of(out), " "); put_i64(mut_of(out), y2);
+        put_line(mut_of(out), "\" marker-end=\"url(#arrow-parent)\"/>");
+      };
+    };
+    ri = ri + 1;
+  };
+  // Region boxes.
+  ri = 0;
+  while ri < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(ri);
+    let rk: u64 = hash_pal(r.kind, 4);
+    put(mut_of(out), "<a href=\"region-"); put_u64(mut_of(out), r.id); put_line(mut_of(out), ".html\">");
+    put(mut_of(out), "<g class=\"region-box rk"); put_u64(mut_of(out), rk);
+    put(mut_of(out), "\" id=\"region-"); put_u64(mut_of(out), r.id);
+    put(mut_of(out), "\" tabindex=\"0\" focusable=\"true\" transform=\"translate(");
+    put_i64(mut_of(out), r.ov_x); put(mut_of(out), ","); put_i64(mut_of(out), r.ov_y); put_line(mut_of(out), ")\">");
+    put(mut_of(out), "<title>region #"); put_u64(mut_of(out), r.id); put(mut_of(out), " · "); put_esc(mut_of(out), r.name); put(mut_of(out), " · kind "); put_esc(mut_of(out), r.kind); put_line(mut_of(out), "</title>");
+    put_line(mut_of(out), "<rect class=\"region-box-box\" width=\"260\" height=\"72\" rx=\"8\"/>");
+    put_line(mut_of(out), "<rect class=\"region-box-head\" width=\"260\" height=\"28\" rx=\"8\"/>");
+    put(mut_of(out), "<text class=\"region-box-title\" x=\"10\" y=\"18\">#"); put_u64(mut_of(out), r.id); put(mut_of(out), " "); put_esc_n(mut_of(out), r.name, 30); put_line(mut_of(out), "</text>");
+    put(mut_of(out), "<text class=\"region-box-sub\" x=\"10\" y=\"40\">kind: "); put_esc_n(mut_of(out), r.kind, 28); put_line(mut_of(out), "</text>");
+    put(mut_of(out), "<text class=\"region-box-stats\" x=\"10\" y=\"55\">"); put_u64(mut_of(out), r.node_count); put(mut_of(out), " nodes · "); put_u64(mut_of(out), r.wire_count); put(mut_of(out), " wires · "); put_u64(mut_of(out), r.port_count); put_line(mut_of(out), " ports</text>");
+    put(mut_of(out), "<text class=\"region-box-stats\" x=\"10\" y=\"68\">"); put_u64(mut_of(out), r.subregion_count); put(mut_of(out), " subregions · effects "); put_i64(mut_of(out), r.required_effects); put_line(mut_of(out), "</text>");
+    put_line(mut_of(out), "</g>");
+    put_line(mut_of(out), "</a>");
+    ri = ri + 1;
+  };
+  // Call edges.
+  let ni: u64 = 0;
+  while ni < atlas.nodes.len {
+    let nd: NodeRec = atlas.nodes.get(ni);
+    if (str::eq(nd.kind, "call_region")) and (nd.call_region >= 0) {
+      let sri: i64 = find_region_idx(atlas, if nd.region_id >= 0 { nd.region_id as u64 } else { 0 });
+      let tri: i64 = find_region_idx(atlas, nd.call_region as u64);
+      if (sri >= 0) and (tri >= 0) and (sri != tri) {
+        let sr: RegionRec = atlas.regions.get(sri as u64);
+        let tr: RegionRec = atlas.regions.get(tri as u64);
+        let x1: i64 = sr.ov_x + sr.ov_w / 2;
+        let y1: i64 = sr.ov_y + sr.ov_h;
+        let x2: i64 = tr.ov_x + tr.ov_w / 2;
+        let y2: i64 = tr.ov_y;
+        let cy1: i64 = y1 + 42;
+        let cy2: i64 = y2 - 42;
+        put(mut_of(out), "<g class=\"call-edge\"><title>call @"); put_esc(mut_of(out), nd.call_name);
+        put(mut_of(out), " from node #"); put_u64(mut_of(out), nd.id); put(mut_of(out), " in "); put_esc(mut_of(out), sr.name); put(mut_of(out), "</title><path class=\"call-edge-path\" d=\"M ");
+        put_i64(mut_of(out), x1); put(mut_of(out), " "); put_i64(mut_of(out), y1);
+        put(mut_of(out), " C "); put_i64(mut_of(out), x1); put(mut_of(out), " "); put_i64(mut_of(out), cy1);
+        put(mut_of(out), " "); put_i64(mut_of(out), x2); put(mut_of(out), " "); put_i64(mut_of(out), cy2);
+        put(mut_of(out), " "); put_i64(mut_of(out), x2); put(mut_of(out), " "); put_i64(mut_of(out), y2);
+        put_line(mut_of(out), "\" marker-end=\"url(#arrow-call)\"/></g>");
+      };
+    };
+    ni = ni + 1;
+  };
+  put_line(mut_of(out), "</svg>");
+  put_line(mut_of(out), "</div>");
+  put_line(mut_of(out), "<p class=\"hint\">Solid arrows show region containment; dashed amber arrows show call_region edges. Hover or focus boxes for titles; click a box to open its region topology page.</p>");
+  put_line(mut_of(out), "</div>");
+  // Region tree + kinds.
+  put_line(mut_of(out), "<div class=\"panel\">");
+  put_line(mut_of(out), "<h2>Region hierarchy</h2>");
+  put_line(mut_of(out), "<ul class=\"tree\">");
+  ri = 0;
+  while ri < atlas.regions.len {
+    if atlas.regions.get(ri).parent < 0 {
+      emit_region_tree(mut_of(out), atlas, atlas.regions.get(ri).id, 0);
+    };
+    ri = ri + 1;
+  };
+  put_line(mut_of(out), "</ul>");
+  put_line(mut_of(out), "</div>");
+  put_line(mut_of(out), "<div class=\"panel\">");
+  put_line(mut_of(out), "<h2>Node kinds</h2>");
+  emit_kind_table(mut_of(out), atlas);
+  put_line(mut_of(out), "</div>");
+  put_line(mut_of(out), "<details class=\"panel\">");
+  put_line(mut_of(out), "<summary>Source program and graph metadata</summary>");
+  put_line(mut_of(out), "<div class=\"details-body\">");
+  put_line(mut_of(out), "<p class=\"small\">Input schema: meta, stats, regions, nodes, wires. All nodes, ports, wires, labels, types and effects shown here come from the exported JSON graph.</p>");
+  put(mut_of(out), "<pre class=\"source\">"); put_esc(mut_of(out), atlas.meta_source); put_line(mut_of(out), "</pre>");
+  put_line(mut_of(out), "</div></details>");
+  put_line(mut_of(out), "</main>");
+  emit_footer(mut_of(out));
+  return reloc(out);
+};
+
+let emit_region_tree = func(out: Mut(Vec(u8)), atlas: Ref(Atlas), rid: u64, depth: u64) !{ OomErr } {
+  let ri: i64 = find_region_idx(atlas, rid);
+  if ri < 0 { return; }
+  let r: RegionRec = atlas.regions.get(ri as u64);
+  put_line(out, "<li>");
+  put_link_region(out, r.id, r.name);
+  put(out, "<span class=\"kind\">#");
+  put_u64(out, r.id);
+  put(out, " · ");
+  put_esc(out, r.kind);
+  put(out, " · ");
+  put_u64(out, r.node_count);
+  put(out, " nodes / ");
+  put_u64(out, r.wire_count);
+  put_line(out, " wires</span>");
+  let has_child: bool = false;
+  let j: u64 = 0;
+  while j < atlas.regions.len {
+    if atlas.regions.get(j).parent == r.id as i64 { has_child = true; }
+    j = j + 1;
+  };
+  if has_child and depth < 32 {
+    put_line(out, "<ul class=\"tree\">");
+    j = 0;
+    while j < atlas.regions.len {
+      let rj: RegionRec = atlas.regions.get(j);
+      if rj.parent == r.id as i64 {
+        emit_region_tree(out, atlas, rj.id, depth + 1);
+      };
+      j = j + 1;
+    };
+    put_line(out, "</ul>");
+  };
+  put_line(out, "</li>");
+};
+
+let kind_count_add = func(kinds: Mut(Vec(Slice(u8))), counts: Mut(Vec(u64)), k: Slice(u8)) {
+  let i: u64 = 0;
+  while i < kinds.len {
+    if str::eq(kinds.get(i), k) {
+      let cm: Mut(u64) = counts.get_mut(i);
+      deref(cm) = deref(cm) + 1;
+      return;
+    };
+    i = i + 1;
+  };
+  kinds.push(k);
+  counts.push(1);
+};
+
+let emit_kind_table = func(out: Mut(Vec(u8)), atlas: Ref(Atlas)) !{ OomErr } {
+  let kinds: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let counts: Vec(u64) = Vec(u64)::new();
+  let ok: bool = handle collect_kinds(atlas, mut_of(kinds), mut_of(counts)) with {
+    return(_) => true,
+    oom(_) => false,
+  };
+  if ok == false {
+    kinds.drop(); counts.drop(); return;
+  };
+  put_line(out, "<table class=\"data-table\"><thead><tr><th>kind</th><th>count</th></tr></thead><tbody>");
+  let i: u64 = 0;
+  while i < kinds.len {
+    put(out, "<tr><td><code>");
+    put_esc(out, kinds.get(i));
+    put(out, "</code></td><td>");
+    put_u64(out, counts.get(i));
+    put_line(out, "</td></tr>");
+    i = i + 1;
+  };
+  put_line(out, "</tbody></table>");
+  kinds.drop();
+  counts.drop();
+};
+
+let collect_kinds = func(atlas: Ref(Atlas), kinds: Mut(Vec(Slice(u8))), counts: Mut(Vec(u64))) !{ OomErr } {
+  let i: u64 = 0;
+  while i < atlas.nodes.len {
+    kind_count_add(kinds, counts, atlas.nodes.get(i).kind);
+    i = i + 1;
+  };
+};
+
+let emit_or_read_help = func() -> i64 {
+  io::println("wired_viz_gen - static offline Wired graph atlas generator (no JavaScript)");
+  io::println("usage: wired_viz_gen [--in <graph.json>] [--out <dir>]");
+  io::println("defaults: --in tools/wired/viz/demo_graph.json --out build/wired_viz");
+  return 0;
+};
+
+let parse_args = func(av: Slice(Slice(u8)), in_out: Mut(Slice(u8)), out_out: Mut(Slice(u8)), help_out: Mut(bool)) {
+  deref(in_out) = "tools/wired/viz/demo_graph.json";
+  deref(out_out) = "build/wired_viz";
+  deref(help_out) = false;
+  let i: u64 = 0;
+  while i < av.len {
+    let a: Slice(u8) = av[i];
+    if str::eq(a, "--help") or str::eq(a, "-h") {
+      deref(help_out) = true;
+    } else if str::eq(a, "--in") {
+      if (i + 1) < av.len { deref(in_out) = av[i + 1]; i = i + 1; };
+    } else if str::eq(a, "--out") {
+      if (i + 1) < av.len { deref(out_out) = av[i + 1]; i = i + 1; };
+    };
+    i = i + 1;
+  };
+};
+
+let run_atlas = func(av: Slice(Slice(u8))) !{ OomErr } -> i64 {
+  let in_s: Slice(u8) = "";
+  let out_s: Slice(u8) = "";
+  let help_b: bool = false;
+  parse_args(av, mut_of(in_s), mut_of(out_s), mut_of(help_b));
+  if help_b {
+    return emit_or_read_help();
+  };
+  let input: Vec(u8) = Vec(u8)::new();
+  let read_ok: bool = fs::read_all_file(in_s, mut_of(input));
+  if read_ok == false {
+    input.drop();
+    io::eprintln(f"error: cannot read input graph: {in_s}");
+    return 1;
+  };
+  let arena_base: u64 = mem::alloc_bytes(8388608);
+  if arena_base == 0 {
+    input.drop();
+    io::eprintln("error: cannot allocate JSON arena");
+    return 1;
+  };
+  let arena0: mem.BumpArena.Arena = mem.BumpArena.over(arena_base, 8388608);
+  let arena: Mut(mem.BumpArena.Arena) = mut_of(arena0);
+  let root0: json.JsonVal = json.JsonVal { kind: 0, num: 0, str_val: "", key: "", child: 0, next: 0, tail: 0, count: 0 };
+  let root: Mut(json.JsonVal) = mut_of(root0);
+  let parsed: bool = json.parse(arena, input.as_slice(), root);
+  if parsed == false {
+    input.drop();
+    mem::free_bytes(arena_base);
+    io::eprintln(f"error: invalid JSON input graph: {in_s}");
+    return 1;
+  };
+  let root_addr: u64 = root as u64;
+  let atlas0: Atlas = extract_atlas(root_addr);
+  input.drop();
+  let atlas: Mut(Atlas) = mut_of(atlas0);
+  compute_counts(atlas);
+  let ri: u64 = 0;
+  while ri < atlas.regions.len {
+    layout_region(atlas, atlas.regions.get(ri).id);
+    ri = ri + 1;
+  };
+  let (ov_w, ov_h) = layout_overview(atlas);
+  let _made: bool = fs::create_dir(Path::new(out_s));
+  if write_styles(out_s) == false {
+    io::eprintln(f"error: cannot write output directory: {out_s}");
+    drop_atlas(atlas);
+    mem::free_bytes(arena_base);
+    return 1;
+  };
+  let ov_vec: Vec(u8) = emit_overview_page(atlas, ov_w, ov_h);
+  let ov_ok: bool = write_in_dir(out_s, "index.html", ov_vec.as_slice());
+  ov_vec.drop();
+  if ov_ok == false {
+    io::eprintln("error: cannot write index.html");
+    drop_atlas(atlas);
+    mem::free_bytes(arena_base);
+    return 1;
+  };
+  let page_count: u64 = 0;
+  ri = 0;
+  while ri < atlas.regions.len {
+    let r: RegionRec = atlas.regions.get(ri);
+    let page: Vec(u8) = emit_region_page(atlas, r.id);
+    let ok: bool = write_region_file(out_s, r.id, page.as_slice());
+    page.drop();
+    if ok == false {
+      io::eprintln("error: cannot write region page");
+      drop_atlas(atlas);
+      mem::free_bytes(arena_base);
+      return 1;
+    };
+    page_count = page_count + 1;
+    ri = ri + 1;
+  };
+  io::println(f"Wired graph atlas written to {out_s}");
+  io::println(f"input: {in_s}");
+  let region_total: u64 = atlas.regions.len;
+  let node_total: u64 = atlas.nodes.len;
+  let wire_total: u64 = atlas.wires.len;
+  let port_total: u64 = atlas.ports.len;
+  io::println(f"regions: {region_total}");
+  io::println(f"region pages: {page_count}");
+  io::println(f"nodes: {node_total}");
+  io::println(f"wires: {wire_total}");
+  io::println(f"ports: {port_total}");
+  drop_atlas(atlas);
+  mem::free_bytes(arena_base);
+  return 0;
+};
+
+let drop_atlas = func(atlas: Mut(Atlas)) {
+  atlas.regions.drop();
+  atlas.nodes.drop();
+  atlas.wires.drop();
+  atlas.ports.drop();
+};
+
+let main = func() -> i64 {
+  return @{ cli_env: cli::CliEnv::host() } {
+    handle run_atlas(cli::args()) with {
+      return(v) => v,
+      oom(_) => {
+        io::eprintln("error: out of memory");
+        1
+      },
+    }
+  };
+};
