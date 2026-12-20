@@ -1,0 +1,163 @@
+// Module symbol table & path resolution (split from ctx.lain).
+
+let diag = import("std::diag");
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend::syntax::span")::{ Span };
+use import("frontend::ast::model")::{ AstModule, IdRange, StructExpr };
+use import("frontend::sema::hir")::{ HirModule, TypeId, HirExprId, HirStmtId, SemaErrKind, SemaFail, IntInfo, HirType };
+use import("frontend::sema::resolve")::{ HashIndex, Scope, SymKind, SymEntry };
+
+pub let CAP_COPY: u8 = 1;
+pub let CAP_ZERO: u8 = 2;
+pub let CAP_RELOC: u8 = 4;
+pub let CAP_LINEAR: u8 = 8;
+pub let ArgVec = Vec(HirExprId);
+pub let StmtVec = Vec(HirStmtId);
+pub let TypeIdVec = Vec(TypeId);
+
+use import("frontend::sema::ctx")::{ Ctx, HashIndex, ModuleDefInfo, sema_note, fail_sema, void_t };
+use import("frontend::sema::type_ops")::{ struct_tid, enum_tid, fn_index, struct_index, intern, same_type };
+
+let hash_mod_sym = func(midx: u32, name: Slice(u8)) -> u64 {
+  let h: u64 = ((midx as u64) + 1) * 0x9e3779b97f4a7c15;
+  for i in 0..name.len { h = (h ^ (name[i] as u64)) * 0x100000001b3;
+  };
+  return h;
+};
+
+pub let mod_define = func(c: Mut(Ctx), midx: u32, name: Slice(u8), kind: SymKind) !{ OomErr } {
+  c.mod_syms.push(SymEntry { name: name, kind: kind, depth: midx, pad: 0 });
+  HashIndex::push_cap(mut_of(c.mod_sym_idx), hash_mod_sym(midx, name), 256);
+};
+
+pub let mod_lookup = func(c: Mut(Ctx), midx: u32, name: Slice(u8)) -> Option(SymEntry) {
+  let h: u64 = hash_mod_sym(midx, name);
+  let nl: u64 = c.mod_sym_idx.buckets.len();
+  let cur: u32 = if nl == 0 { 0 } else { c.mod_sym_idx.buckets.get(h & (nl - 1)) };
+  while cur > 0 {
+    let i: u64 = (cur - 1) as u64;
+    if c.mod_sym_idx.hashes.get(i) == h {
+      let e: SymEntry = c.mod_syms.get(i);
+      if (e.depth == midx) and eq(e.name, name) { return Option(SymEntry)::some(e);
+      }
+    }
+    cur = c.mod_sym_idx.next.get(i);
+  };
+  return Option(SymEntry)::none();
+};
+
+pub let open_module_into_mod = func(c: Mut(Ctx), midx: u32, src_midx: u32) !{ OomErr, SemaFail } {
+  let n: u64 = c.mod_syms.len();
+  for i in 0..n {
+    let e: SymEntry = c.mod_syms.get(i);
+    if (e.depth == src_midx) and mod_lookup(c, midx, e.name).is_none() { mod_define(c, midx, e.name, e.kind)!;
+    }
+  };
+};
+
+
+
+pub let module_self_tid = func(c: Mut(Ctx), midx: u32, sp: Span) !{ OomErr, SemaFail } -> TypeId { if let Some(t) = c.modules.get(midx as u64).self_tid { return t } return fail_sema(c, SemaErrKind::TypeMismatch, sp) };
+
+pub let named_tid = func(c: Mut(Ctx), e: SymEntry, sp: Span) !{ OomErr, SemaFail } -> TypeId { return match e.kind { BuiltinTy(t) => t, StructDef(idx) => struct_tid(c, idx), EnumDef(idx) => enum_tid(c, idx), ModuleDef(midx) => module_self_tid(c, midx, sp), _ => fail_sema(c, SemaErrKind::TypeMismatch, sp) } };
+
+let lookup_sym_filtered = func(c: Mut(Ctx), name: Slice(u8), type_only: bool) -> Option(SymEntry) {
+  let lfound: Option(SymEntry) = Scope::lookup(ref_of(c.locals), name);
+  if let Some(le) = lfound {
+    let ok: bool = if type_only { match le.kind { ModuleDef(_) => true, StructDef(_) => true, EnumDef(_) => true, BuiltinTy(_) => true, EffectDef(_) => true, _ => false } } else { true };
+    if ok { return Option(SymEntry)::some(le);
+    }
+  }
+  if let Some(te) = Scope::lookup(ref_of(c.type_params), name) { return Option(SymEntry)::some(te);
+  }
+  let cur_m: u32 = c.cur_mod;
+  while true {
+    if let Some(me) = mod_lookup(c, cur_m, name) { return Option(SymEntry)::some(me);
+    }
+    if let Some(pm) = c.modules.get(cur_m as u64).parent_mod { cur_m = pm;
+    } else { return Option(SymEntry)::none();
+    }
+  };
+  return Option(SymEntry)::none();
+};
+
+pub let lookup_type_sym = func(c: Mut(Ctx), name: Slice(u8)) -> Option(SymEntry) { return lookup_sym_filtered(c, name, true) };
+
+pub let lookup_value_sym = func(c: Mut(Ctx), name: Slice(u8)) -> Option(SymEntry) { return lookup_sym_filtered(c, name, false) };
+
+let self_mod_lookup = func(c: Mut(Ctx), tid: TypeId, seg: Slice(u8)) -> Option(SymEntry) {
+  let ami: u64 = c.active_mods.len();
+  while ami > 0 {
+    ami = ami - 1;
+    let mi: u32 = c.active_mods.get(ami).mi;
+    let cand: Option(SymEntry) = mod_lookup(c, mi, seg);
+    let is_self: bool = match c.modules.get(mi as u64).self_tid { Some(st) => same_type(c, st, tid), None => false };
+    if is_self and (match cand { Some(_) => true, None => false }) { return cand;
+    }
+  };
+  return Option(SymEntry)::none();
+};
+
+pub let resolve_path_sym = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), r: IdRange) -> Option(SymEntry) {
+  if r.len == 0 { return Option(SymEntry)::none();
+  }
+  let seg0: Slice(u8) = Span::slice(ast.path_segs.get(r.start as u64), text);
+  let cur: Option(SymEntry) = if r.len == 1 { lookup_value_sym(c, seg0) } else { lookup_type_sym(c, seg0) };
+  let self_over: bool = (r.len > 1) and eq(seg0, "Self") and (match cur { Some(ent0) => match ent0.kind { ModuleDef(_) => false, _ => true }, None => true });
+  if self_over { cur = Option(SymEntry)::some(SymEntry { name: "Self", kind: SymKind::ModuleDef { cm: c.cur_mod }, depth: 0, pad: 0 });
+  }
+  for i in 1..(r.len as u64) {
+    let seg: Slice(u8) = Span::slice(ast.path_segs.get((r.start as u64) + i), text);
+    cur = match cur { Some(ent) => match ent.kind { ModuleDef(mi) => mod_lookup(c, mi, seg), BuiltinTy(tid) => self_mod_lookup(c, tid, seg), _ => Option(SymEntry)::none() }, None => Option(SymEntry)::none() };
+  };
+  return cur;
+};
+
+
+
+pub let add_named = func(c: Mut(Ctx), name: Slice(u8), t: HirType, _sp: Span) !{ OomErr, SemaFail } -> TypeId {
+  let tid: TypeId = HirModule::add_type(mut_of(c.hir), t);
+  mod_define(c, 0, name, SymKind::BuiltinTy(tid));
+  return tid;
+};
+
+pub let seed_builtins = func(c: Mut(Ctx), sp: Span) !{ OomErr, SemaFail } {
+  c.modules.push(ModuleDefInfo { name: "<root>", self_tid: Option(TypeId)::none(), parent_mod: Option(u32)::none() });
+  c.void_tid = add_named(c, "()", HirType::Void, sp);
+  c.bool_tid = add_named(c, "bool", HirType::Bool, sp);
+  c.u8_tid = add_named(c, "u8", HirType::Int { IntInfo { bits: 8, signed: false } }, sp);
+  add_named(c, "u16", HirType::Int { IntInfo { bits: 16, signed: false } }, sp);
+  let u32_tid: TypeId = add_named(c, "u32", HirType::Int { IntInfo { bits: 32, signed: false } }, sp);
+  c.u64_tid = add_named(c, "u64", HirType::Int { IntInfo { bits: 64, signed: false } }, sp);
+  add_named(c, "i8", HirType::Int { IntInfo { bits: 8, signed: true } }, sp);
+  add_named(c, "i16", HirType::Int { IntInfo { bits: 16, signed: true } }, sp);
+  let i32_tid: TypeId = add_named(c, "i32", HirType::Int { IntInfo { bits: 32, signed: true } }, sp);
+  c.i64_tid = add_named(c, "i64", HirType::Int { IntInfo { bits: 64, signed: true } }, sp);
+  mod_define(c, 0, "c_size", SymKind::BuiltinTy(c.u64_tid));
+  mod_define(c, 0, "c_uint", SymKind::BuiltinTy(u32_tid));
+  mod_define(c, 0, "c_int", SymKind::BuiltinTy(i32_tid));
+  mod_define(c, 0, "c_long", SymKind::BuiltinTy(c.i64_tid));
+  add_named(c, "f32", HirType::Float { 32 }, sp);
+  add_named(c, "f64", HirType::Float { 64 }, sp);
+  add_named(c, "Never", HirType::HirNever, sp);
+  c.type_tid = add_named(c, "Type", HirType::TypeMeta, sp);
+  c.mod_tid = add_named(c, "Module", HirType::TypeMeta, sp);
+  c.sig_tid = add_named(c, "Sig", HirType::TypeMeta, sp);
+  c.eff_tid = add_named(c, "Effect", HirType::TypeMeta, sp);
+  add_named(c, "rawptr", HirType::RawPtr, sp);
+};
+
+
+
+pub let type_from_name = func(c: Mut(Ctx), name: Slice(u8), sp: Span) !{ OomErr, SemaFail } -> TypeId { return match lookup_type_sym(c, name) { Some(e) => named_tid(c, e, sp), None => fail_sema(c, SemaErrKind::UnknownIdent, sp) } };
+
+
+pub let unit_type = func(c: Mut(Ctx), se: StructExpr, sp: Span) !{ OomErr, SemaFail } -> TypeId {
+  if se.fields.len != 0 { fail_sema(c, SemaErrKind::Unsupported, sp);
+  }
+  return void_t();
+};
+
