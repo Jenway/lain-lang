@@ -2,14 +2,11 @@
 
 use import("std::mem")::{ OomErr, align_up };
 use import("std::option")::{ Option };
-
 use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{ AstModule, DeclId, ExprId, FuncExpr, Param, CaptureItem };
 use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirRange, SemaErrKind, SemaFail, HirType, FieldInfo, StructInfo, HirParam, HirLocal, HirBlock, HirField, HirFieldInit, HirStructLit, HirCast, HirExprKind, HirExpr, HirLet, HirStmt, HirFn };
 use import("frontend::sema::resolve")::{ Scope, SymKind };
-
 use import("frontend::sema::ownership")::{ SLOT_MAYBE, SLOT_MOVED, slot_get, slot_set };
-
 use import("frontend::sema::ctx")::{ CaptureVar, Ctx, fail, fail_with, FnMeta, mk, StructExprInfo, type_index, void_t, call_check_expr, src_slice };
 use import("frontend::sema::type_ops")::{ closure_ty_index, intern, intern_fn_ptr, type_align, type_size };
 use import("frontend::sema::type_caps")::{ ty_is_copy };
@@ -17,20 +14,128 @@ use import("frontend::sema::hir_builders")::{ mk_slice_lit };
 use import("frontend::sema::effects_res")::{ absorb_inferred_effs };
 use import("frontend::sema::types")::{ resolve_effect_list_into, record_fn_effects, push_cur_effs, intern_closure_type, resolve_type };
 
-pub let capture_read_expr = func(c: Mut(Ctx), cv: CaptureVar, sp: Span) !{ OomErr } -> HirExprId {
-  let rawptr_c: TypeId = intern(c, HirType::RawPtr);
-  let env_param_ex: HirExprId = mk(c, HirExprKind::Local { c.cap_env_param_lid }, rawptr_c, sp);
-  let mut_env_tid: TypeId = intern(c, HirType::Mut { inner: c.cap_env_tid });
-  let env_cast: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: env_param_ex, to: mut_env_tid } }, mut_env_tid, sp);
-  let env_deref: HirExprId = mk(c, HirExprKind::Deref { env_cast }, c.cap_env_tid, sp);
-  let fld_ex: HirExprId = mk(c, HirExprKind::Field { HirField { base: env_deref, struct_idx: c.cap_env_sidx, field: cv.field_idx } }, cv.env_field_ty, sp);
-  c.cap_patch_exprs.push(fld_ex.idx);
-  return if cv.mode == (0 as u8) { fld_ex } else { mk(c, HirExprKind::Deref { fld_ex }, cv.ty, sp) };
+pub {
+  let capture_read_expr = func(c: Mut(Ctx), cv: CaptureVar, sp: Span) !{ OomErr } -> HirExprId {
+    let rawptr_c: TypeId = intern(c, HirType::RawPtr);
+    let env_param_ex: HirExprId = mk(c, HirExprKind::Local { c.cap_env_param_lid }, rawptr_c, sp);
+    let mut_env_tid: TypeId = intern(c, HirType::Mut { inner: c.cap_env_tid });
+    let env_cast: HirExprId = mk(c, HirExprKind::Cast { HirCast { expr: env_param_ex, to: mut_env_tid } }, mut_env_tid, sp);
+    let env_deref: HirExprId = mk(c, HirExprKind::Deref { env_cast }, c.cap_env_tid, sp);
+    let fld_ex: HirExprId = mk(c, HirExprKind::Field { HirField { base: env_deref, struct_idx: c.cap_env_sidx, field: cv.field_idx } }, cv.env_field_ty, sp);
+    c.cap_patch_exprs.push(fld_ex.idx);
+    return if cv.mode == (0 as u8) { fld_ex } else { mk(c, HirExprKind::Deref { fld_ex }, cv.ty, sp) };
+  };
+
+  let check_lambda = func(ast: Ref(AstModule()), c: Mut(Ctx), fe: FuncExpr, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
+    let need_env: bool = fe.has_captures or match want { Some(wt) => closure_ty_index(c, wt).is_some(), None => false };
+    let pbase_l: u64 = c.tid_buf.len();
+    for pi_l in 0..(fe.params.len as u64) {
+      let pm_l: Param = ast.params.get((fe.params.start as u64) + pi_l);
+      c.tid_buf.push(resolve_type(ast, c, pm_l.ty, pm_l.span));
+    };
+    let rtid_l: TypeId = match fe.ret_ty { Some(re_l) => resolve_type(ast, c, re_l, sp), None => void_t() };
+    let ebase_l: u64 = c.fptr_eff_buf.len();
+    resolve_effect_list_into(ast, c, fe.effects, mut_of(c.fptr_eff_buf), 0, sp);
+    let elen_l: u32 = (c.fptr_eff_buf.len() - ebase_l) as u32;
+    let lam_ty: TypeId = if need_env { intern_closure_type(c, pbase_l, fe.params.len, rtid_l, ebase_l, elen_l) }
+    else { intern_fn_ptr(c, pbase_l, fe.params.len, rtid_l, ebase_l, elen_l) };
+    let rawptr_l: TypeId = intern(c, HirType::RawPtr);
+    let env_sidx: u32 = 0;
+    let env_tid: TypeId = void_t();
+    if need_env and fe.has_captures {
+      env_sidx = HirModule::add_struct(mut_of(c.hir), StructInfo { name: "__ClosureEnv", fields: HirRange { start: 0, len: 0 }, size: 0, align: 1, no_reloc: false });
+      env_tid = intern(c, HirType::Struct { idx: env_sidx });
+      c.struct_tys.push(env_tid);
+      c.struct_exprs.push(StructExprInfo { expr: ExprId { idx: 0 }, mod_idx: 0 as u32 });
+    }
+    let lam_pstart: u32 = c.hir.params.len() as u32;
+    if need_env {
+      HirModule::add_param(mut_of(c.hir), HirParam { name: "__env", ty: rawptr_l, local: HirLocalId { idx: 0 }, noalias: false });
+    }
+    for pi_l2 in 0..(fe.params.len as u64) {
+      let pm_l2: Param = ast.params.get((fe.params.start as u64) + pi_l2);
+      HirModule::add_param(mut_of(c.hir), HirParam { name: Span::slice(pm_l2.name, c.src_text.raw), ty: c.tid_buf.get(pbase_l + (pi_l2 as u64)), local: HirLocalId { idx: 0 }, noalias: pm_l2.noalias });
+    };
+    let p_total: u32 = fe.params.len + (if need_env { 1 as u32 } else { 0 as u32 });
+    let lam_fid: HirFnId = HirModule::add_fn(mut_of(c.hir), HirFn {
+        name: "__lambda", is_pub: false, is_extern: false, is_gen_inst: false, link_name: "",
+        params: HirRange { start: lam_pstart, len: p_total }, locals: HirRange { start: 0, len: 0 },
+        ret_ty: rtid_l, body: HirExprId { idx: 0 }, span: sp,
+    });
+    c.fn_metas.push(FnMeta { decl_id: DeclId { idx: 0 }, mod_idx: c.cur_mod, inst_idx: -1, checked: true });
+    record_fn_effects(ast, c, fe.effects);
+    let saved_loc_l: Scope = Scope::swap(mut_of(c.locals), Scope::new());
+    let saved_ret_l: TypeId = c.cur_ret;
+    let saved_cap_act: bool = c.cap_active;
+    let saved_env_tid: TypeId = c.cap_env_tid;
+    let saved_env_sidx: u32 = c.cap_env_sidx;
+    let saved_env_plid: HirLocalId = c.cap_env_param_lid;
+    let saved_cap_vbase: u64 = c.cap_vbase;
+    let cap_vbase: u64 = c.cap_vars.len();
+    let cap_pbase: u64 = c.cap_patch_exprs.len();
+    if fe.has_captures {
+      for ci_idx in 0..(fe.captures.len as u64) {
+        let cap_it: CaptureItem = ast.captures.get((fe.captures.start as u64) + ci_idx);
+        let cname_it: Slice(u8) = src_slice(c, cap_it.name);
+        let Some(olid_v) = outer_local_of(ref_of(saved_loc_l), cname_it) else {
+          return fail(SemaErrKind::UnknownIdent, cap_it.span);
+        };
+        let oloc_v: HirLocal = HirModule::local_at(ref_of(c.hir), olid_v);
+        let mode_u8: u8 = match cap_it.mode { Val => 0 as u8, Ref => 1 as u8, Mut => 2 as u8 };
+        let ef_ty: TypeId = match cap_it.mode { Val => oloc_v.ty, Ref => intern(c, HirType::Ref { inner: oloc_v.ty }), Mut => intern(c, HirType::Mut { inner: oloc_v.ty }) };
+        c.cap_vars.push(CaptureVar { outer_lid: olid_v, name: cname_it, ty: oloc_v.ty, env_field_ty: ef_ty, mode: mode_u8, field_idx: ci_idx as u32 });
+      };
+    }
+    Scope::push_scope(mut_of(c.locals));
+    let lstart_l: u32 = c.hir.locals.len() as u32;
+    let env_plid: HirLocalId = if need_env {
+      let ep: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: "__env", ty: rawptr_l });
+      HirModule::set_param_local(mut_of(c.hir), lam_pstart, ep);
+      ep
+    } else { HirLocalId { idx: 0 } };
+    let p_off_l: u32 = if need_env { 1 } else { 0 };
+    for pi_l3 in 0..(fe.params.len as u64) {
+      let pidx_l3: u32 = lam_pstart + p_off_l + (pi_l3 as u32);
+      let hp_l3: HirParam = HirModule::param_at(ref_of(c.hir), pidx_l3);
+      let lid_l3: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: hp_l3.name, ty: hp_l3.ty });
+      HirModule::set_param_local(mut_of(c.hir), pidx_l3, lid_l3);
+      Scope::define_at(mut_of(c.locals), hp_l3.name, SymKind::Local { lid: lid_l3 }, sp, c.src_text.raw);
+    };
+    c.cur_ret = rtid_l;
+    c.cap_active = fe.has_captures;
+    c.cap_vbase = cap_vbase;
+    c.cap_env_tid = env_tid;
+    c.cap_env_sidx = env_sidx;
+    c.cap_env_param_lid = env_plid;
+    let ebase_cur: u64 = push_cur_effs(ast, c, fe.effects);
+    let saved_open_l: bool = c.open_effs;
+    c.open_effs = (fe.effects.len == 0);
+    let lbody_h: HirExprId = call_check_expr(ast, c, fe.body, Option(TypeId)::none());
+    c.open_effs = saved_open_l;
+    if fe.effects.len == 0 { absorb_inferred_effs(c, lam_fid.idx, ebase_cur) }
+    c.cur_effs.truncate(ebase_cur);
+    let lused_l: u32 = (c.hir.locals.len() as u32) - lstart_l;
+    let spent_l: Scope = Scope::swap(mut_of(c.locals), reloc(saved_loc_l));
+    Scope::deinit(mut_of(spent_l));
+    c.cur_ret = saved_ret_l;
+    c.cap_active = saved_cap_act;
+    c.cap_vbase = saved_cap_vbase;
+    c.cap_env_tid = saved_env_tid;
+    c.cap_env_sidx = saved_env_sidx;
+    c.cap_env_param_lid = saved_env_plid;
+    HirModule::set_fn_body(mut_of(c.hir), lam_fid, lbody_h, HirRange { start: lstart_l, len: lused_l });
+    if need_env == false {
+      c.cap_patch_exprs.truncate(cap_pbase);
+      c.cap_vars.truncate(cap_vbase);
+      return mk(c, HirExprKind::Fn { lam_fid }, lam_ty, sp);
+    }
+    return finalize_closure_env(c, lam_fid, lam_ty, rawptr_l, env_sidx, env_tid, cap_vbase, cap_pbase, sp);
+  };
 };
 
-
 let outer_local_of = func(sc: Ref(Scope), name: Slice(u8)) -> Option(HirLocalId) {
-  let Some(ent) = Scope::lookup(sc, name) else { return Option(HirLocalId)::none();
+  let Some(ent) = Scope::lookup(sc, name) else {
+    return Option(HirLocalId)::none();
   };
   return match ent.kind { Local(lid) => Option(HirLocalId)::some(lid), _ => Option(HirLocalId)::none() };
 };
@@ -60,6 +165,7 @@ let finalize_closure_env = func(
     HirModule::add_field(mut_of(c.hir), FieldInfo { name: cv_e.name, ty: cv_e.env_field_ty, offset: off_e });
     off_e = off_e + type_size(c, cv_e.env_field_ty);
   };
+
   let tot_e: u32 = align_up(off_e as u64, max_al_e as u64) as u32;
   HirModule::set_struct_layout(mut_of(c.hir), env_sidx, HirRange { start: fstart_e, len: ncaps as u32 }, if tot_e == 0 { 1 } else { tot_e }, max_al_e);
   for pei in cap_pbase..c.cap_patch_exprs.len() {
@@ -100,106 +206,3 @@ let finalize_closure_env = func(
   return mk(c, HirExprKind::Block { HirBlock { stmts: HirRange { start: st_start_c, len: 1 }, tail: Option(HirExprId)::some(cl_lit) } }, lam_ty, sp);
 };
 
-pub let check_lambda = func(ast: Ref(AstModule()), c: Mut(Ctx), fe: FuncExpr, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
-  let need_env: bool = fe.has_captures or match want { Some(wt) => closure_ty_index(c, wt).is_some(), None => false };
-  let pbase_l: u64 = c.tid_buf.len();
-  for pi_l in 0..(fe.params.len as u64) {
-    let pm_l: Param = ast.params.get((fe.params.start as u64) + pi_l);
-    c.tid_buf.push(resolve_type(ast, c, pm_l.ty, pm_l.span));
-  };
-  let rtid_l: TypeId = match fe.ret_ty { Some(re_l) => resolve_type(ast, c, re_l, sp), None => void_t() };
-  let ebase_l: u64 = c.fptr_eff_buf.len();
-  resolve_effect_list_into(ast, c, fe.effects, mut_of(c.fptr_eff_buf), 0, sp);
-  let elen_l: u32 = (c.fptr_eff_buf.len() - ebase_l) as u32;
-  let lam_ty: TypeId = if need_env { intern_closure_type(c, pbase_l, fe.params.len, rtid_l, ebase_l, elen_l) }
-  else { intern_fn_ptr(c, pbase_l, fe.params.len, rtid_l, ebase_l, elen_l) };
-  let rawptr_l: TypeId = intern(c, HirType::RawPtr);
-  let env_sidx: u32 = 0;
-  let env_tid: TypeId = void_t();
-  if need_env and fe.has_captures {
-    env_sidx = HirModule::add_struct(mut_of(c.hir), StructInfo { name: "__ClosureEnv", fields: HirRange { start: 0, len: 0 }, size: 0, align: 1, no_reloc: false });
-    env_tid = intern(c, HirType::Struct { idx: env_sidx });
-    c.struct_tys.push(env_tid);
-    c.struct_exprs.push(StructExprInfo { expr: ExprId { idx: 0 }, mod_idx: 0 as u32 });
-  }
-  let lam_pstart: u32 = c.hir.params.len() as u32;
-  if need_env { HirModule::add_param(mut_of(c.hir), HirParam { name: "__env", ty: rawptr_l, local: HirLocalId { idx: 0 }, noalias: false });
-  }
-  for pi_l2 in 0..(fe.params.len as u64) {
-    let pm_l2: Param = ast.params.get((fe.params.start as u64) + pi_l2);
-    HirModule::add_param(mut_of(c.hir), HirParam { name: Span::slice(pm_l2.name, c.src_text.raw), ty: c.tid_buf.get(pbase_l + (pi_l2 as u64)), local: HirLocalId { idx: 0 }, noalias: pm_l2.noalias });
-  };
-  let p_total: u32 = fe.params.len + (if need_env { 1 as u32 } else { 0 as u32 });
-  let lam_fid: HirFnId = HirModule::add_fn(mut_of(c.hir), HirFn {
-    name: "__lambda", is_pub: false, is_extern: false, is_gen_inst: false, link_name: "",
-    params: HirRange { start: lam_pstart, len: p_total }, locals: HirRange { start: 0, len: 0 },
-    ret_ty: rtid_l, body: HirExprId { idx: 0 }, span: sp,
-  });
-  c.fn_metas.push(FnMeta { decl_id: DeclId { idx: 0 }, mod_idx: c.cur_mod, inst_idx: -1, checked: true });
-  record_fn_effects(ast, c, fe.effects);
-  let saved_loc_l: Scope = Scope::swap(mut_of(c.locals), Scope::new());
-  let saved_ret_l: TypeId = c.cur_ret;
-  let saved_cap_act: bool = c.cap_active;
-  let saved_env_tid: TypeId = c.cap_env_tid;
-  let saved_env_sidx: u32 = c.cap_env_sidx;
-  let saved_env_plid: HirLocalId = c.cap_env_param_lid;
-  let saved_cap_vbase: u64 = c.cap_vbase;
-  let cap_vbase: u64 = c.cap_vars.len();
-  let cap_pbase: u64 = c.cap_patch_exprs.len();
-  if fe.has_captures {
-    for ci_idx in 0..(fe.captures.len as u64) {
-      let cap_it: CaptureItem = ast.captures.get((fe.captures.start as u64) + ci_idx);
-      let cname_it: Slice(u8) = src_slice(c, cap_it.name);
-      let Some(olid_v) = outer_local_of(ref_of(saved_loc_l), cname_it) else { return fail(SemaErrKind::UnknownIdent, cap_it.span);
-      };
-      let oloc_v: HirLocal = HirModule::local_at(ref_of(c.hir), olid_v);
-      let mode_u8: u8 = match cap_it.mode { Val => 0 as u8, Ref => 1 as u8, Mut => 2 as u8 };
-      let ef_ty: TypeId = match cap_it.mode { Val => oloc_v.ty, Ref => intern(c, HirType::Ref { inner: oloc_v.ty }), Mut => intern(c, HirType::Mut { inner: oloc_v.ty }) };
-      c.cap_vars.push(CaptureVar { outer_lid: olid_v, name: cname_it, ty: oloc_v.ty, env_field_ty: ef_ty, mode: mode_u8, field_idx: ci_idx as u32 });
-    };
-  }
-  Scope::push_scope(mut_of(c.locals));
-  let lstart_l: u32 = c.hir.locals.len() as u32;
-  let env_plid: HirLocalId = if need_env {
-    let ep: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: "__env", ty: rawptr_l });
-    HirModule::set_param_local(mut_of(c.hir), lam_pstart, ep);
-    ep
-  } else { HirLocalId { idx: 0 } };
-  let p_off_l: u32 = if need_env { 1 } else { 0 };
-  for pi_l3 in 0..(fe.params.len as u64) {
-    let pidx_l3: u32 = lam_pstart + p_off_l + (pi_l3 as u32);
-    let hp_l3: HirParam = HirModule::param_at(ref_of(c.hir), pidx_l3);
-    let lid_l3: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: hp_l3.name, ty: hp_l3.ty });
-    HirModule::set_param_local(mut_of(c.hir), pidx_l3, lid_l3);
-    Scope::define_at(mut_of(c.locals), hp_l3.name, SymKind::Local { lid: lid_l3 }, sp, c.src_text.raw);
-  };
-  c.cur_ret = rtid_l;
-  c.cap_active = fe.has_captures;
-  c.cap_vbase = cap_vbase;
-  c.cap_env_tid = env_tid;
-  c.cap_env_sidx = env_sidx;
-  c.cap_env_param_lid = env_plid;
-  let ebase_cur: u64 = push_cur_effs(ast, c, fe.effects);
-  let saved_open_l: bool = c.open_effs;
-  c.open_effs = (fe.effects.len == 0);
-  let lbody_h: HirExprId = call_check_expr(ast, c, fe.body, Option(TypeId)::none());
-  c.open_effs = saved_open_l;
-  if fe.effects.len == 0 { absorb_inferred_effs(c, lam_fid.idx, ebase_cur) }
-  c.cur_effs.truncate(ebase_cur);
-  let lused_l: u32 = (c.hir.locals.len() as u32) - lstart_l;
-  let spent_l: Scope = Scope::swap(mut_of(c.locals), reloc(saved_loc_l));
-  Scope::deinit(mut_of(spent_l));
-  c.cur_ret = saved_ret_l;
-  c.cap_active = saved_cap_act;
-  c.cap_vbase = saved_cap_vbase;
-  c.cap_env_tid = saved_env_tid;
-  c.cap_env_sidx = saved_env_sidx;
-  c.cap_env_param_lid = saved_env_plid;
-  HirModule::set_fn_body(mut_of(c.hir), lam_fid, lbody_h, HirRange { start: lstart_l, len: lused_l });
-  if need_env == false {
-    c.cap_patch_exprs.truncate(cap_pbase);
-    c.cap_vars.truncate(cap_vbase);
-    return mk(c, HirExprKind::Fn { lam_fid }, lam_ty, sp);
-  }
-  return finalize_closure_env(c, lam_fid, lam_ty, rawptr_l, env_sidx, env_tid, cap_vbase, cap_pbase, sp);
-};

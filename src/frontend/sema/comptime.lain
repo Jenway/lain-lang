@@ -1,7 +1,6 @@
 use import("std::mem")::{ OomErr };
 use import("std::option")::{ Option };
 use import("frontend::syntax::span")::{ Span };
-
 use import("frontend::sema::hir")::{ HirModule, HirExprId, TypeId, StructInfo, FieldInfo, SemaErr, SemaErrKind, SemaFail };
 use import("frontend::lower::emit")::{ lower_eval_expr, LowerFail };
 use import("kernel::ir::model")::{ IrModule };
@@ -15,19 +14,42 @@ use import("kernel::vm::sched")::{ Limits, Sched };
 use import("kernel::target")::{ Os, os_code };
 
 pub {
-  let CT_SCALAR: u8 = 0;
   let CT_TYPE: u8 = 1;
-  let CT_FIELD: u8 = 2;
-  let CT_SYNTAX: u8 = 3;
-  let CT_PAYLOAD_MASK: u64 = 1152921504606846975;
   let ct_pack = func(tag: u8, payload: u64) -> u64 { return ((tag as u64) << 60) | (payload & CT_PAYLOAD_MASK) };
-  let ct_tag = func(h: u64) -> u8 { return (h >> 60) as u8 };
-  let ct_payload = func(h: u64) -> u64 { return h & CT_PAYLOAD_MASK };
-  let ct_pack_field = func(sidx: u32, fidx: u32) -> u64 { return ct_pack(CT_FIELD, ((sidx as u64) << 28) | (fidx as u64)) };
-  let ct_field_struct = func(h: u64) -> u32 { return (ct_payload(h) >> 28) as u32 };
-  let ct_field_idx = func(h: u64) -> u32 { return (ct_payload(h) & 268435455) as u32 };
-  let cap_ctx = func(op: u64, hctx: u64) -> u64 { return (op << 60) | (hctx & CT_PAYLOAD_MASK) };
+
+  let eval_hir_u64 = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, target_os: Os, span: Span) !{ OomErr, SemaFail } -> u64 {
+    if let Some(cv) = try_eval_const_u64(hir, expr_id) { return cv; }
+    let cs: CSpace = CSpace::new();
+    register_type_caps(mut_of(cs), hir, target_os);
+    cs.freeze();
+    let v: u64 = eval_hir_with_caps(hir, expr_id, ret_ty, ref_of(cs), span);
+    cs.entries.drop();
+    return v;
+  };
+
+  let eval_hir_bool = func(hir: Ref(HirModule), expr_id: HirExprId, bool_ty: TypeId, target_os: Os, span: Span) !{ OomErr, SemaFail } -> bool
+  { return eval_hir_u64(hir, expr_id, bool_ty, target_os, span)! != 0 };
 };
+
+let CT_SCALAR: u8 = 0;
+
+let CT_FIELD: u8 = 2;
+
+let CT_SYNTAX: u8 = 3;
+
+let CT_PAYLOAD_MASK: u64 = 1152921504606846975;
+
+let ct_tag = func(h: u64) -> u8 { return (h >> 60) as u8 };
+
+let ct_payload = func(h: u64) -> u64 { return h & CT_PAYLOAD_MASK };
+
+let ct_pack_field = func(sidx: u32, fidx: u32) -> u64 { return ct_pack(CT_FIELD, ((sidx as u64) << 28) | (fidx as u64)) };
+
+let ct_field_struct = func(h: u64) -> u32 { return (ct_payload(h) >> 28) as u32 };
+
+let ct_field_idx = func(h: u64) -> u32 { return (ct_payload(h) & 268435455) as u32 };
+
+let cap_ctx = func(op: u64, hctx: u64) -> u64 { return (op << 60) | (hctx & CT_PAYLOAD_MASK) };
 
 let hir_type_kind = func(hir: Ref(HirModule), tid: TypeId) -> u64 {
   return match hir.type_at(tid) {
@@ -40,6 +62,7 @@ let cap_target_os = func(ctx_raw: u64, _vs: Mut(VSpace), _args: Slice(u64)) -> u
 
 let cap_type_op = func(hir: Ref(HirModule), op: u64, args: Slice(u64)) -> u64 {
   if ct_tag(args[0]) != CT_TYPE { return 0 };
+
   let tid: TypeId = TypeId { idx: ct_payload(args[0]) as u32 };
   if op == 0 { return hir.type_size(tid) as u64 };
   if op == 1 { return hir.type_align(tid) as u64 };
@@ -53,9 +76,11 @@ let cap_type_op = func(hir: Ref(HirModule), op: u64, args: Slice(u64)) -> u64 {
 
 let cap_field_op = func(hir: Ref(HirModule), op: u64, args: Slice(u64)) -> u64 {
   if ct_tag(args[0]) != CT_FIELD { return 0 };
+
   let si: StructInfo = hir.struct_at(ct_field_struct(args[0]));
   let fidx: u32 = ct_field_idx(args[0]);
   if fidx >= si.fields.len { return 0 };
+
   let fi: FieldInfo = hir.field_at(si.fields.start + fidx);
   if op == 5 { return fi.offset as u64 };
   if op == 6 { return ct_pack(CT_TYPE, fi.ty.idx as u64) };
@@ -70,7 +95,7 @@ let cap_dispatch = func(ctx: u64, _vs: Mut(VSpace), args: Slice(u64)) -> u64 {
   return cap_type_op(hir, op, args);
 };
 
-pub let register_type_caps = func(cs: Mut(CSpace), hir: Ref(HirModule), target_os: Os) !{ OomErr } {
+let register_type_caps = func(cs: Mut(CSpace), hir: Ref(HirModule), target_os: Os) !{ OomErr } {
   let hctx: u64 = ptr_of(deref(hir)) as u64;
   cs.register(CapEntry { name: "__cap_target_os", param_count: 0, has_ret: true, handler: cap_target_os, ctx: os_code(target_os) });
   cs.register(CapEntry { name: "__cap_type_size", param_count: 1, has_ret: true, handler: cap_dispatch, ctx: cap_ctx(0, hctx) });
@@ -86,6 +111,7 @@ pub let register_type_caps = func(cs: Mut(CSpace), hir: Ref(HirModule), target_o
 
 let run_sched_eval = func(ir: Ref(IrModule), entry_name: Slice(u8), cs: Ref(CSpace)) !{ OomErr, VmTrap } -> Option(u64) {
   let limits: Limits = Limits { fuel_slice: 100000, max_call_depth: 32, stack_cap: 16384, heap_cap: 65536 };
+
   let empty_args: Slice(u64) = make_slice(Slice(u64), null_ref(Ref(u64)), 0);
   return match Sched::apply_with_caps(ir, entry_name, empty_args, cs, limits) { Done(val) => Option(u64)::some(val), _ => Option(u64)::none(), };
 };
@@ -104,7 +130,7 @@ let run_lower_eval = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeI
   return res;
 };
 
-pub let eval_hir_with_caps = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, cs: Ref(CSpace), span: Span) !{ OomErr, SemaFail } -> u64 {
+let eval_hir_with_caps = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, cs: Ref(CSpace), span: Span) !{ OomErr, SemaFail } -> u64 {
   let res: Option(u64) = handle run_lower_eval(hir, expr_id, ret_ty, "__ct_eval", cs) with { return(v) => v, fail(_) => Option(u64)::none(), };
   return match res {
     Some(v) => v,
@@ -141,15 +167,3 @@ let try_eval_const_u64 = func(hir: Ref(HirModule), eid: HirExprId) -> Option(u64
   };
 };
 
-pub let eval_hir_u64 = func(hir: Ref(HirModule), expr_id: HirExprId, ret_ty: TypeId, target_os: Os, span: Span) !{ OomErr, SemaFail } -> u64 {
-  if let Some(cv) = try_eval_const_u64(hir, expr_id) { return cv; }
-  let cs: CSpace = CSpace::new();
-  register_type_caps(mut_of(cs), hir, target_os);
-  cs.freeze();
-  let v: u64 = eval_hir_with_caps(hir, expr_id, ret_ty, ref_of(cs), span);
-  cs.entries.drop();
-  return v;
-};
-
-pub let eval_hir_bool = func(hir: Ref(HirModule), expr_id: HirExprId, bool_ty: TypeId, target_os: Os, span: Span) !{ OomErr, SemaFail } -> bool
-{ return eval_hir_u64(hir, expr_id, bool_ty, target_os, span)! != 0 };

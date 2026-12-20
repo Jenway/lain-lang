@@ -4,10 +4,282 @@
 
 use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr, Allocator };
-
 use import("std::str")::{ String };
+
 let json = import("std::json");
 use import("frontend::sema::hir")::{ HirModule, HirFn, HirExprId, HirStmtId, HirExpr, HirStmt, HirLoop, StructInfo, EnumInfo, HirMatchArm, HirHandleArm, HirFieldInit };
+
+pub {
+  let emit_graph_jsonl = func(hir: Ref(HirModule), text: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+    let stats: Vec(FnStats) = Vec(FnStats)::new();
+    let calls: Vec(CallEdge) = Vec(CallEdge)::new();
+    let fields: Vec(FieldEdge) = Vec(FieldEdge)::new();
+    let types: Vec(TypeEdge) = Vec(TypeEdge)::new();
+    collect_graph(hir, text, mut_of(stats), mut_of(calls), mut_of(fields), mut_of(types));
+
+    // Struct defs
+    for si in 0..hir.structs.len() {
+      let sr: Ref(StructInfo) = hir.structs.get_ref(si);
+      let row: DefRow = DefRow {
+        table: "defs", kind: "struct", id: si, name: sr.name,
+        line: 0, is_pub: false, is_extern: false, is_gen_inst: false,
+        params: 0, locals: 0, expr_nodes: 0, branches: 0,
+        size: sr.size as u64, field_count: sr.fields.len as u64, variant_count: 0
+      };
+      emit_json_row(ref_of(row), out);
+    };
+
+    // Enum defs
+    for ei in 0..hir.enums.len() {
+      let er: Ref(EnumInfo) = hir.enums.get_ref(ei);
+      let row: DefRow = DefRow {
+        table: "defs", kind: "enum", id: ei, name: er.name,
+        line: 0, is_pub: false, is_extern: false, is_gen_inst: false,
+        params: 0, locals: 0, expr_nodes: 0, branches: 0,
+        size: er.size as u64, field_count: 0, variant_count: er.variants.len as u64
+      };
+      emit_json_row(ref_of(row), out);
+    };
+
+    // Function defs
+    for fi in 0..hir.fns.len() {
+      let hf: Ref(HirFn) = hir.fns.get_ref(fi);
+      let st: FnStats = stats.get(fi);
+      let ln: u32 = offset_to_line(text, hf.span.start);
+      let row: DefRow = DefRow {
+        table: "defs", kind: "fn", id: fi, name: hf.name,
+        line: ln as u64, is_pub: hf.is_pub, is_extern: hf.is_extern, is_gen_inst: hf.is_gen_inst,
+        params: hf.params.len as u64, locals: hf.locals.len as u64,
+        expr_nodes: st.expr_nodes as u64, branches: st.branches as u64,
+        size: 0, field_count: 0, variant_count: 0
+      };
+      emit_json_row(ref_of(row), out);
+    };
+
+    // Call edges
+    for ci in 0..calls.len() {
+      let ce: CallEdge = calls.get(ci);
+      let row: CallRow = CallRow {
+        table: "calls", caller: ce.caller as u64, callee: ce.callee as u64, line: ce.line as u64
+      };
+      emit_json_row(ref_of(row), out);
+    };
+
+    // Field access edges
+    for xi in 0..fields.len() {
+      let fe: FieldEdge = fields.get(xi);
+      let sname: Slice(u8) = if (fe.struct_idx as u64) < hir.structs.len() { hir.structs.get_ref(fe.struct_idx as u64).name } else { "" };
+      let fname: Slice(u8) = "";
+      if (fe.field_idx as u64) < hir.fields.len() {
+        fname = hir.fields.get_ref(fe.field_idx as u64).name;
+      }
+      let row: FieldAccessRow = FieldAccessRow {
+        table: "field_access", fn_id: fe.fn_idx as u64, struct_idx: fe.struct_idx as u64,
+        struct_name: sname, field_name: fname, mode: if fe.is_write { "write" } else { "read" }
+      };
+      emit_json_row(ref_of(row), out);
+    };
+
+    // Type ref edges
+    for ti in 0..types.len() {
+      let te: TypeEdge = types.get(ti);
+      let row: TypeRefRow = TypeRefRow {
+        table: "type_refs", fn_id: te.fn_idx as u64, target_idx: te.target_idx as u64,
+        kind: if te.is_enum { "enum" } else { "struct" }
+      };
+      emit_json_row(ref_of(row), out);
+    };
+
+    // Graph quality audit: dead_root, unreachable, relay_wrapper
+    let nfn: u64 = hir.fns.len();
+    let in_deg: Vec(u32) = Vec(u32)::new();
+    let out_deg: Vec(u32) = Vec(u32)::new();
+    let last_callee: Vec(u32) = Vec(u32)::new();
+    let reachable: Vec(bool) = Vec(bool)::new();
+    let queue: Vec(u32) = Vec(u32)::new();
+    for fi in 0..nfn {
+      in_deg.push(0 as u32);
+      out_deg.push(0 as u32);
+      last_callee.push(0 as u32);
+      reachable.push(false);
+      let hf: Ref(HirFn) = hir.fns.get_ref(fi);
+      let is_entry: bool = (hf.name.len == 4) and (hf.name[0] == 'm') and (hf.name[1] == 'a') and (hf.name[2] == 'i') and (hf.name[3] == 'n');
+      if is_entry {
+        reachable.set(fi, true);
+        queue.push(fi as u32);
+      }
+    };
+    for ci in 0..calls.len() {
+      let ce: CallEdge = calls.get(ci);
+      let u: u64 = ce.caller as u64;
+      let v: u64 = ce.callee as u64;
+      if (u < nfn) and (v < nfn) {
+        out_deg.set(u, out_deg.get(u) + (1 as u32));
+        in_deg.set(v, in_deg.get(v) + (1 as u32));
+        last_callee.set(u, ce.callee);
+      }
+    };
+    let qhead: u64 = 0;
+    while qhead < queue.len() {
+      let cur: u32 = queue.get(qhead);
+      qhead = qhead + 1;
+      for ci in 0..calls.len() {
+        let ce: CallEdge = calls.get(ci);
+        if ce.caller == cur {
+          let v: u64 = ce.callee as u64;
+          if (v < nfn) and (reachable.get(v) == false) {
+            reachable.set(v, true);
+            queue.push(ce.callee);
+          }
+        }
+      };
+    };
+    for fi in 0..nfn {
+      let hf: Ref(HirFn) = hir.fns.get_ref(fi);
+      if hf.is_extern == false {
+        let st: FnStats = stats.get(fi);
+        let idg: u64 = in_deg.get(fi) as u64;
+        let odg: u64 = out_deg.get(fi) as u64;
+        let is_main: bool = (hf.name.len == 4) and (hf.name[0] == 'm') and (hf.name[1] == 'a') and (hf.name[2] == 'i') and (hf.name[3] == 'n');
+        let ln: u64 = offset_to_line(text, hf.span.start) as u64;
+        let tgt: Slice(u8) = if odg == 1 { hir.fns.get_ref(last_callee.get(fi) as u64).name } else { "" };
+        if (is_main == false) and (hf.is_gen_inst == false) and (idg == 0) {
+          let row: AuditRow = AuditRow {
+            table: "audit", rule: "dead_root", fn_id: fi, name: hf.name, line: ln,
+            is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
+          };
+          emit_json_row(ref_of(row), out);
+        } else if (is_main == false) and (reachable.get(fi) == false) {
+          let row: AuditRow = AuditRow {
+            table: "audit", rule: "unreachable", fn_id: fi, name: hf.name, line: ln,
+            is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
+          };
+          emit_json_row(ref_of(row), out);
+        }
+        if (is_main == false) and (odg == 1) and ((st.expr_nodes as u64) <= 16) {
+          let row: AuditRow = AuditRow {
+            table: "audit", rule: "relay_wrapper", fn_id: fi, name: hf.name, line: ln,
+            is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
+          };
+          emit_json_row(ref_of(row), out);
+        }
+      }
+    };
+    in_deg.drop();
+    out_deg.drop();
+    last_callee.drop();
+    reachable.drop();
+    queue.drop();
+
+    stats.drop();
+    calls.drop();
+    fields.drop();
+    types.drop();
+  };
+
+  let emit_graph_sql = func(hir: Ref(HirModule), text: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+    let stats: Vec(FnStats) = Vec(FnStats)::new();
+    let calls: Vec(CallEdge) = Vec(CallEdge)::new();
+    let fields: Vec(FieldEdge) = Vec(FieldEdge)::new();
+    let types: Vec(TypeEdge) = Vec(TypeEdge)::new();
+    collect_graph(hir, text, mut_of(stats), mut_of(calls), mut_of(fields), mut_of(types));
+
+    out.extend_slice("BEGIN TRANSACTION;\n");
+    out.extend_slice("CREATE TABLE IF NOT EXISTS defs (kind TEXT, id INT, name TEXT, line INT, is_pub INT, is_extern INT, is_gen_inst INT, params INT, locals INT, expr_nodes INT, branches INT);\n");
+    out.extend_slice("CREATE TABLE IF NOT EXISTS calls (caller INT, callee INT, line INT);\n");
+    out.extend_slice("CREATE TABLE IF NOT EXISTS field_access (fn_id INT, struct_idx INT, struct_name TEXT, field_name TEXT, mode TEXT);\n");
+    out.extend_slice("CREATE TABLE IF NOT EXISTS type_refs (fn_id INT, target_idx INT, kind TEXT);\n");
+
+    for si in 0..hir.structs.len() {
+      let sr: Ref(StructInfo) = hir.structs.get_ref(si);
+      out.extend_slice("INSERT INTO defs VALUES ('struct',");
+      push_u64(out, si);
+      out.push(',');
+      push_sql_str(out, sr.name);
+      out.extend_slice(",0,0,0,0,");
+      push_u64(out, sr.fields.len as u64);
+      out.extend_slice(",0,");
+      push_u64(out, sr.size as u64);
+      out.extend_slice(",0);\n");
+    };
+
+    for fi in 0..hir.fns.len() {
+      let hf: Ref(HirFn) = hir.fns.get_ref(fi);
+      let st: FnStats = stats.get(fi);
+      let ln: u32 = offset_to_line(text, hf.span.start);
+      out.extend_slice("INSERT INTO defs VALUES ('fn',");
+      push_u64(out, fi);
+      out.push(',');
+      push_sql_str(out, hf.name);
+      out.push(',');
+      push_u64(out, ln as u64);
+      out.push(',');
+      out.push(if hf.is_pub { '1' } else { '0' });
+      out.push(',');
+      out.push(if hf.is_extern { '1' } else { '0' });
+      out.push(',');
+      out.push(if hf.is_gen_inst { '1' } else { '0' });
+      out.push(',');
+      push_u64(out, hf.params.len as u64);
+      out.push(',');
+      push_u64(out, hf.locals.len as u64);
+      out.push(',');
+      push_u64(out, st.expr_nodes as u64);
+      out.push(',');
+      push_u64(out, st.branches as u64);
+      out.extend_slice(");\n");
+    };
+
+    for ci in 0..calls.len() {
+      let ce: CallEdge = calls.get(ci);
+      out.extend_slice("INSERT INTO calls VALUES (");
+      push_u64(out, ce.caller as u64);
+      out.push(',');
+      push_u64(out, ce.callee as u64);
+      out.push(',');
+      push_u64(out, ce.line as u64);
+      out.extend_slice(");\n");
+    };
+
+    for xi in 0..fields.len() {
+      let fe: FieldEdge = fields.get(xi);
+      let sname: Slice(u8) = if (fe.struct_idx as u64) < hir.structs.len() { hir.structs.get_ref(fe.struct_idx as u64).name } else { "" };
+      let fname: Slice(u8) = "";
+      if (fe.field_idx as u64) < hir.fields.len() {
+        fname = hir.fields.get_ref(fe.field_idx as u64).name;
+      }
+      out.extend_slice("INSERT INTO field_access VALUES (");
+      push_u64(out, fe.fn_idx as u64);
+      out.push(',');
+      push_u64(out, fe.struct_idx as u64);
+      out.push(',');
+      push_sql_str(out, sname);
+      out.push(',');
+      push_sql_str(out, fname);
+      out.push(',');
+      out.extend_slice(if fe.is_write { "'write'" } else { "'read'" });
+      out.extend_slice(");\n");
+    };
+
+    for ti in 0..types.len() {
+      let te: TypeEdge = types.get(ti);
+      out.extend_slice("INSERT INTO type_refs VALUES (");
+      push_u64(out, te.fn_idx as u64);
+      out.push(',');
+      push_u64(out, te.target_idx as u64);
+      out.push(',');
+      out.extend_slice(if te.is_enum { "'enum'" } else { "'struct'" });
+      out.extend_slice(");\n");
+    };
+
+    out.extend_slice("COMMIT;\n");
+
+    stats.drop();
+    calls.drop();
+    fields.drop();
+    types.drop();
+  };
+};
 
 let DefRow = struct {
   table: Slice(u8),
@@ -159,6 +431,7 @@ let record_call = func(wc: Mut(WalkCtx), callee: u32, pos: u32) !{ OomErr } {
       return;
     }
   };
+
   let ln: u32 = offset_to_line(wc.text, pos);
   wc.calls.push(CallEdge { caller: wc.fn_idx, callee: callee, line: ln });
 };
@@ -386,272 +659,3 @@ let collect_graph = func(
   };
 };
 
-pub let emit_graph_jsonl = func(hir: Ref(HirModule), text: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
-  let stats: Vec(FnStats) = Vec(FnStats)::new();
-  let calls: Vec(CallEdge) = Vec(CallEdge)::new();
-  let fields: Vec(FieldEdge) = Vec(FieldEdge)::new();
-  let types: Vec(TypeEdge) = Vec(TypeEdge)::new();
-  collect_graph(hir, text, mut_of(stats), mut_of(calls), mut_of(fields), mut_of(types));
-
-  // Struct defs
-  for si in 0..hir.structs.len() {
-    let sr: Ref(StructInfo) = hir.structs.get_ref(si);
-    let row: DefRow = DefRow {
-      table: "defs", kind: "struct", id: si, name: sr.name,
-      line: 0, is_pub: false, is_extern: false, is_gen_inst: false,
-      params: 0, locals: 0, expr_nodes: 0, branches: 0,
-      size: sr.size as u64, field_count: sr.fields.len as u64, variant_count: 0
-    };
-    emit_json_row(ref_of(row), out);
-  };
-
-  // Enum defs
-  for ei in 0..hir.enums.len() {
-    let er: Ref(EnumInfo) = hir.enums.get_ref(ei);
-    let row: DefRow = DefRow {
-      table: "defs", kind: "enum", id: ei, name: er.name,
-      line: 0, is_pub: false, is_extern: false, is_gen_inst: false,
-      params: 0, locals: 0, expr_nodes: 0, branches: 0,
-      size: er.size as u64, field_count: 0, variant_count: er.variants.len as u64
-    };
-    emit_json_row(ref_of(row), out);
-  };
-
-  // Function defs
-  for fi in 0..hir.fns.len() {
-    let hf: Ref(HirFn) = hir.fns.get_ref(fi);
-    let st: FnStats = stats.get(fi);
-    let ln: u32 = offset_to_line(text, hf.span.start);
-    let row: DefRow = DefRow {
-      table: "defs", kind: "fn", id: fi, name: hf.name,
-      line: ln as u64, is_pub: hf.is_pub, is_extern: hf.is_extern, is_gen_inst: hf.is_gen_inst,
-      params: hf.params.len as u64, locals: hf.locals.len as u64,
-      expr_nodes: st.expr_nodes as u64, branches: st.branches as u64,
-      size: 0, field_count: 0, variant_count: 0
-    };
-    emit_json_row(ref_of(row), out);
-  };
-
-  // Call edges
-  for ci in 0..calls.len() {
-    let ce: CallEdge = calls.get(ci);
-    let row: CallRow = CallRow {
-      table: "calls", caller: ce.caller as u64, callee: ce.callee as u64, line: ce.line as u64
-    };
-    emit_json_row(ref_of(row), out);
-  };
-
-  // Field access edges
-  for xi in 0..fields.len() {
-    let fe: FieldEdge = fields.get(xi);
-    let sname: Slice(u8) = if (fe.struct_idx as u64) < hir.structs.len() { hir.structs.get_ref(fe.struct_idx as u64).name } else { "" };
-    let fname: Slice(u8) = "";
-    if (fe.field_idx as u64) < hir.fields.len() {
-      fname = hir.fields.get_ref(fe.field_idx as u64).name;
-    }
-    let row: FieldAccessRow = FieldAccessRow {
-      table: "field_access", fn_id: fe.fn_idx as u64, struct_idx: fe.struct_idx as u64,
-      struct_name: sname, field_name: fname, mode: if fe.is_write { "write" } else { "read" }
-    };
-    emit_json_row(ref_of(row), out);
-  };
-
-  // Type ref edges
-  for ti in 0..types.len() {
-    let te: TypeEdge = types.get(ti);
-    let row: TypeRefRow = TypeRefRow {
-      table: "type_refs", fn_id: te.fn_idx as u64, target_idx: te.target_idx as u64,
-      kind: if te.is_enum { "enum" } else { "struct" }
-    };
-    emit_json_row(ref_of(row), out);
-  };
-
-  // Graph quality audit: dead_root, unreachable, relay_wrapper
-  let nfn: u64 = hir.fns.len();
-  let in_deg: Vec(u32) = Vec(u32)::new();
-  let out_deg: Vec(u32) = Vec(u32)::new();
-  let last_callee: Vec(u32) = Vec(u32)::new();
-  let reachable: Vec(bool) = Vec(bool)::new();
-  let queue: Vec(u32) = Vec(u32)::new();
-  for fi in 0..nfn {
-    in_deg.push(0 as u32);
-    out_deg.push(0 as u32);
-    last_callee.push(0 as u32);
-    reachable.push(false);
-    let hf: Ref(HirFn) = hir.fns.get_ref(fi);
-    let is_entry: bool = (hf.name.len == 4) and (hf.name[0] == 'm') and (hf.name[1] == 'a') and (hf.name[2] == 'i') and (hf.name[3] == 'n');
-    if is_entry {
-      reachable.set(fi, true);
-      queue.push(fi as u32);
-    }
-  };
-  for ci in 0..calls.len() {
-    let ce: CallEdge = calls.get(ci);
-    let u: u64 = ce.caller as u64;
-    let v: u64 = ce.callee as u64;
-    if (u < nfn) and (v < nfn) {
-      out_deg.set(u, out_deg.get(u) + (1 as u32));
-      in_deg.set(v, in_deg.get(v) + (1 as u32));
-      last_callee.set(u, ce.callee);
-    }
-  };
-  let qhead: u64 = 0;
-  while qhead < queue.len() {
-    let cur: u32 = queue.get(qhead);
-    qhead = qhead + 1;
-    for ci in 0..calls.len() {
-      let ce: CallEdge = calls.get(ci);
-      if ce.caller == cur {
-        let v: u64 = ce.callee as u64;
-        if (v < nfn) and (reachable.get(v) == false) {
-          reachable.set(v, true);
-          queue.push(ce.callee);
-        }
-      }
-    };
-  };
-  for fi in 0..nfn {
-    let hf: Ref(HirFn) = hir.fns.get_ref(fi);
-    if hf.is_extern == false {
-      let st: FnStats = stats.get(fi);
-      let idg: u64 = in_deg.get(fi) as u64;
-      let odg: u64 = out_deg.get(fi) as u64;
-      let is_main: bool = (hf.name.len == 4) and (hf.name[0] == 'm') and (hf.name[1] == 'a') and (hf.name[2] == 'i') and (hf.name[3] == 'n');
-      let ln: u64 = offset_to_line(text, hf.span.start) as u64;
-      let tgt: Slice(u8) = if odg == 1 { hir.fns.get_ref(last_callee.get(fi) as u64).name } else { "" };
-      if (is_main == false) and (hf.is_gen_inst == false) and (idg == 0) {
-        let row: AuditRow = AuditRow {
-          table: "audit", rule: "dead_root", fn_id: fi, name: hf.name, line: ln,
-          is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
-        };
-        emit_json_row(ref_of(row), out);
-      } else if (is_main == false) and (reachable.get(fi) == false) {
-        let row: AuditRow = AuditRow {
-          table: "audit", rule: "unreachable", fn_id: fi, name: hf.name, line: ln,
-          is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
-        };
-        emit_json_row(ref_of(row), out);
-      }
-      if (is_main == false) and (odg == 1) and ((st.expr_nodes as u64) <= 16) {
-        let row: AuditRow = AuditRow {
-          table: "audit", rule: "relay_wrapper", fn_id: fi, name: hf.name, line: ln,
-          is_pub: hf.is_pub, in_deg: idg, out_deg: odg, expr_nodes: st.expr_nodes as u64, target_name: tgt
-        };
-        emit_json_row(ref_of(row), out);
-      }
-    }
-  };
-  in_deg.drop();
-  out_deg.drop();
-  last_callee.drop();
-  reachable.drop();
-  queue.drop();
-
-  stats.drop();
-  calls.drop();
-  fields.drop();
-  types.drop();
-};
-
-pub let emit_graph_sql = func(hir: Ref(HirModule), text: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
-  let stats: Vec(FnStats) = Vec(FnStats)::new();
-  let calls: Vec(CallEdge) = Vec(CallEdge)::new();
-  let fields: Vec(FieldEdge) = Vec(FieldEdge)::new();
-  let types: Vec(TypeEdge) = Vec(TypeEdge)::new();
-  collect_graph(hir, text, mut_of(stats), mut_of(calls), mut_of(fields), mut_of(types));
-
-  out.extend_slice("BEGIN TRANSACTION;\n");
-  out.extend_slice("CREATE TABLE IF NOT EXISTS defs (kind TEXT, id INT, name TEXT, line INT, is_pub INT, is_extern INT, is_gen_inst INT, params INT, locals INT, expr_nodes INT, branches INT);\n");
-  out.extend_slice("CREATE TABLE IF NOT EXISTS calls (caller INT, callee INT, line INT);\n");
-  out.extend_slice("CREATE TABLE IF NOT EXISTS field_access (fn_id INT, struct_idx INT, struct_name TEXT, field_name TEXT, mode TEXT);\n");
-  out.extend_slice("CREATE TABLE IF NOT EXISTS type_refs (fn_id INT, target_idx INT, kind TEXT);\n");
-
-  for si in 0..hir.structs.len() {
-    let sr: Ref(StructInfo) = hir.structs.get_ref(si);
-    out.extend_slice("INSERT INTO defs VALUES ('struct',");
-    push_u64(out, si);
-    out.push(',');
-    push_sql_str(out, sr.name);
-    out.extend_slice(",0,0,0,0,");
-    push_u64(out, sr.fields.len as u64);
-    out.extend_slice(",0,");
-    push_u64(out, sr.size as u64);
-    out.extend_slice(",0);\n");
-  };
-
-  for fi in 0..hir.fns.len() {
-    let hf: Ref(HirFn) = hir.fns.get_ref(fi);
-    let st: FnStats = stats.get(fi);
-    let ln: u32 = offset_to_line(text, hf.span.start);
-    out.extend_slice("INSERT INTO defs VALUES ('fn',");
-    push_u64(out, fi);
-    out.push(',');
-    push_sql_str(out, hf.name);
-    out.push(',');
-    push_u64(out, ln as u64);
-    out.push(',');
-    out.push(if hf.is_pub { '1' } else { '0' });
-    out.push(',');
-    out.push(if hf.is_extern { '1' } else { '0' });
-    out.push(',');
-    out.push(if hf.is_gen_inst { '1' } else { '0' });
-    out.push(',');
-    push_u64(out, hf.params.len as u64);
-    out.push(',');
-    push_u64(out, hf.locals.len as u64);
-    out.push(',');
-    push_u64(out, st.expr_nodes as u64);
-    out.push(',');
-    push_u64(out, st.branches as u64);
-    out.extend_slice(");\n");
-  };
-
-  for ci in 0..calls.len() {
-    let ce: CallEdge = calls.get(ci);
-    out.extend_slice("INSERT INTO calls VALUES (");
-    push_u64(out, ce.caller as u64);
-    out.push(',');
-    push_u64(out, ce.callee as u64);
-    out.push(',');
-    push_u64(out, ce.line as u64);
-    out.extend_slice(");\n");
-  };
-
-  for xi in 0..fields.len() {
-    let fe: FieldEdge = fields.get(xi);
-    let sname: Slice(u8) = if (fe.struct_idx as u64) < hir.structs.len() { hir.structs.get_ref(fe.struct_idx as u64).name } else { "" };
-    let fname: Slice(u8) = "";
-    if (fe.field_idx as u64) < hir.fields.len() {
-      fname = hir.fields.get_ref(fe.field_idx as u64).name;
-    }
-    out.extend_slice("INSERT INTO field_access VALUES (");
-    push_u64(out, fe.fn_idx as u64);
-    out.push(',');
-    push_u64(out, fe.struct_idx as u64);
-    out.push(',');
-    push_sql_str(out, sname);
-    out.push(',');
-    push_sql_str(out, fname);
-    out.push(',');
-    out.extend_slice(if fe.is_write { "'write'" } else { "'read'" });
-    out.extend_slice(");\n");
-  };
-
-  for ti in 0..types.len() {
-    let te: TypeEdge = types.get(ti);
-    out.extend_slice("INSERT INTO type_refs VALUES (");
-    push_u64(out, te.fn_idx as u64);
-    out.push(',');
-    push_u64(out, te.target_idx as u64);
-    out.push(',');
-    out.extend_slice(if te.is_enum { "'enum'" } else { "'struct'" });
-    out.extend_slice(");\n");
-  };
-
-  out.extend_slice("COMMIT;\n");
-
-  stats.drop();
-  calls.drop();
-  fields.drop();
-  types.drop();
-};

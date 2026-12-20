@@ -8,78 +8,78 @@ use import("std::hash")::{ Hash64, fnv1a_mix, hash64_mix_u64, hash64_mix_len_byt
 use import("frontend::ast::model")::{ AstModule, IdRange, FieldInit, expr_span_at };
 use import("frontend::sema::hir")::{ TypeId, HirExprId, HirStmtId };
 use import("frontend::sema::resolve")::{ HashIndex };
-
-pub let CAP_COPY: u8 = 1;
-pub let CAP_ZERO: u8 = 2;
-pub let CAP_RELOC: u8 = 4;
-pub let CAP_LINEAR: u8 = 8;
-pub let ArgVec = Vec(HirExprId);
-pub let StmtVec = Vec(HirStmtId);
-pub let TypeIdVec = Vec(TypeId);
-
 use import("frontend::sema::ctx")::{ Ctx, TypeIdVec, GenericInst, InstKind, BufRange, src_slice };
 
-pub let hash_inst_key = func(gidx: u32, buf: Ref(TypeIdVec), args: BufRange) -> Hash64 {
-  let h: u64 = ((gidx as u64) + 1) * 0x9e3779b97f4a7c15;
-  h = fnv1a_mix(h, args.len);
-  for i in 0..args.len {
-    h = fnv1a_mix(h, buf.get(args.start + i).idx as u64);
+pub {
+  let CAP_COPY: u8 = 1;
+  let CAP_ZERO: u8 = 2;
+  let CAP_RELOC: u8 = 4;
+  let CAP_LINEAR: u8 = 8;
+  let ArgVec = Vec(HirExprId);
+  let StmtVec = Vec(HirStmtId);
+  let TypeIdVec = Vec(TypeId);
+  let hash_inst_key = func(gidx: u32, buf: Ref(TypeIdVec), args: BufRange) -> Hash64 {
+    let h: u64 = ((gidx as u64) + 1) * 0x9e3779b97f4a7c15;
+    h = fnv1a_mix(h, args.len);
+    for i in 0..args.len {
+      h = fnv1a_mix(h, buf.get(args.start + i).idx as u64);
+    };
+    return Hash64 { raw: h };
   };
-  return Hash64 { raw: h };
+
+  let hash_inst_request = func(
+    ast: Ref(AstModule()),
+    c: Ref(Ctx),
+    gidx: u32,
+    args: BufRange,
+    witnesses: IdRange,
+  ) -> Hash64 {
+    let h: Hash64 = hash_inst_key(gidx, ref_of(c.tid_buf), args);
+    let wlen: u64 = witnesses.len as u64;
+    h = hash64_mix_u64(h, wlen + 1);
+    for wi in 0..wlen {
+      let wfi: FieldInit = ast.inits.get((witnesses.start as u64) + wi);
+      h = hash64_mix_len_bytes(h, src_slice(c, wfi.name));
+      h = hash64_mix_len_bytes(h, src_slice(c, expr_span_at(ast, wfi.val)));
+    };
+    return h;
+  };
+
+  let find_inst = func(c: Mut(Ctx), kind: InstKind, gidx: u32, args: BufRange, h: Hash64) -> Option(u32) {
+    let nl: u64 = c.inst_index.buckets.len();
+    let cur: u32 = if nl == 0 { 0 } else { c.inst_index.buckets.get(h.raw & (nl - 1)) };
+    while cur > 0 {
+      let ci: u64 = (cur - 1) as u64;
+      let x: GenericInst = c.insts.get(ci);
+      if (c.inst_index.hashes.get(ci) == h.raw) and (x.kind == kind) and (x.gidx == gidx) and match_inst_args(c, x.args_start, x.args_len, args) {
+        return Option(u32)::some(x.result_id);
+      }
+      cur = c.inst_index.next.get(ci);
+    };
+    return Option(u32)::none();
+  };
+
+  let record_inst = func(c: Mut(Ctx), kind: InstKind, gidx: u32, args: BufRange, h: Hash64, result_id: u32, index_it: bool) !{ OomErr } {
+    let astart: u32 = c.generic_type_args.len() as u32;
+    for ri in 0..args.len {
+      c.generic_type_args.push(c.tid_buf.get(args.start + ri));
+    };
+    c.insts.push(GenericInst { kind: kind, gidx: gidx, args_start: astart, args_len: args.len as u32, result_id: result_id });
+    if index_it {
+      HashIndex::push_cap(mut_of(c.inst_index), h.raw, 32);
+    } else {
+      c.inst_index.hashes.push(0);
+      c.inst_index.next.push(0);
+    }
+  };
 };
 
-pub let hash_inst_request = func(
-  ast: Ref(AstModule()),
-  c: Ref(Ctx),
-  gidx: u32,
-  args: BufRange,
-  witnesses: IdRange,
-) -> Hash64 {
-  let h: Hash64 = hash_inst_key(gidx, ref_of(c.tid_buf), args);
-  let wlen: u64 = witnesses.len as u64;
-  h = hash64_mix_u64(h, wlen + 1);
-  for wi in 0..wlen {
-    let wfi: FieldInit = ast.inits.get((witnesses.start as u64) + wi);
-    h = hash64_mix_len_bytes(h, src_slice(c, wfi.name));
-    h = hash64_mix_len_bytes(h, src_slice(c, expr_span_at(ast, wfi.val)));
-  };
-  return h;
-};
-
-pub let match_inst_args = func(c: Mut(Ctx), args_start: u32, args_len: u32, args: BufRange) -> bool {
+let match_inst_args = func(c: Mut(Ctx), args_start: u32, args_len: u32, args: BufRange) -> bool {
   for cj in (0 as u64)..args.len {
     if c.generic_type_args.get((args_start as u64) + cj).idx != c.tid_buf.get(args.start + cj).idx {
       return false;
     }
   };
   return (args_len as u64) == args.len;
-};
-
-pub let find_inst = func(c: Mut(Ctx), kind: InstKind, gidx: u32, args: BufRange, h: Hash64) -> Option(u32) {
-  let nl: u64 = c.inst_index.buckets.len();
-  let cur: u32 = if nl == 0 { 0 } else { c.inst_index.buckets.get(h.raw & (nl - 1)) };
-  while cur > 0 {
-    let ci: u64 = (cur - 1) as u64;
-    let x: GenericInst = c.insts.get(ci);
-    if (c.inst_index.hashes.get(ci) == h.raw) and (x.kind == kind) and (x.gidx == gidx) and match_inst_args(c, x.args_start, x.args_len, args) {
-      return Option(u32)::some(x.result_id);
-    }
-    cur = c.inst_index.next.get(ci);
-  };
-  return Option(u32)::none();
-};
-
-pub let record_inst = func(c: Mut(Ctx), kind: InstKind, gidx: u32, args: BufRange, h: Hash64, result_id: u32, index_it: bool) !{ OomErr } {
-  let astart: u32 = c.generic_type_args.len() as u32;
-  for ri in 0..args.len {
-    c.generic_type_args.push(c.tid_buf.get(args.start + ri));
-  };
-  c.insts.push(GenericInst { kind: kind, gidx: gidx, args_start: astart, args_len: args.len as u32, result_id: result_id });
-  if index_it {
-    HashIndex::push_cap(mut_of(c.inst_index), h.raw, 32);
-  } else {
-    c.inst_index.hashes.push(0);
-    c.inst_index.next.push(0);
-  }
 };
 

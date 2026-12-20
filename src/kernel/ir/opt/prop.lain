@@ -3,6 +3,266 @@ use import("std::mem")::{ OomErr };
 use import("kernel::ir::model")::{ Ty, Op, Inst, Proc, MemAxiom, DerefBound, RangeBound, AlignBound, op_uses_a, op_uses_b, mask_bits, sign_extend, relink_cf };
 use import("kernel::ir::opt::scratch")::{ OptScratch, scratch_new, scratch_deinit, replace_insts_from };
 
+pub {
+  let propagate_proc_with_scratch = func(p: Mut(Proc), sc: Mut(OptScratch)) !{ OomErr } -> u64 {
+    let vc: u64 = p.val_count;
+    let n: u64 = p.insts.len();
+    if (n < 2) or (vc == 0) { return 0; }
+    let def_pc: Mut(Vec(i64)) = mut_of(sc.i0);
+    def_pc.reset_filled(vc + 1, -1 as i64);
+    let def_cnt: Mut(Vec(u64)) = mut_of(sc.u0);
+    def_cnt.reset_filled(vc + 1, 0);
+    let is_const: Mut(Vec(bool)) = mut_of(sc.b0);
+    is_const.reset_filled(vc + 1, false);
+    let const_val: Mut(Vec(u64)) = mut_of(sc.u1);
+    const_val.reset_filled(vc + 1, 0);
+    let copy_of: Mut(Vec(u64)) = mut_of(sc.u2);
+    copy_of.reset_filled(vc + 1, 0);
+
+    let pi: u64 = 1;
+    while (pi <= p.params.len()) and (pi <= vc) {
+      def_cnt.set(pi, 1);
+      pi = pi + 1;
+    };
+
+    let pc: u64 = 0;
+    while pc < n {
+      let dins: Ref(Inst) = p.insts.get_ref(pc);
+      if (dins.dst > 0) and (dins.dst <= vc) {
+        def_cnt.set(dins.dst, def_cnt.get(dins.dst) + 1);
+      }
+      pc = pc + 1;
+    };
+
+    let changed: u64 = 0;
+    pc = 0;
+    while pc < n {
+      changed = changed + rewrite_op_uses(p, pc, copy_of);
+      let ins: Mut(Inst) = p.insts.get_mut(pc);
+      let op: Op = ins.op;
+      let single_def: bool = (ins.dst > 0) and (ins.dst <= vc) and (def_cnt.get(ins.dst) == 1);
+      if (ins.dst > 0) and (ins.dst <= vc) {
+        def_pc.set(ins.dst, pc as i64);
+      }
+      if op == Op::Const {
+        if single_def {
+          is_const.set(ins.dst, true);
+          const_val.set(ins.dst, ins.imm);
+        }
+      } else if op == Op::Bitcast {
+        let src_single: bool = (ins.a > 0) and (ins.a <= vc) and (def_cnt.get(ins.a) == 1);
+        if single_def and src_single {
+          copy_of.set(ins.dst, resolve_copy(copy_of, ins.a));
+          if is_const.get(ins.a) {
+            is_const.set(ins.dst, true);
+            const_val.set(ins.dst, const_val.get(ins.a));
+          }
+        }
+      } else if op == Op::Lea {
+        let b_zero: bool = (ins.b == 0) or (ins.c == 0) or ((ins.b <= vc) and is_const.get(ins.b) and (const_val.get(ins.b) == 0));
+        if (ins.imm == 0) and b_zero {
+          ins.op = Op::Bitcast;
+          ins.b = 0;
+          ins.c = 0;
+          let src_single2: bool = (ins.a > 0) and (ins.a <= vc) and (def_cnt.get(ins.a) == 1);
+          if single_def and src_single2 {
+            copy_of.set(ins.dst, resolve_copy(copy_of, ins.a));
+          }
+          changed = changed + 1;
+        }
+      } else if is_foldable_binop(op) {
+        let ca: bool = (ins.a > 0) and (ins.a <= vc) and is_const.get(ins.a);
+        let cb: bool = (ins.b > 0) and (ins.b <= vc) and is_const.get(ins.b);
+        if ca and cb {
+          let v: u64 = eval_binop_const(op, ins.ty, const_val.get(ins.a), const_val.get(ins.b));
+          ins.op = Op::Const;
+          ins.imm = v;
+          ins.a = 0;
+          ins.b = 0;
+          if single_def {
+            is_const.set(ins.dst, true);
+            const_val.set(ins.dst, v);
+          }
+          changed = changed + 1;
+        }
+      } else if op == Op::CallIndirect {
+        if (ins.a > 0) and (ins.a <= vc) and (def_cnt.get(ins.a) == 1) {
+          let dpc: i64 = def_pc.get(ins.a);
+          if dpc >= 0 {
+            let dins: Ref(Inst) = p.insts.get_ref(dpc as u64);
+            if (dins.op == Op::SymAddr) and (dins.aux == 1) {
+              ins.op = Op::Call;
+              ins.a = dins.a;
+              changed = changed + 1;
+            }
+          }
+        }
+      }
+      pc = pc + 1;
+    };
+
+    return changed;
+  };
+
+  let dce_proc_with_scratch = func(p: Mut(Proc), strip_assume: bool, sc: Mut(OptScratch)) !{ OomErr } -> u64 {
+    let vc: u64 = p.val_count;
+    let n: u64 = p.insts.len();
+    if (n == 0) or (vc == 0) { return 0; }
+    let uses: Mut(Vec(u64)) = mut_of(sc.u0);
+    uses.reset_filled(vc + 1, 0);
+    let non_store_uses: Mut(Vec(u64)) = mut_of(sc.u1);
+    non_store_uses.reset_filled(vc + 1, 0);
+    let is_alloca: Mut(Vec(bool)) = mut_of(sc.b0);
+    is_alloca.reset_filled(vc + 1, false);
+    let lea_base: Mut(Vec(u64)) = mut_of(sc.u2);
+    lea_base.reset_filled(vc + 1, 0);
+    let i: u64 = 0;
+    while i < n {
+      let ins: Ref(Inst) = p.insts.get_ref(i);
+      if (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) {
+        is_alloca.set(ins.dst, true);
+      } else if (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and is_alloca.get(ins.a) and ((ins.b == 0) or (ins.c == 0)) {
+        lea_base.set(ins.dst, ins.a);
+      }
+      if (ins.a > 0) and (ins.a <= vc) and op_uses_a(ins.op) {
+        uses.set(ins.a, uses.get(ins.a) + 1);
+        if (ins.op == Op::Lea) and (lea_base.get(ins.dst) == ins.a) {
+        } else {
+          let base_a: u64 = if lea_base.get(ins.a) != 0 { lea_base.get(ins.a) } else { ins.a };
+          non_store_uses.set(base_a, non_store_uses.get(base_a) + 1);
+        }
+      }
+      if (ins.b > 0) and (ins.b <= vc) and op_uses_b(ins.op) {
+        uses.set(ins.b, uses.get(ins.b) + 1);
+        if ins.op != Op::Store {
+          let base_b: u64 = if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b };
+          non_store_uses.set(base_b, non_store_uses.get(base_b) + 1);
+        }
+      }
+      if (ins.op == Op::Call) or (ins.op == Op::CallIndirect) {
+        for ai in 0..ins.c {
+          let av: u64 = p.call_args.get(ins.b + ai);
+          if (av > 0) and (av <= vc) {
+            uses.set(av, uses.get(av) + 1);
+            let base_av: u64 = if lea_base.get(av) != 0 { lea_base.get(av) } else { av };
+            non_store_uses.set(base_av, non_store_uses.get(base_av) + 1);
+          }
+        };
+      }
+      i = i + 1;
+    };
+    let removed: u64 = 0;
+    let kept: Mut(Vec(Inst)) = mut_of(sc.insts);
+    kept.clear();
+    for j in 0..n {
+      let ins: Inst = p.insts.get(j);
+      let store_base: u64 = if (ins.op == Op::Store) and (ins.b > 0) and (ins.b <= vc) {
+        if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b }
+      } else { 0 };
+      let dead_store: bool = (store_base != 0) and is_alloca.get(store_base) and (non_store_uses.get(store_base) == 0);
+      let dead_alloca: bool = (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) and (non_store_uses.get(ins.dst) == 0);
+      let dead_local_lea: bool = (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (lea_base.get(ins.dst) != 0) and (non_store_uses.get(lea_base.get(ins.dst)) == 0);
+      let dead_pure: bool = is_pure_inst(ins.op) and (ins.dst > 0) and (ins.dst <= vc) and (uses.get(ins.dst) == 0);
+      let dead_assume: bool = strip_assume and (ins.op == Op::Assume);
+      if dead_store or dead_alloca or dead_local_lea or dead_pure or dead_assume {
+        removed = removed + 1;
+      } else {
+        kept.push(ins);
+      }
+    };
+    if removed > 0 {
+      replace_insts_from(p, ref_of(deref(kept)));
+      relink_cf(p);
+    }
+    return removed;
+  };
+
+  let renumber_proc_with_scratch = func(p: Mut(Proc), sc: Mut(OptScratch)) !{ OomErr } {
+    let nparams: u64 = p.params.len();
+    let remap: Mut(Vec(u64)) = mut_of(sc.u0);
+    remap.clear();
+    let vi: u64 = 0;
+    while vi <= p.val_count {
+      remap.push(if vi <= nparams { vi } else { 0 });
+      vi = vi + 1;
+    };
+    let next_id: u64 = nparams + 1;
+    let pc: u64 = 0;
+    let n: u64 = p.insts.len();
+    while pc < n {
+      let ins: Ref(Inst) = p.insts.get_ref(pc);
+      if (ins.dst > nparams) and (ins.dst <= p.val_count) and (remap.get(ins.dst) == 0) {
+        remap.set(ins.dst, next_id);
+        next_id = next_id + 1;
+      }
+      pc = pc + 1;
+    };
+    let k: u64 = 0;
+    while k < n {
+      let ins: Mut(Inst) = p.insts.get_mut(k);
+      if (ins.dst > 0) and (ins.dst <= p.val_count) {
+        ins.dst = remap.get(ins.dst);
+      }
+      if (ins.a > 0) and (ins.a <= p.val_count) and op_uses_a(ins.op) {
+        ins.a = remap.get(ins.a);
+      }
+      if (ins.b > 0) and (ins.b <= p.val_count) and op_uses_b(ins.op) {
+        ins.b = remap.get(ins.b);
+      }
+      if (ins.op == Op::Call) or (ins.op == Op::CallIndirect) {
+        for ai in 0..ins.c {
+          let idx: u64 = ins.b + ai;
+          let av: u64 = p.call_args.get(idx);
+          if (av > 0) and (av <= p.val_count) {
+            p.call_args.set(idx, remap.get(av));
+          }
+        };
+      }
+      k = k + 1;
+    };
+    let axi: u64 = 0;
+    let axn: u64 = p.axioms.len();
+    while axi < axn {
+      let ax: MemAxiom = p.axioms.get(axi);
+      match ax {
+        NoAlias(v) => {
+          if v <= p.val_count {
+            p.axioms.set(axi, MemAxiom::NoAlias { remap.get(v) });
+        } },
+        ReadOnly(v) => {
+          if v <= p.val_count {
+            p.axioms.set(axi, MemAxiom::ReadOnly { remap.get(v) });
+        } },
+        Dereferenceable(db) => {
+          if db.val_id <= p.val_count {
+            p.axioms.set(axi, MemAxiom::Dereferenceable { DerefBound { val_id: remap.get(db.val_id), bytes: db.bytes } });
+          }
+        },
+        NonNull(v) => {
+          if v <= p.val_count {
+            p.axioms.set(axi, MemAxiom::NonNull { remap.get(v) });
+        } },
+        Align(ab) => {
+          if ab.val_id <= p.val_count {
+            p.axioms.set(axi, MemAxiom::Align { AlignBound { val_id: remap.get(ab.val_id), align: ab.align } });
+          }
+        },
+        Range(rb) => {
+          if rb.val_id <= p.val_count {
+            p.axioms.set(axi, MemAxiom::Range { RangeBound { val_id: remap.get(rb.val_id), min: rb.min, max: rb.max } });
+          }
+        },
+        NonZero(v) => {
+          if v <= p.val_count {
+            p.axioms.set(axi, MemAxiom::NonZero { remap.get(v) });
+        } },
+      };
+      axi = axi + 1;
+    };
+    p.val_count = next_id - 1;
+  };
+};
+
 let is_pure_inst = func(op: Op) -> bool {
   return match op {
     Const => true,
@@ -57,6 +317,7 @@ let is_foldable_binop = func(op: Op) -> bool {
 let eval_binop_const = func(op: Op, ty: Ty, lv: u64, rv: u64) -> u64 {
   let bits: u64 = ty.bytes() * 8;
   let w: u64 = if bits == 0 { 64 } else { bits };
+
   let m: u64 = mask_bits(w);
   let a: u64 = lv & m;
   let b: u64 = rv & m;
@@ -88,7 +349,8 @@ let resolve_copy = func(copy_of: Ref(Vec(u64)), vid: u64) -> u64 {
   let steps: u64 = 0;
   while (cur > 0) and (cur < copy_of.len()) and (steps < 32) {
     let nxt: u64 = copy_of.get(cur);
-    if (nxt == 0) or (nxt == cur) { return cur;
+    if (nxt == 0) or (nxt == cur) {
+      return cur;
     }
     cur = nxt;
     steps = steps + 1;
@@ -102,13 +364,15 @@ let rewrite_op_uses = func(p: Mut(Proc), pc: u64, copy_of: Ref(Vec(u64))) -> u64
   let changed: u64 = 0;
   if (ins.a > 0) and op_uses_a(op) {
     let ra: u64 = resolve_copy(copy_of, ins.a);
-    if ra != ins.a { ins.a = ra;
+    if ra != ins.a {
+      ins.a = ra;
       changed = changed + 1;
     }
   }
   if (ins.b > 0) and op_uses_b(op) {
     let rb: u64 = resolve_copy(copy_of, ins.b);
-    if rb != ins.b { ins.b = rb;
+    if rb != ins.b {
+      ins.b = rb;
       changed = changed + 1;
     }
   }
@@ -118,7 +382,8 @@ let rewrite_op_uses = func(p: Mut(Proc), pc: u64, copy_of: Ref(Vec(u64))) -> u64
       let av: u64 = p.call_args.get(idx);
       if av > 0 {
         let rav: u64 = resolve_copy(copy_of, av);
-        if rav != av { p.call_args.set(idx, rav);
+        if rav != av {
+          p.call_args.set(idx, rav);
           changed = changed + 1;
         }
       }
@@ -127,242 +392,3 @@ let rewrite_op_uses = func(p: Mut(Proc), pc: u64, copy_of: Ref(Vec(u64))) -> u64
   return changed;
 };
 
-pub let propagate_proc_with_scratch = func(p: Mut(Proc), sc: Mut(OptScratch)) !{ OomErr } -> u64 {
-  let vc: u64 = p.val_count;
-  let n: u64 = p.insts.len();
-  if (n < 2) or (vc == 0) { return 0; }
-  let def_pc: Mut(Vec(i64)) = mut_of(sc.i0);
-  def_pc.reset_filled(vc + 1, -1 as i64);
-  let def_cnt: Mut(Vec(u64)) = mut_of(sc.u0);
-  def_cnt.reset_filled(vc + 1, 0);
-  let is_const: Mut(Vec(bool)) = mut_of(sc.b0);
-  is_const.reset_filled(vc + 1, false);
-  let const_val: Mut(Vec(u64)) = mut_of(sc.u1);
-  const_val.reset_filled(vc + 1, 0);
-  let copy_of: Mut(Vec(u64)) = mut_of(sc.u2);
-  copy_of.reset_filled(vc + 1, 0);
-
-  let pi: u64 = 1;
-  while (pi <= p.params.len()) and (pi <= vc) { def_cnt.set(pi, 1);
-    pi = pi + 1;
-  };
-
-  let pc: u64 = 0;
-  while pc < n {
-    let dins: Ref(Inst) = p.insts.get_ref(pc);
-    if (dins.dst > 0) and (dins.dst <= vc) { def_cnt.set(dins.dst, def_cnt.get(dins.dst) + 1);
-    }
-    pc = pc + 1;
-  };
-
-  let changed: u64 = 0;
-  pc = 0;
-  while pc < n {
-    changed = changed + rewrite_op_uses(p, pc, copy_of);
-    let ins: Mut(Inst) = p.insts.get_mut(pc);
-    let op: Op = ins.op;
-    let single_def: bool = (ins.dst > 0) and (ins.dst <= vc) and (def_cnt.get(ins.dst) == 1);
-    if (ins.dst > 0) and (ins.dst <= vc) { def_pc.set(ins.dst, pc as i64);
-    }
-    if op == Op::Const {
-      if single_def { is_const.set(ins.dst, true);
-        const_val.set(ins.dst, ins.imm);
-      }
-    } else if op == Op::Bitcast {
-      let src_single: bool = (ins.a > 0) and (ins.a <= vc) and (def_cnt.get(ins.a) == 1);
-      if single_def and src_single {
-        copy_of.set(ins.dst, resolve_copy(copy_of, ins.a));
-        if is_const.get(ins.a) { is_const.set(ins.dst, true);
-          const_val.set(ins.dst, const_val.get(ins.a));
-        }
-      }
-    } else if op == Op::Lea {
-      let b_zero: bool = (ins.b == 0) or (ins.c == 0) or ((ins.b <= vc) and is_const.get(ins.b) and (const_val.get(ins.b) == 0));
-      if (ins.imm == 0) and b_zero {
-        ins.op = Op::Bitcast;
-        ins.b = 0;
-        ins.c = 0;
-        let src_single2: bool = (ins.a > 0) and (ins.a <= vc) and (def_cnt.get(ins.a) == 1);
-        if single_def and src_single2 { copy_of.set(ins.dst, resolve_copy(copy_of, ins.a));
-        }
-        changed = changed + 1;
-      }
-    } else if is_foldable_binop(op) {
-      let ca: bool = (ins.a > 0) and (ins.a <= vc) and is_const.get(ins.a);
-      let cb: bool = (ins.b > 0) and (ins.b <= vc) and is_const.get(ins.b);
-      if ca and cb {
-        let v: u64 = eval_binop_const(op, ins.ty, const_val.get(ins.a), const_val.get(ins.b));
-        ins.op = Op::Const;
-        ins.imm = v;
-        ins.a = 0;
-        ins.b = 0;
-        if single_def { is_const.set(ins.dst, true);
-          const_val.set(ins.dst, v);
-        }
-        changed = changed + 1;
-      }
-    } else if op == Op::CallIndirect {
-      if (ins.a > 0) and (ins.a <= vc) and (def_cnt.get(ins.a) == 1) {
-        let dpc: i64 = def_pc.get(ins.a);
-        if dpc >= 0 {
-          let dins: Ref(Inst) = p.insts.get_ref(dpc as u64);
-          if (dins.op == Op::SymAddr) and (dins.aux == 1) { ins.op = Op::Call;
-            ins.a = dins.a;
-            changed = changed + 1;
-          }
-        }
-      }
-    }
-    pc = pc + 1;
-  };
-
-  return changed;
-};
-
-
-pub let dce_proc_with_scratch = func(p: Mut(Proc), strip_assume: bool, sc: Mut(OptScratch)) !{ OomErr } -> u64 {
-  let vc: u64 = p.val_count;
-  let n: u64 = p.insts.len();
-  if (n == 0) or (vc == 0) { return 0; }
-  let uses: Mut(Vec(u64)) = mut_of(sc.u0);
-  uses.reset_filled(vc + 1, 0);
-  let non_store_uses: Mut(Vec(u64)) = mut_of(sc.u1);
-  non_store_uses.reset_filled(vc + 1, 0);
-  let is_alloca: Mut(Vec(bool)) = mut_of(sc.b0);
-  is_alloca.reset_filled(vc + 1, false);
-  let lea_base: Mut(Vec(u64)) = mut_of(sc.u2);
-  lea_base.reset_filled(vc + 1, 0);
-  let i: u64 = 0;
-  while i < n {
-    let ins: Ref(Inst) = p.insts.get_ref(i);
-    if (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) {
-      is_alloca.set(ins.dst, true);
-    } else if (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (ins.a > 0) and (ins.a <= vc) and is_alloca.get(ins.a) and ((ins.b == 0) or (ins.c == 0)) {
-      lea_base.set(ins.dst, ins.a);
-    }
-    if (ins.a > 0) and (ins.a <= vc) and op_uses_a(ins.op) {
-      uses.set(ins.a, uses.get(ins.a) + 1);
-      if (ins.op == Op::Lea) and (lea_base.get(ins.dst) == ins.a) {
-      } else {
-        let base_a: u64 = if lea_base.get(ins.a) != 0 { lea_base.get(ins.a) } else { ins.a };
-        non_store_uses.set(base_a, non_store_uses.get(base_a) + 1);
-      }
-    }
-    if (ins.b > 0) and (ins.b <= vc) and op_uses_b(ins.op) {
-      uses.set(ins.b, uses.get(ins.b) + 1);
-      if ins.op != Op::Store {
-        let base_b: u64 = if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b };
-        non_store_uses.set(base_b, non_store_uses.get(base_b) + 1);
-      }
-    }
-    if (ins.op == Op::Call) or (ins.op == Op::CallIndirect) {
-      for ai in 0..ins.c {
-        let av: u64 = p.call_args.get(ins.b + ai);
-        if (av > 0) and (av <= vc) {
-          uses.set(av, uses.get(av) + 1);
-          let base_av: u64 = if lea_base.get(av) != 0 { lea_base.get(av) } else { av };
-          non_store_uses.set(base_av, non_store_uses.get(base_av) + 1);
-        }
-      };
-    }
-    i = i + 1;
-  };
-  let removed: u64 = 0;
-  let kept: Mut(Vec(Inst)) = mut_of(sc.insts);
-  kept.clear();
-  for j in 0..n {
-    let ins: Inst = p.insts.get(j);
-    let store_base: u64 = if (ins.op == Op::Store) and (ins.b > 0) and (ins.b <= vc) {
-      if lea_base.get(ins.b) != 0 { lea_base.get(ins.b) } else { ins.b }
-    } else { 0 };
-    let dead_store: bool = (store_base != 0) and is_alloca.get(store_base) and (non_store_uses.get(store_base) == 0);
-    let dead_alloca: bool = (ins.op == Op::Alloca) and (ins.dst > 0) and (ins.dst <= vc) and (non_store_uses.get(ins.dst) == 0);
-    let dead_local_lea: bool = (ins.op == Op::Lea) and (ins.dst > 0) and (ins.dst <= vc) and (lea_base.get(ins.dst) != 0) and (non_store_uses.get(lea_base.get(ins.dst)) == 0);
-    let dead_pure: bool = is_pure_inst(ins.op) and (ins.dst > 0) and (ins.dst <= vc) and (uses.get(ins.dst) == 0);
-    let dead_assume: bool = strip_assume and (ins.op == Op::Assume);
-    if dead_store or dead_alloca or dead_local_lea or dead_pure or dead_assume {
-      removed = removed + 1;
-    } else {
-      kept.push(ins);
-    }
-  };
-  if removed > 0 {
-    replace_insts_from(p, ref_of(deref(kept)));
-    relink_cf(p);
-  }
-  return removed;
-};
-
-
-pub let renumber_proc_with_scratch = func(p: Mut(Proc), sc: Mut(OptScratch)) !{ OomErr } {
-  let nparams: u64 = p.params.len();
-  let remap: Mut(Vec(u64)) = mut_of(sc.u0);
-  remap.clear();
-  let vi: u64 = 0;
-  while vi <= p.val_count {
-    remap.push(if vi <= nparams { vi } else { 0 });
-    vi = vi + 1;
-  };
-  let next_id: u64 = nparams + 1;
-  let pc: u64 = 0;
-  let n: u64 = p.insts.len();
-  while pc < n {
-    let ins: Ref(Inst) = p.insts.get_ref(pc);
-    if (ins.dst > nparams) and (ins.dst <= p.val_count) and (remap.get(ins.dst) == 0) {
-      remap.set(ins.dst, next_id);
-      next_id = next_id + 1;
-    }
-    pc = pc + 1;
-  };
-  let k: u64 = 0;
-  while k < n {
-    let ins: Mut(Inst) = p.insts.get_mut(k);
-    if (ins.dst > 0) and (ins.dst <= p.val_count) { ins.dst = remap.get(ins.dst);
-    }
-    if (ins.a > 0) and (ins.a <= p.val_count) and op_uses_a(ins.op) { ins.a = remap.get(ins.a);
-    }
-    if (ins.b > 0) and (ins.b <= p.val_count) and op_uses_b(ins.op) { ins.b = remap.get(ins.b);
-    }
-    if (ins.op == Op::Call) or (ins.op == Op::CallIndirect) {
-      for ai in 0..ins.c {
-        let idx: u64 = ins.b + ai;
-        let av: u64 = p.call_args.get(idx);
-        if (av > 0) and (av <= p.val_count) { p.call_args.set(idx, remap.get(av));
-        }
-      };
-    }
-    k = k + 1;
-  };
-  let axi: u64 = 0;
-  let axn: u64 = p.axioms.len();
-  while axi < axn {
-    let ax: MemAxiom = p.axioms.get(axi);
-    match ax {
-      NoAlias(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::NoAlias { remap.get(v) });
-        } },
-      ReadOnly(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::ReadOnly { remap.get(v) });
-        } },
-      Dereferenceable(db) => {
-        if db.val_id <= p.val_count {
-          p.axioms.set(axi, MemAxiom::Dereferenceable { DerefBound { val_id: remap.get(db.val_id), bytes: db.bytes } });
-        }
-      },
-      NonNull(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::NonNull { remap.get(v) });
-        } },
-      Align(ab) => {
-        if ab.val_id <= p.val_count {
-          p.axioms.set(axi, MemAxiom::Align { AlignBound { val_id: remap.get(ab.val_id), align: ab.align } });
-        }
-      },
-      Range(rb) => {
-        if rb.val_id <= p.val_count {
-          p.axioms.set(axi, MemAxiom::Range { RangeBound { val_id: remap.get(rb.val_id), min: rb.min, max: rb.max } });
-        }
-      },
-      NonZero(v) => { if v <= p.val_count { p.axioms.set(axi, MemAxiom::NonZero { remap.get(v) });
-        } },
-    };
-    axi = axi + 1;
-  };
-  p.val_count = next_id - 1;
-};

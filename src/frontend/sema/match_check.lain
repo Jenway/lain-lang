@@ -7,13 +7,86 @@ use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{ AstModule, MatchExpr, MatchArm, Pattern };
 use import("frontend::sema::hir")::{ HirModule, TypeId, HirLocalId, HirExprId, HirRange, SemaErrKind, SemaFail, HirLocal, HirExprKind, VariantInfo, HirMatchArm, HirMatch };
 use import("frontend::sema::resolve")::{ Scope, SymKind };
-
 use import("frontend::sema::ownership")::{ slot_push_snap, slot_restore_snap_range, slot_join_snap_range };
-
 use import("frontend::sema::ctx")::{ Ctx, expr_ty, fail, mk, span_at, void_t, call_check_expr, src_slice };
 use import("frontend::sema::type_ops")::{ is_never_ty };
 use import("frontend::sema::hir_builders")::{ require };
 use import("frontend::sema::types")::{ find_variant_or_fail };
+
+pub {
+  let check_match = func(ast: Ref(AstModule()), c: Mut(Ctx), mx: MatchExpr, want: Option(TypeId), sp: Span) !{ OomErr, SemaFail } -> HirExprId {
+    let scrut: HirExprId = call_check_expr(ast, c, mx.scrutinee, Option(TypeId)::none());
+    let sty: TypeId = expr_ty(c, scrut);
+    let is_scalar: bool = match HirModule::type_at(ref_of(c.hir), sty) { Enum(_) => false, _ => true };
+    let eidx: u32 = 0;
+    if is_scalar { require(c, match HirModule::type_at(ref_of(c.hir), sty) { Int(_) | Bool => true, _ => false, }, SemaErrKind::TypeMismatch, sp) }
+    else { if let Enum(ei) = HirModule::type_at(ref_of(c.hir), sty) { eidx = ei } };
+    let pre_base: u64 = slot_push_snap(c);
+    let acc_base: u64 = c.slots.snap.len();
+    let have_acc: bool = false;
+    let sbase: u64 = c.arm_buf.len();
+    let res_ty: TypeId = want.unwrap_or(void_t());
+    let have_res: bool = want.is_some();
+    for i in 0..(mx.arms.len as u64) {
+      slot_restore_snap_range(c, pre_base, acc_base);
+      let arm: MatchArm = ast.match_arms.get((mx.arms.start as u64) + i);
+      let tagv: u64 = 0;
+      let wild: bool = false;
+      let binder: Option(HirLocalId) = Option(HirLocalId)::none();
+      if is_scalar {
+        match ast.pats.get(arm.pat.idx as u64) {
+          Wildcard => { wild = true },
+          Lit(_) => { tagv = scalar_match_tag(ast, c.src_text.raw, ast.pats.get(arm.pat.idx as u64), ast.pat_spans.get(arm.pat.idx as u64)) },
+          _ => { return fail(SemaErrKind::Unsupported, arm.span) },
+      } }
+      else {
+        match ast.pats.get(arm.pat.idx as u64) {
+          Wildcard => { wild = true },
+          Ident(nsp) => {
+            let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), find_variant_or_fail(c, eidx, src_slice(c, nsp), nsp));
+            if vi.has_payload { return fail(SemaErrKind::TypeMismatch, nsp) }
+            tagv = vi.tag_val },
+          Variant(vp) => {
+            let vspan: Span = span_at(ast, vp.path);
+            let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), find_variant_or_fail(c, eidx, src_slice(c, vspan), vspan));
+            tagv = vi.tag_val;
+            if let Some(apid) = vp.arg {
+              match ast.pats.get(apid.idx as u64) {
+                Ident(bnm) => {
+                  Scope::push_scope(mut_of(c.locals));
+                  let name: Slice(u8) = src_slice(c, bnm);
+                  let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: name, ty: vi.payload_ty });
+                  Scope::define(mut_of(c.locals), name, SymKind::Local { lid }, bnm);
+                  binder = Option(HirLocalId)::some(lid) },
+                Wildcard => {},
+                _ => { return fail(SemaErrKind::Unsupported, vspan) },
+          } } },
+          Lit(_) => { return fail(SemaErrKind::Unsupported, arm.span) },
+      } };
+      let bwant: Option(TypeId) = if have_res and (is_never_ty(c, res_ty) == false) { Option(TypeId)::some(res_ty) } else { want };
+      let body: HirExprId = call_check_expr(ast, c, arm.body, bwant);
+      if binder.is_some() { Scope::pop_scope(mut_of(c.locals)) }
+      if is_never_ty(c, expr_ty(c, body)) == false {
+        if have_acc == false {
+          let _ab: u64 = slot_push_snap(c);
+          have_acc = true;
+        } else {
+          slot_join_snap_range(c, acc_base, c.slots.snap.len(), true, sp);
+        }
+      }
+      if (have_res == false) or is_never_ty(c, res_ty) {
+        res_ty = expr_ty(c, body);
+        have_res = true }
+      c.arm_buf.push(HirMatchArm { tag_val: tagv, is_wildcard: wild, bind_local: binder, body: body });
+    };
+    if have_acc { slot_restore_snap_range(c, acc_base, c.slots.snap.len()); }
+    c.slots.snap.truncate(pre_base);
+    let astart: u32 = c.hir.match_arms.len() as u32;
+    let aend: u64 = c.arm_buf.len();
+    for aj in sbase..aend { HirModule::add_match_arm(mut_of(c.hir), c.arm_buf.get(aj)) };
+    c.arm_buf.truncate(sbase);
+    return mk(c, HirExprKind::Match { HirMatch { scrutinee: scrut, enum_idx: eidx, arms: HirRange { start: astart, len: (aend - sbase) as u32 }, is_scalar: is_scalar } }, res_ty, sp) };
+};
 
 let scalar_match_tag = func(ast: Ref(AstModule()), text: Slice(u8), pat: Pattern, sp: Span) !{ OomErr, SemaFail } -> u64 {
   return match pat {
@@ -23,71 +96,5 @@ let scalar_match_tag = func(ast: Ref(AstModule()), text: Slice(u8), pat: Pattern
       _ => 0,
     },
     _ => 0,
-  } };
-
-pub let check_match = func(ast: Ref(AstModule()), c: Mut(Ctx), mx: MatchExpr, want: Option(TypeId), sp: Span) !{ OomErr, SemaFail } -> HirExprId { let scrut: HirExprId = call_check_expr(ast, c, mx.scrutinee, Option(TypeId)::none());
-  let sty: TypeId = expr_ty(c, scrut);
-  let is_scalar: bool = match HirModule::type_at(ref_of(c.hir), sty) { Enum(_) => false, _ => true };
-  let eidx: u32 = 0;
-  if is_scalar { require(c, match HirModule::type_at(ref_of(c.hir), sty) { Int(_) | Bool => true, _ => false, }, SemaErrKind::TypeMismatch, sp) }
-  else { if let Enum(ei) = HirModule::type_at(ref_of(c.hir), sty) { eidx = ei } };
-  let pre_base: u64 = slot_push_snap(c);
-  let acc_base: u64 = c.slots.snap.len();
-  let have_acc: bool = false;
-  let sbase: u64 = c.arm_buf.len();
-  let res_ty: TypeId = want.unwrap_or(void_t());
-  let have_res: bool = want.is_some();
-  for i in 0..(mx.arms.len as u64) {
-    slot_restore_snap_range(c, pre_base, acc_base);
-    let arm: MatchArm = ast.match_arms.get((mx.arms.start as u64) + i);
-    let tagv: u64 = 0;
-    let wild: bool = false;
-    let binder: Option(HirLocalId) = Option(HirLocalId)::none();
-    if is_scalar { match ast.pats.get(arm.pat.idx as u64) {
-        Wildcard => { wild = true },
-        Lit(_) => { tagv = scalar_match_tag(ast, c.src_text.raw, ast.pats.get(arm.pat.idx as u64), ast.pat_spans.get(arm.pat.idx as u64)) },
-        _ => { return fail(SemaErrKind::Unsupported, arm.span) },
-      } }
-    else { match ast.pats.get(arm.pat.idx as u64) {
-      Wildcard => { wild = true },
-      Ident(nsp) => { let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), find_variant_or_fail(c, eidx, src_slice(c, nsp), nsp));
-        if vi.has_payload { return fail(SemaErrKind::TypeMismatch, nsp) }
-        tagv = vi.tag_val },
-      Variant(vp) => { let vspan: Span = span_at(ast, vp.path);
-        let vi: VariantInfo = HirModule::variant_at(ref_of(c.hir), find_variant_or_fail(c, eidx, src_slice(c, vspan), vspan));
-        tagv = vi.tag_val;
-        if let Some(apid) = vp.arg { match ast.pats.get(apid.idx as u64) {
-            Ident(bnm) => { Scope::push_scope(mut_of(c.locals));
-              let name: Slice(u8) = src_slice(c, bnm);
-              let lid: HirLocalId = HirModule::add_local(mut_of(c.hir), HirLocal { name: name, ty: vi.payload_ty });
-              Scope::define(mut_of(c.locals), name, SymKind::Local { lid }, bnm);
-              binder = Option(HirLocalId)::some(lid) },
-            Wildcard => {},
-            _ => { return fail(SemaErrKind::Unsupported, vspan) },
-          } } },
-      Lit(_) => { return fail(SemaErrKind::Unsupported, arm.span) },
-    } };
-    let bwant: Option(TypeId) = if have_res and (is_never_ty(c, res_ty) == false) { Option(TypeId)::some(res_ty) } else { want };
-    let body: HirExprId = call_check_expr(ast, c, arm.body, bwant);
-    if binder.is_some() { Scope::pop_scope(mut_of(c.locals)) }
-    if is_never_ty(c, expr_ty(c, body)) == false {
-      if have_acc == false {
-        let _ab: u64 = slot_push_snap(c);
-        have_acc = true;
-      } else {
-        slot_join_snap_range(c, acc_base, c.slots.snap.len(), true, sp);
-      }
-    }
-    if (have_res == false) or is_never_ty(c, res_ty) { res_ty = expr_ty(c, body);
-      have_res = true }
-    c.arm_buf.push(HirMatchArm { tag_val: tagv, is_wildcard: wild, bind_local: binder, body: body });
-  };
-  if have_acc { slot_restore_snap_range(c, acc_base, c.slots.snap.len()); }
-  c.slots.snap.truncate(pre_base);
-  let astart: u32 = c.hir.match_arms.len() as u32;
-  let aend: u64 = c.arm_buf.len();
-  for aj in sbase..aend { HirModule::add_match_arm(mut_of(c.hir), c.arm_buf.get(aj)) };
-  c.arm_buf.truncate(sbase);
-  return mk(c, HirExprKind::Match { HirMatch { scrutinee: scrut, enum_idx: eidx, arms: HirRange { start: astart, len: (aend - sbase) as u32 }, is_scalar: is_scalar } }, res_ty, sp) };
-
+} };
 

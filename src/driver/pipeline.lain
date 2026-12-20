@@ -20,6 +20,7 @@ use import("frontend::lower::emit")::{ lower_module_with_prefix, lower_err_kind,
 use import("kernel::ir::model")::{ IrModule, Proc, Inst, Op, DataSeg };
 use import("kernel::ir::verify")::{ verify_module_with_pool, VerifyErr, verify_err_kind };
 use import("kernel::ir::opt")::{ OptPolicy, policy_fast, policy_vm, policy_full, optimize_module_with_policy, optimize_module_with_policy_pool };
+
 let pool = import("std::async::pool");
 let exec = import("std::async::execution");
 let sync = import("std::sync");
@@ -27,13 +28,15 @@ let thread = import("std::thread");
 use import("kernel::vm::trap")::{ VmTrap };
 use import("kernel::vm::engine")::{ SliceOutcome };
 use import("kernel::vm::sched")::{ Limits, Sched };
+
 let c99 = import("backend::c99");
 let x64 = import("backend::x64");
 let graph = import("backend::graph");
+let tidy = import("backend::tidy");
 let codec = import("kernel::ir::codec");
 let cli = import("std::cli");
-
 use cli::{ cli_env };
+
 let trace = import("std::diag::trace");
 let loader = import("std::build::loader");
 let libcache = import("driver::libcache");
@@ -43,499 +46,9 @@ use libcache::{ prebuilt_libs };
 use import("frontend::syntax::span")::{ current_src_path };
 use import("frontend::expand::macros")::{ expand_with_macros };
 
-pub context out_fp: Mut(u8) = null_ref(Mut(u8));
-
-let FileBuf = struct {
-  buf: Mut(u8),
-  len: u64,
-  cap: u64,
-};
-
-let file_buf: FileBuf = FileBuf { buf: null_ref(Mut(u8)), len: 0, cap: 0 };
-
-let file_sink_flush = func() @{ out_fp } {
-  let fb: Mut(FileBuf) = mut_of(file_buf);
-  if (deref(fb).len > 0) and (is_null(out_fp) == false) {
-    let s: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), deref(fb).buf), deref(fb).len);
-    let _w: u64 = fs::write_handle(out_fp, s);
-    deref(fb).len = 0;
-  }
-};
-
-let FileSink: Sink = module {
-  pub let write = func(s: Slice(u8)) @{ out_fp } -> () {
-    if s.len == 0 { return; }
-    if is_null(out_fp) {
-      io::print(s);
-      return;
-    }
-    let fb: Mut(FileBuf) = mut_of(file_buf);
-    if is_null(deref(fb).buf) {
-      let cap: u64 = 262144;
-      let raw: u64 = mem::alloc_bytes(cap);
-      if raw == 0 {
-        let _w: u64 = fs::write_handle(out_fp, s);
-        return;
-      }
-      deref(fb).buf = ptr_cast(Mut(u8), raw);
-      deref(fb).cap = cap;
-      deref(fb).len = 0;
-    }
-    if s.len >= deref(fb).cap {
-      file_sink_flush();
-      let _w: u64 = fs::write_handle(out_fp, s);
-      return;
-    }
-    if (deref(fb).len + s.len) > deref(fb).cap {
-      file_sink_flush();
-    }
-    mem::copy_bytes(deref(fb).buf + deref(fb).len, s.ptr, s.len);
-    deref(fb).len = deref(fb).len + s.len;
-  };
-};
-
 pub {
   let RunResult = struct { ok: bool, stage: u64, value: u64 };
-};
 
-let select_opt_policy = func() @{ cli_env } -> OptPolicy {
-  let strip: bool = cli::has("--opt");
-  if cli::has("--O0") { return policy_fast(); }
-  if cli::has("--O2") { return policy_full(true); }
-  if cli::has("--O1") { return policy_vm(strip); }
-  if cli::has("--emit-lir") { return policy_vm(strip); }
-  if strip { return policy_full(true); }
-  return policy_vm(false);
-};
-
-let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p_opt: Option(Mut(pool::ThreadPool))) @{ cli_env } !{ OomErr, VerifyErr } -> u64 {
-  if cli::has("--skip-verify") == false {
-    let tv0: u64 = trace::span_begin();
-    verify_module_with_pool(ir, use_pool, p_opt);
-    trace::span_end("verify", "compiler", tv0, 0);
-  };
-  let to0: u64 = trace::span_begin();
-  let pol: OptPolicy = select_opt_policy();
-  if use_pool {
-    if let Some(p) = p_opt { optimize_module_with_policy_pool(ir, entry, pol, p); }
-    else { optimize_module_with_policy(ir, entry, pol); }
-  } else {
-    optimize_module_with_policy(ir, entry, pol);
-  }
-  trace::span_end("opt", "compiler", to0, 0);
-  if trace::trace_is_enabled() {
-    let n_insts: u64 = 0;
-    let n_const: u64 = 0;
-    let n_lea: u64 = 0;
-    let n_load: u64 = 0;
-    let n_store: u64 = 0;
-    let n_alloca: u64 = 0;
-    let n_data_bytes: u64 = 0;
-    for di in 0..ir.datas.len() {
-      let ds: Ref(DataSeg) = ir.datas.get_ref(di);
-      n_data_bytes = n_data_bytes + ds.bytes.len();
-    };
-    for pi in 0..ir.procs.len() {
-      let pr: Ref(Proc) = ir.procs.get_ref(pi);
-      for ii in 0..pr.insts.len() {
-        let ins: Ref(Inst) = pr.insts.get_ref(ii);
-        n_insts = n_insts + 1;
-        if ins.op == Op::Const { n_const = n_const + 1; }
-        else if ins.op == Op::Lea { n_lea = n_lea + 1; }
-        else if ins.op == Op::Load { n_load = n_load + 1; }
-        else if ins.op == Op::Store { n_store = n_store + 1; }
-        else if ins.op == Op::Alloca { n_alloca = n_alloca + 1; }
-      };
-    };
-    trace::counter("ir_procs", ir.procs.len());
-    trace::counter("ir_insts", n_insts);
-    trace::counter("ir_data_bytes", n_data_bytes);
-    trace::counter("ir_const", n_const);
-    trace::counter("ir_lea", n_lea);
-    trace::counter("ir_load", n_load);
-    trace::counter("ir_store", n_store);
-    trace::counter("ir_alloca", n_alloca);
-    trace::sample_resources();
-  }
-  return 0;
-};
-
-let run_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Option(Mut(pool::ThreadPool))) @{ cli_env } -> u64 {
-  return handle do_verify_opt(ir, entry, use_pool, p) with {
-    return(v) => v,
-    oom(_) => 1,
-    fail(vf) => {
-      let vp: Ref(Proc) = ir.procs.get_ref(vf.proc_id);
-      diag::emit_msg("verify", verify_err_kind(vf.err));
-      diag::emit_msg("verify", vp.name);
-      diag::emit_msg_u64("verify", "pc", vf.pc);
-      100 + vf.pc
-    }
-  };
-};
-
-let do_sched = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut(RunResult)) !{ OomErr, VmTrap } -> u64 {
-  let limits: Limits = Limits { fuel_slice: 100000, max_call_depth: 64, stack_cap: 65536, heap_cap: 131072 };
-  let empty_args: Slice(u64) = make_slice(Slice(u64), null_ref(Ref(u64)), 0);
-  let out: SliceOutcome = Sched::apply(ir, deref(entry), empty_args, limits);
-  match out {
-    Done(val) => {
-      deref(res_out) = RunResult { ok: true, stage: 0, value: val };
-    },
-    FuelSlice => {
-      diag::emit_msg("vm", "FuelSlice exhausted");
-      deref(res_out) = RunResult { ok: false, stage: 7, value: 1 };
-    },
-    Blocked(_) => {
-      diag::emit_msg("vm", "Blocked (no entry or waiting on endpoint)");
-      deref(res_out) = RunResult { ok: false, stage: 7, value: 2 };
-    },
-    Trapped(tr) => {
-      diag::emit_msg("vm", "Trapped");
-      deref(res_out) = RunResult { ok: false, stage: 7, value: tr.pc };
-    }
-  };
-  return 0;
-};
-
-let run_sched_only = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut(RunResult)) -> u64 {
-  return handle do_sched(ir, entry, res_out) with {
-    return(v) => v,
-    oom(_) => 99,
-    fail(tr) => {
-      deref(res_out) = RunResult { ok: false, stage: 8, value: tr.pc };
-      100 + tr.pc
-    }
-  };
-};
-
-let run_after_lower = func(hir: Mut(HirModule), text: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), ir_out: Mut(IrModule), res_out: Mut(RunResult), use_pool: bool, p: Option(Mut(pool::ThreadPool))) -> bool {
-  let tl0: u64 = trace::span_begin();
-  let ok: bool = handle lower_module_with_prefix(hir, mod_prefix, use_pool, p) with {
-    return(ir) => { trace::span_end("lower", "compiler", tl0, 0);
-      deref(ir_out) = reloc(ir);
-      true },
-    oom(_) => {
-      trace::span_end("lower", "compiler", tl0, 0);
-  trace::sample_resources();
-      diag::emit_msg("lower", "Out of memory during lowering");
-      deref(res_out) = RunResult { ok: false, stage: 5, value: 1 };
-      false
-    },
-    fail(e) => {
-      trace::span_end("lower", "compiler", tl0, 0);
-  trace::sample_resources();
-      diag::emit_span("lower", lower_err_kind(e), text, lower_err_pos(e));
-      deref(res_out) = RunResult { ok: false, stage: 5, value: 2 };
-      false
-    }
-  };
-  HirModule::deinit(hir);
-  return ok;
-};
-
-let sema_err_code = func(e: SemaErr) -> u64 {
-  let base: u64 = match e.kind {
-    UnknownIdent => 10000,
-    TypeMismatch => 20000,
-    ArityMismatch => 30000,
-    UnknownField => 40000,
-    UnhandledEffect => 50000,
-    DuplicateSym => 60000,
-    Unsupported => 70000,
-    ComptimeTrap => 80000,
-    BadLoopBreak => 90000,
-    MissingWitness => 100000,
-    AmbiguousWitness => 110000
-  };
-  return base + (e.span.start as u64);
-};
-
-let run_sema_stage = func(ast: Mut(AstModule()), text: Slice(u8), target_os: Os, sema_al: Allocator::Self, hir_out: Mut(HirModule), res_out: Mut(RunResult)) -> bool {
-  let sm0: u64 = trace::span_begin();
-  let ok: bool = handle check_module_with_target_alloc(ast, text, target_os, sema_al) with {
-    return(hir) => {
-      trace::span_end("sema", "compiler", sm0, 0);
-  trace::sample_resources();
-      if hir.failed {
-        HirModule::deinit(mut_of(hir));
-        deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
-        false
-      } else { deref(hir_out) = reloc(hir);
-        true }
-    },
-    oom(_) => {
-      trace::span_end("sema", "compiler", sm0, 0);
-  trace::sample_resources();
-      diag::emit_msg("sema", "Out of memory during semantic analysis");
-      deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
-      false
-    },
-    fail(e) => {
-      trace::span_end("sema", "compiler", sm0, 0);
-  trace::sample_resources();
-      let code: u64 = sema_err_code(e);
-      deref(res_out) = RunResult { ok: false, stage: 4, value: code };
-      false
-    }
-  };
-  AstModule()::deinit(ast);
-  return ok;
-};
-
-let parse_err_pos = func(e: ParseErr) -> u64 {
-  return match e {
-    UnexpectedToken(sp) => sp.start as u64,
-    UnexpectedEof(sp) => sp.start as u64,
-    ExpectedIdent(sp) => sp.start as u64,
-    ExpectedPunct(sp) => sp.start as u64,
-    InvalidExpr(sp) => sp.start as u64,
-    _ => 99999
-  };
-};
-
-let run_parse_stage = func(expanded: Mut(RawAst()), text: Slice(u8), al: Allocator::Self, ast_out: Mut(AstModule()), res_out: Mut(RunResult)) -> bool {
-  let tp0: u64 = trace::span_begin();
-  let ok: bool = handle parse(expanded, text, al) with {
-    return(ast) => { trace::span_end("parse", "compiler", tp0, 0);
-      deref(ast_out) = reloc(ast);
-      true },
-    oom(_) => {
-      trace::span_end("parse", "compiler", tp0, 0);
-  trace::sample_resources();
-      diag::emit_msg("parse", "Out of memory during parsing");
-      deref(res_out) = RunResult { ok: false, stage: 3, value: 1 };
-      false
-    },
-    fail(e) => {
-      trace::span_end("parse", "compiler", tp0, 0);
-  trace::sample_resources();
-      deref(res_out) = RunResult { ok: false, stage: 3, value: parse_err_pos(e) };
-      false
-    }
-  };
-  RawAst()::deinit(expanded);
-  return ok;
-};
-
-let run_expand_body = func(raw: Ref(RawAst()), text: Slice(u8), al: Allocator::Self, text_out: Mut(Slice(u8))) !{ OomErr, SyntaxFail, ExpandFail } -> RawAst() {
-  return expand_with_macros(raw, text, al, text_out);
-};
-
-let run_expand_stage = func(raw: Mut(RawAst()), text: Slice(u8), al: Allocator::Self, exp_out: Mut(RawAst()), text_out: Mut(Slice(u8)), res_out: Mut(RunResult)) -> bool {
-  deref(text_out) = text;
-  let te0: u64 = trace::span_begin();
-  let ok: bool = handle run_expand_body(raw, text, al, text_out) with {
-    return(expanded) => { trace::span_end("expand", "compiler", te0, 0);
-      deref(exp_out) = reloc(expanded);
-      true },
-    oom(_) => {
-      trace::span_end("expand", "compiler", te0, 0);
-  trace::sample_resources();
-      diag::emit_msg("expand", "Out of memory during macro expansion");
-      deref(res_out) = RunResult { ok: false, stage: 2, value: 1 };
-      false
-    },
-    fail(_) => {
-      trace::span_end("expand", "compiler", te0, 0);
-  trace::sample_resources();
-      deref(res_out) = RunResult { ok: false, stage: 2, value: 2 };
-      false
-    }
-  };
-  RawAst()::deinit(raw);
-  return ok;
-};
-
-let compile_unit_to_ir_ex = func(
-effective: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult),
-allow_inner_pool: bool, is_lib_emit: bool, lib_sym_pool: Mut(Vec(u8))
-) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
-  let rewritten: Slice(u8) = effective;
-  let src: SourceId = SourceId { idx: 0 };
-  let cur: SliceCursor = SliceCursor::new(rewritten);
-  let raw_arena: ChunkArena = ChunkArena::new();
-  let raw_al: Allocator::Self = ChunkArena::allocator(mut_of(raw_arena));
-  let td: u64 = trace::span_begin();
-  let raw: RawAst() = RawAst()::empty(src, raw_al);
-  let rd_ok: bool = handle read(src, mut_of(cur), raw_al) with {
-    return(r) => { raw = reloc(r);
-      true },
-    oom(_) => {
-      deref(res_out) = RunResult { ok: false, stage: 1, value: 1 };
-      false
-    },
-    fail(_) => {
-      deref(res_out) = RunResult { ok: false, stage: 1, value: 2 };
-      false
-    }
-  };
-  trace::span_end("read", "compiler", td, 0);
-  if rd_ok == false { RawAst()::deinit(mut_of(raw));
-    ChunkArena::drop(mut_of(raw_arena));
-    return false;
-  }
-  let expanded: RawAst() = RawAst()::empty(src, raw_al);
-  let has_macros: bool = has_macro_decls(ref_of(raw), rewritten);
-  let exp_text: Slice(u8) = rewritten;
-  if has_macros {
-    if run_expand_stage(mut_of(raw), rewritten, raw_al, mut_of(expanded), mut_of(exp_text), res_out) == false {
-      ChunkArena::drop(mut_of(raw_arena));
-      return false;
-    }
-  }
-  let ast_arena: ChunkArena = ChunkArena::new();
-  let ast_al: Allocator::Self = ChunkArena::allocator(mut_of(ast_arena));
-  let ast: AstModule() = AstModule()::with_alloc(src, ast_al);
-  let parse_in: Mut(RawAst()) = if has_macros { mut_of(expanded) } else { mut_of(raw) };
-  if run_parse_stage(parse_in, exp_text, ast_al, mut_of(ast), res_out) == false {
-    if has_macros == false { RawAst()::deinit(mut_of(raw));
-    }
-    ChunkArena::drop(mut_of(raw_arena));
-    ChunkArena::drop(mut_of(ast_arena));
-    return false;
-  }
-  if has_macros == false { RawAst()::deinit(mut_of(raw));
-  }
-  ChunkArena::drop(mut_of(raw_arena));
-  let sema_arena: ChunkArena = ChunkArena::new();
-  let sema_al: Allocator::Self = ChunkArena::allocator(mut_of(sema_arena));
-  let hir: HirModule = HirModule::with_alloc(sema_al);
-  if run_sema_stage(mut_of(ast), exp_text, target_os, sema_al, mut_of(hir), res_out) == false {
-    ChunkArena::drop(mut_of(ast_arena));
-    ChunkArena::drop(mut_of(sema_arena));
-    return false;
-  }
-  ChunkArena::drop(mut_of(ast_arena));
-  let lib_syms: Vec(Slice(u8)) = Vec(Slice(u8))::new();
-  let use_prebuilt: bool = (is_lib_emit == false) and (is_null(prebuilt_libs) == false);
-  if is_lib_emit or use_prebuilt {
-    libcache::build_fn_lib_syms(ref_of(hir), exp_text, mut_of(lib_syms), lib_sym_pool);
-    if use_prebuilt {
-      for fi in 0..hir.fn_count() {
-        let matched: Slice(u8) = libcache::lib_table_find_sym(prebuilt_libs, lib_syms.get(fi as u64));
-        if matched.len > 0 {
-          let hf_m: Mut(HirFn) = hir.fns.get_mut(fi as u64);
-          hf_m.is_extern = true;
-          hf_m.link_name = matched;
-        }
-      };
-    }
-  }
-  let use_pool: bool = false;
-  if allow_inner_pool {
-    if hir.fn_count() >= (128 as u32) { use_pool = true;
-    }
-  }
-  let shared_p: Option(Mut(pool::ThreadPool)) = if use_pool { Option(Mut(pool::ThreadPool))::some(pool::pool_new(os::cpu_count(), 32)) } else { Option(Mut(pool::ThreadPool))::none() };
-  if run_after_lower(mut_of(hir), exp_text, entry, mod_prefix, ir_out, res_out, use_pool, shared_p) == false {
-    lib_syms.drop();
-    ChunkArena::drop(mut_of(sema_arena));
-    if let Some(sp) = shared_p { pool::pool_shutdown(sp); }
-    return false;
-  }
-  ChunkArena::drop(mut_of(sema_arena));
-  if is_lib_emit {
-    let np_lib: u64 = ir_out.procs.len();
-    for pi in 0..np_lib {
-      if pi < lib_syms.len() {
-        let lsym: Slice(u8) = lib_syms.get(pi);
-        if lsym.len > 0 {
-          let pr: Ref(Proc) = ir_out.procs.get_ref(pi);
-          if (pr.is_extern == false) and libcache::proc_is_lib_exportable(ref_of(deref(ir_out)), pr) {
-            ir_out.procs.get_mut(pi).link_name = lsym;
-          }
-        }
-      }
-    };
-  }
-  lib_syms.drop();
-  if use_prebuilt {
-    for ai in 0..prebuilt_libs.archives.len() {
-      ir_out.link_libs.push(prebuilt_libs.archives.get(ai));
-    };
-    for li in 0..prebuilt_libs.links.len() {
-      ir_out.link_libs.push(prebuilt_libs.links.get(li));
-    };
-  }
-  let vrc: u64 = run_verify_opt(ir_out, entry, use_pool, shared_p);
-  if let Some(sp) = shared_p { pool::pool_shutdown(sp); }
-  if vrc != 0 {
-    deref(res_out) = RunResult { ok: false, stage: 6, value: vrc };
-    return false;
-  }
-  return true;
-};
-
-let compile_unit_to_ir = func(
-effective: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult),
-allow_inner_pool: bool
-) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
-  let dummy_pool: Vec(u8) = Vec(u8)::new();
-  let ok: bool = compile_unit_to_ir_ex(effective, entry, mod_prefix, target_os, ir_out, res_out, allow_inner_pool, false, mut_of(dummy_pool));
-  dummy_pool.drop();
-  return ok;
-};
-
-pub let compile_to_ir_ex = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult), is_lib_emit: bool, lib_sym_pool: Mut(Vec(u8))) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
-  let effective: Slice(u8) = text;
-  let load_ok: bool = true;
-  if loader::has_import(text) {
-    let tl: u64 = trace::span_begin();
-    load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
-    trace::span_end("loader", "compiler", tl, 0);
-    trace::sample_resources();
-  }
-  if load_ok == false {
-    diag::emit_msg("loader", "Failed to load or bundle import");
-    deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
-    return false;
-  }
-  return compile_unit_to_ir_ex(effective, entry, "", target_os, ir_out, res_out, true, is_lib_emit, lib_sym_pool);
-};
-
-pub let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
-  let dummy_pool: Vec(u8) = Vec(u8)::new();
-  let ok: bool = compile_to_ir_ex(text, entry, target_os, ir_out, res_out, false, mut_of(dummy_pool));
-  dummy_pool.drop();
-  return ok;
-};
-
-let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: Slice(u8), target_os: Os) -> bool {
-  let is_wasm: bool = target_os == Os::Wasm;
-  if out_path.len > 0 {
-    let fp: Mut(u8) = fs::open_handle(out_path, "wb");
-    if is_null(fp) { diag::emit_msg("c99", "Failed to open output file");
-      return false;
-    }
-    let ce0: u64 = trace::span_begin();
-    let ok: bool = @{ out_fp: fp } {
-      let emitted: bool = handle c99::emit_module_for_target(ir, entry, is_wasm) ?{ out: FileSink } with {
-        return(v) => { trace::span_end("c99_emit", "compiler", ce0, 0);
-          v },
-        oom(_) => { trace::span_end("c99_emit", "compiler", ce0, 0);
-          diag::emit_msg("c99", "Out of memory during C99 emission");
-          false }
-      };
-      file_sink_flush();
-      emitted
-    };
-    fs::close_handle(fp);
-    return ok;
-  }
-  let cs0: u64 = trace::span_begin();
-  return @{ out_fp: null_ref(Mut(u8)) } {
-    handle c99::emit_module_for_target(ir, entry, is_wasm) ?{ out: FileSink } with {
-      return(v) => { trace::span_end("c99_emit", "compiler", cs0, 0);
-        v },
-      oom(_) => { trace::span_end("c99_emit", "compiler", cs0, 0);
-        diag::emit_msg("c99", "Out of memory during C99 emission");
-        false }
-    }
-  };
-};
-
-pub {
   let run_vm = func(text: Slice(u8), entry: Slice(u8)) @{ cli_env } -> RunResult {
     let ir: IrModule = IrModule::new();
     let res: RunResult = RunResult { ok: false, stage: 6, value: 0 };
@@ -554,21 +67,6 @@ pub {
     }
     IrModule::deinit(mut_of(ir));
     return res;
-  };
-
-  let write_link_libs = func(ir: Ref(IrModule), links_path: Slice(u8)) !{ OomErr } -> bool {
-    if links_path.len == 0 { return true;
-    }
-    let buf: Vec(u8) = Vec(u8)::new();
-    for i in 0..deref(ir).link_libs.len() {
-      let lib: Slice(u8) = deref(ir).link_libs.get(i);
-      for j in 0..lib.len { buf.push(lib[j]);
-      };
-      buf.push(10);
-    };
-    let ok: bool = fs::write_bytes(links_path, buf.as_slice());
-    buf.drop();
-    return ok;
   };
 
   let emit_lir_with_report = func(text: Slice(u8), entry: Slice(u8), out_path: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env } -> bool {
@@ -593,12 +91,6 @@ pub {
     buf.drop();
     IrModule::deinit(mut_of(ir));
     return ok;
-  };
-
-  let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
-    out.clear();
-    for i in 0..prefix.len { out.push(prefix[i]); };
-    for i in 0..ext.len { out.push(ext[i]); };
   };
 
   let emit_lib_with_report = func(text: Slice(u8), out_prefix: Slice(u8), target_os: Os, res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } -> bool {
@@ -626,24 +118,24 @@ pub {
     }
     if ok {
       let cc_cmd: process::Command::Self = process::Command::new(Path::new("clang"))
-        .arg("-O2").arg("-c")
-        .arg_bytes(c_path.as_slice())
-        .arg("-o")
-        .arg_bytes(o_path.as_slice());
+      .arg("-O2").arg("-c")
+      .arg_bytes(c_path.as_slice())
+      .arg("-o")
+      .arg_bytes(o_path.as_slice());
       let rc_cc: u64 = process::run(cc_cmd);
       if rc_cc != 0 { ok = false; }
     }
     if ok {
       let ar_cmd: process::Command::Self = process::Command::new(Path::new("llvm-ar"))
-        .arg("rcs")
-        .arg_bytes(a_path.as_slice())
-        .arg_bytes(o_path.as_slice());
+      .arg("rcs")
+      .arg_bytes(a_path.as_slice())
+      .arg_bytes(o_path.as_slice());
       let rc_ar: u64 = process::run(ar_cmd);
       if rc_ar != 0 {
         let ar2: process::Command::Self = process::Command::new(Path::new("ar"))
-          .arg("rcs")
-          .arg_bytes(a_path.as_slice())
-          .arg_bytes(o_path.as_slice());
+        .arg("rcs")
+        .arg_bytes(a_path.as_slice())
+        .arg_bytes(o_path.as_slice());
         if process::run(ar2) != 0 { ok = false; }
       }
     }
@@ -713,41 +205,531 @@ pub {
     IrModule::deinit(mut_of(ir));
     return ok;
   };
+
+  let emit_graph_with_report = func(
+    text: Slice(u8), out_path: Slice(u8), as_sql: bool, target_os: Os, res_out: Mut(RunResult)
+  ) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+    let effective: Slice(u8) = text;
+    let load_ok: bool = true;
+    if loader::has_import(text) {
+      load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
+    }
+    if load_ok == false {
+      diag::emit_msg("loader", "Failed to load or bundle import");
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
+      return false;
+    }
+    let src: SourceId = SourceId { idx: 0 };
+    let cur: SliceCursor = SliceCursor::new(effective);
+    let raw_arena: ChunkArena = ChunkArena::new();
+    let raw_al: Allocator::Self = ChunkArena::allocator(mut_of(raw_arena));
+    let raw: RawAst() = RawAst()::empty(src, raw_al);
+    let rd_ok: bool = handle read(src, mut_of(cur), raw_al) with {
+      return(r) => {
+        raw = reloc(r);
+        true },
+      oom(_) => {
+        deref(res_out) = RunResult { ok: false, stage: 1, value: 1 };
+        false },
+      fail(_) => {
+        deref(res_out) = RunResult { ok: false, stage: 1, value: 2 };
+        false }
+    };
+    if rd_ok == false {
+      RawAst()::deinit(mut_of(raw));
+      ChunkArena::drop(mut_of(raw_arena));
+      return false;
+    }
+    let expanded: RawAst() = RawAst()::empty(src, raw_al);
+    let has_macros: bool = has_macro_decls(ref_of(raw), effective);
+    let exp_text: Slice(u8) = effective;
+    if has_macros {
+      if run_expand_stage(mut_of(raw), effective, raw_al, mut_of(expanded), mut_of(exp_text), res_out) == false {
+        ChunkArena::drop(mut_of(raw_arena));
+        return false;
+      }
+    }
+    let ast_arena: ChunkArena = ChunkArena::new();
+    let ast_al: Allocator::Self = ChunkArena::allocator(mut_of(ast_arena));
+    let ast: AstModule() = AstModule()::with_alloc(src, ast_al);
+    let parse_in: Mut(RawAst()) = if has_macros { mut_of(expanded) } else { mut_of(raw) };
+    if run_parse_stage(parse_in, exp_text, ast_al, mut_of(ast), res_out) == false {
+      if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+      ChunkArena::drop(mut_of(raw_arena));
+      ChunkArena::drop(mut_of(ast_arena));
+      return false;
+    }
+    if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+    ChunkArena::drop(mut_of(raw_arena));
+    let sema_arena: ChunkArena = ChunkArena::new();
+    let sema_al: Allocator::Self = ChunkArena::allocator(mut_of(sema_arena));
+    let hir: HirModule = HirModule::with_alloc(sema_al);
+    if run_sema_stage(mut_of(ast), exp_text, target_os, sema_al, mut_of(hir), res_out) == false {
+      ChunkArena::drop(mut_of(ast_arena));
+      ChunkArena::drop(mut_of(sema_arena));
+      return false;
+    }
+    ChunkArena::drop(mut_of(ast_arena));
+    let gbuf: Vec(u8) = Vec(u8)::new();
+    if as_sql {
+      graph::emit_graph_sql(ref_of(hir), exp_text, mut_of(gbuf));
+    } else {
+      graph::emit_graph_jsonl(ref_of(hir), exp_text, mut_of(gbuf));
+    }
+    HirModule::deinit(mut_of(hir));
+    ChunkArena::drop(mut_of(sema_arena));
+    let wrote: bool = if out_path.len > 0 {
+      fs::write_bytes(out_path, gbuf.as_slice())
+    } else {
+      io::print(gbuf.as_slice());
+      true
+    };
+    gbuf.drop();
+    return wrote;
+  };
+
+  let emit_tidy_with_report = func(
+    text: Slice(u8), out_path: Slice(u8), as_json: bool, want_fix: bool, target_os: Os, res_out: Mut(RunResult)
+  ) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+    let effective: Slice(u8) = text;
+    let load_ok: bool = true;
+    if loader::has_import(text) {
+      load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
+    }
+    if load_ok == false {
+      diag::emit_msg("loader", "Failed to load or bundle import");
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
+      return false;
+    }
+    let src: SourceId = SourceId { idx: 0 };
+    let cur: SliceCursor = SliceCursor::new(effective);
+    let raw_arena: ChunkArena = ChunkArena::new();
+    let raw_al: Allocator::Self = ChunkArena::allocator(mut_of(raw_arena));
+    let raw: RawAst() = RawAst()::empty(src, raw_al);
+    let rd_ok: bool = handle read(src, mut_of(cur), raw_al) with {
+      return(r) => {
+        raw = reloc(r);
+        true },
+      oom(_) => {
+        deref(res_out) = RunResult { ok: false, stage: 1, value: 1 };
+        false },
+      fail(_) => {
+        deref(res_out) = RunResult { ok: false, stage: 1, value: 2 };
+        false }
+    };
+    if rd_ok == false {
+      RawAst()::deinit(mut_of(raw));
+      ChunkArena::drop(mut_of(raw_arena));
+      return false;
+    }
+    let expanded: RawAst() = RawAst()::empty(src, raw_al);
+    let has_macros: bool = has_macro_decls(ref_of(raw), effective);
+    let exp_text: Slice(u8) = effective;
+    if has_macros {
+      if run_expand_stage(mut_of(raw), effective, raw_al, mut_of(expanded), mut_of(exp_text), res_out) == false {
+        ChunkArena::drop(mut_of(raw_arena));
+        return false;
+      }
+    }
+    let ast_arena: ChunkArena = ChunkArena::new();
+    let ast_al: Allocator::Self = ChunkArena::allocator(mut_of(ast_arena));
+    let ast: AstModule() = AstModule()::with_alloc(src, ast_al);
+    let parse_in: Mut(RawAst()) = if has_macros { mut_of(expanded) } else { mut_of(raw) };
+    if run_parse_stage(parse_in, exp_text, ast_al, mut_of(ast), res_out) == false {
+      if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+      ChunkArena::drop(mut_of(raw_arena));
+      ChunkArena::drop(mut_of(ast_arena));
+      return false;
+    }
+    if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+    ChunkArena::drop(mut_of(raw_arena));
+
+    let tbuf: Vec(u8) = Vec(u8)::new();
+    let issue_count: u64 = 0;
+    if want_fix {
+      run_tidy_fix_files(ref_of(ast), exp_text, current_src_path, mut_of(tbuf));
+      AstModule()::deinit(mut_of(ast));
+      ChunkArena::drop(mut_of(ast_arena));
+      let wrote: bool = if out_path.len > 0 {
+        fs::write_bytes(out_path, tbuf.as_slice())
+      } else {
+        io::print(tbuf.as_slice());
+        true
+      };
+      tbuf.drop();
+      return wrote;
+    }
+    tidy::emit_ast_tidy(ref_of(ast), exp_text, current_src_path, as_json, mut_of(tbuf), mut_of(issue_count));
+
+    let sema_arena: ChunkArena = ChunkArena::new();
+    let sema_al: Allocator::Self = ChunkArena::allocator(mut_of(sema_arena));
+    let hir: HirModule = HirModule::with_alloc(sema_al);
+    if run_sema_stage(mut_of(ast), exp_text, target_os, sema_al, mut_of(hir), res_out) == false {
+      tbuf.drop();
+      ChunkArena::drop(mut_of(ast_arena));
+      ChunkArena::drop(mut_of(sema_arena));
+      return false;
+    }
+    ChunkArena::drop(mut_of(ast_arena));
+
+    tidy::emit_hir_tidy(ref_of(hir), exp_text, current_src_path, as_json, mut_of(tbuf), mut_of(issue_count));
+    tidy::emit_tidy_summary(issue_count, as_json, mut_of(tbuf));
+
+    HirModule::deinit(mut_of(hir));
+    ChunkArena::drop(mut_of(sema_arena));
+    let wrote: bool = if out_path.len > 0 {
+      fs::write_bytes(out_path, tbuf.as_slice())
+    } else {
+      io::print(tbuf.as_slice());
+      true
+    };
+    tbuf.drop();
+    return wrote;
+  };
 };
 
-pub let emit_graph_with_report = func(
-  text: Slice(u8), out_path: Slice(u8), as_sql: bool, target_os: Os, res_out: Mut(RunResult)
+context out_fp: Mut(u8) = null_ref(Mut(u8));
+
+let FileBuf = struct {
+  buf: Mut(u8),
+  len: u64,
+  cap: u64,
+};
+
+let file_buf: FileBuf = FileBuf { buf: null_ref(Mut(u8)), len: 0, cap: 0 };
+
+let file_sink_flush = func() @{ out_fp } {
+  let fb: Mut(FileBuf) = mut_of(file_buf);
+  if (deref(fb).len > 0) and (is_null(out_fp) == false) {
+    let s: Slice(u8) = make_slice(Slice(u8), ptr_cast(Ref(u8), deref(fb).buf), deref(fb).len);
+    let _w: u64 = fs::write_handle(out_fp, s);
+    deref(fb).len = 0;
+  }
+};
+
+let FileSink: Sink = module {
+  pub let write = func(s: Slice(u8)) @{ out_fp } -> () {
+    if s.len == 0 { return; }
+    if is_null(out_fp) {
+      io::print(s);
+      return;
+    }
+    let fb: Mut(FileBuf) = mut_of(file_buf);
+    if is_null(deref(fb).buf) {
+      let cap: u64 = 262144;
+      let raw: u64 = mem::alloc_bytes(cap);
+      if raw == 0 {
+        let _w: u64 = fs::write_handle(out_fp, s);
+        return;
+      }
+      deref(fb).buf = ptr_cast(Mut(u8), raw);
+      deref(fb).cap = cap;
+      deref(fb).len = 0;
+    }
+    if s.len >= deref(fb).cap {
+      file_sink_flush();
+      let _w: u64 = fs::write_handle(out_fp, s);
+      return;
+    }
+    if (deref(fb).len + s.len) > deref(fb).cap {
+      file_sink_flush();
+    }
+    mem::copy_bytes(deref(fb).buf + deref(fb).len, s.ptr, s.len);
+    deref(fb).len = deref(fb).len + s.len;
+  };
+};
+
+let select_opt_policy = func() @{ cli_env } -> OptPolicy {
+  let strip: bool = cli::has("--opt");
+  if cli::has("--O0") { return policy_fast(); }
+  if cli::has("--O2") { return policy_full(true); }
+  if cli::has("--O1") { return policy_vm(strip); }
+  if cli::has("--emit-lir") { return policy_vm(strip); }
+  if strip { return policy_full(true); }
+  return policy_vm(false);
+};
+
+let do_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p_opt: Option(Mut(pool::ThreadPool))) @{ cli_env } !{ OomErr, VerifyErr } -> u64 {
+  if cli::has("--skip-verify") == false {
+    let tv0: u64 = trace::span_begin();
+    verify_module_with_pool(ir, use_pool, p_opt);
+    trace::span_end("verify", "compiler", tv0, 0);
+  };
+
+  let to0: u64 = trace::span_begin();
+  let pol: OptPolicy = select_opt_policy();
+  if use_pool {
+    if let Some(p) = p_opt { optimize_module_with_policy_pool(ir, entry, pol, p); }
+    else { optimize_module_with_policy(ir, entry, pol); }
+  } else {
+    optimize_module_with_policy(ir, entry, pol);
+  }
+  trace::span_end("opt", "compiler", to0, 0);
+  if trace::trace_is_enabled() {
+    let n_insts: u64 = 0;
+    let n_const: u64 = 0;
+    let n_lea: u64 = 0;
+    let n_load: u64 = 0;
+    let n_store: u64 = 0;
+    let n_alloca: u64 = 0;
+    let n_data_bytes: u64 = 0;
+    for di in 0..ir.datas.len() {
+      let ds: Ref(DataSeg) = ir.datas.get_ref(di);
+      n_data_bytes = n_data_bytes + ds.bytes.len();
+    };
+    for pi in 0..ir.procs.len() {
+      let pr: Ref(Proc) = ir.procs.get_ref(pi);
+      for ii in 0..pr.insts.len() {
+        let ins: Ref(Inst) = pr.insts.get_ref(ii);
+        n_insts = n_insts + 1;
+        if ins.op == Op::Const { n_const = n_const + 1; }
+        else if ins.op == Op::Lea { n_lea = n_lea + 1; }
+        else if ins.op == Op::Load { n_load = n_load + 1; }
+        else if ins.op == Op::Store { n_store = n_store + 1; }
+        else if ins.op == Op::Alloca { n_alloca = n_alloca + 1; }
+      };
+    };
+    trace::counter("ir_procs", ir.procs.len());
+    trace::counter("ir_insts", n_insts);
+    trace::counter("ir_data_bytes", n_data_bytes);
+    trace::counter("ir_const", n_const);
+    trace::counter("ir_lea", n_lea);
+    trace::counter("ir_load", n_load);
+    trace::counter("ir_store", n_store);
+    trace::counter("ir_alloca", n_alloca);
+    trace::sample_resources();
+  }
+  return 0;
+};
+
+let run_verify_opt = func(ir: Mut(IrModule), entry: Slice(u8), use_pool: bool, p: Option(Mut(pool::ThreadPool))) @{ cli_env } -> u64 {
+  return handle do_verify_opt(ir, entry, use_pool, p) with {
+    return(v) => v,
+    oom(_) => 1,
+    fail(vf) => {
+      let vp: Ref(Proc) = ir.procs.get_ref(vf.proc_id);
+      diag::emit_msg("verify", verify_err_kind(vf.err));
+      diag::emit_msg("verify", vp.name);
+      diag::emit_msg_u64("verify", "pc", vf.pc);
+      100 + vf.pc
+    }
+  };
+};
+
+let do_sched = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut(RunResult)) !{ OomErr, VmTrap } -> u64 {
+  let limits: Limits = Limits { fuel_slice: 100000, max_call_depth: 64, stack_cap: 65536, heap_cap: 131072 };
+
+  let empty_args: Slice(u64) = make_slice(Slice(u64), null_ref(Ref(u64)), 0);
+  let out: SliceOutcome = Sched::apply(ir, deref(entry), empty_args, limits);
+  match out {
+    Done(val) => {
+      deref(res_out) = RunResult { ok: true, stage: 0, value: val };
+    },
+    FuelSlice => {
+      diag::emit_msg("vm", "FuelSlice exhausted");
+      deref(res_out) = RunResult { ok: false, stage: 7, value: 1 };
+    },
+    Blocked(_) => {
+      diag::emit_msg("vm", "Blocked (no entry or waiting on endpoint)");
+      deref(res_out) = RunResult { ok: false, stage: 7, value: 2 };
+    },
+    Trapped(tr) => {
+      diag::emit_msg("vm", "Trapped");
+      deref(res_out) = RunResult { ok: false, stage: 7, value: tr.pc };
+    }
+  };
+  return 0;
+};
+
+let run_sched_only = func(ir: Ref(IrModule), entry: Ref(Slice(u8)), res_out: Mut(RunResult)) -> u64 {
+  return handle do_sched(ir, entry, res_out) with {
+    return(v) => v,
+    oom(_) => 99,
+    fail(tr) => {
+      deref(res_out) = RunResult { ok: false, stage: 8, value: tr.pc };
+      100 + tr.pc
+    }
+  };
+};
+
+let run_after_lower = func(hir: Mut(HirModule), text: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), ir_out: Mut(IrModule), res_out: Mut(RunResult), use_pool: bool, p: Option(Mut(pool::ThreadPool))) -> bool {
+  let tl0: u64 = trace::span_begin();
+  let ok: bool = handle lower_module_with_prefix(hir, mod_prefix, use_pool, p) with {
+    return(ir) => {
+      trace::span_end("lower", "compiler", tl0, 0);
+      deref(ir_out) = reloc(ir);
+      true },
+    oom(_) => {
+      trace::span_end("lower", "compiler", tl0, 0);
+      trace::sample_resources();
+      diag::emit_msg("lower", "Out of memory during lowering");
+      deref(res_out) = RunResult { ok: false, stage: 5, value: 1 };
+      false
+    },
+    fail(e) => {
+      trace::span_end("lower", "compiler", tl0, 0);
+      trace::sample_resources();
+      diag::emit_span("lower", lower_err_kind(e), text, lower_err_pos(e));
+      deref(res_out) = RunResult { ok: false, stage: 5, value: 2 };
+      false
+    }
+  };
+  HirModule::deinit(hir);
+  return ok;
+};
+
+let sema_err_code = func(e: SemaErr) -> u64 {
+  let base: u64 = match e.kind {
+    UnknownIdent => 10000,
+    TypeMismatch => 20000,
+    ArityMismatch => 30000,
+    UnknownField => 40000,
+    UnhandledEffect => 50000,
+    DuplicateSym => 60000,
+    Unsupported => 70000,
+    ComptimeTrap => 80000,
+    BadLoopBreak => 90000,
+    MissingWitness => 100000,
+    AmbiguousWitness => 110000
+  };
+  return base + (e.span.start as u64);
+};
+
+let run_sema_stage = func(ast: Mut(AstModule()), text: Slice(u8), target_os: Os, sema_al: Allocator::Self, hir_out: Mut(HirModule), res_out: Mut(RunResult)) -> bool {
+  let sm0: u64 = trace::span_begin();
+  let ok: bool = handle check_module_with_target_alloc(ast, text, target_os, sema_al) with {
+    return(hir) => {
+      trace::span_end("sema", "compiler", sm0, 0);
+      trace::sample_resources();
+      if hir.failed {
+        HirModule::deinit(mut_of(hir));
+        deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
+        false
+      } else {
+        deref(hir_out) = reloc(hir);
+        true }
+    },
+    oom(_) => {
+      trace::span_end("sema", "compiler", sm0, 0);
+      trace::sample_resources();
+      diag::emit_msg("sema", "Out of memory during semantic analysis");
+      deref(res_out) = RunResult { ok: false, stage: 4, value: 1 };
+      false
+    },
+    fail(e) => {
+      trace::span_end("sema", "compiler", sm0, 0);
+      trace::sample_resources();
+      let code: u64 = sema_err_code(e);
+      deref(res_out) = RunResult { ok: false, stage: 4, value: code };
+      false
+    }
+  };
+  AstModule()::deinit(ast);
+  return ok;
+};
+
+let parse_err_pos = func(e: ParseErr) -> u64 {
+  return match e {
+    UnexpectedToken(sp) => sp.start as u64,
+    UnexpectedEof(sp) => sp.start as u64,
+    ExpectedIdent(sp) => sp.start as u64,
+    ExpectedPunct(sp) => sp.start as u64,
+    InvalidExpr(sp) => sp.start as u64,
+    _ => 99999
+  };
+};
+
+let run_parse_stage = func(expanded: Mut(RawAst()), text: Slice(u8), al: Allocator::Self, ast_out: Mut(AstModule()), res_out: Mut(RunResult)) -> bool {
+  let tp0: u64 = trace::span_begin();
+  let ok: bool = handle parse(expanded, text, al) with {
+    return(ast) => {
+      trace::span_end("parse", "compiler", tp0, 0);
+      deref(ast_out) = reloc(ast);
+      true },
+    oom(_) => {
+      trace::span_end("parse", "compiler", tp0, 0);
+      trace::sample_resources();
+      diag::emit_msg("parse", "Out of memory during parsing");
+      deref(res_out) = RunResult { ok: false, stage: 3, value: 1 };
+      false
+    },
+    fail(e) => {
+      trace::span_end("parse", "compiler", tp0, 0);
+      trace::sample_resources();
+      deref(res_out) = RunResult { ok: false, stage: 3, value: parse_err_pos(e) };
+      false
+    }
+  };
+  RawAst()::deinit(expanded);
+  return ok;
+};
+
+let run_expand_body = func(raw: Ref(RawAst()), text: Slice(u8), al: Allocator::Self, text_out: Mut(Slice(u8))) !{ OomErr, SyntaxFail, ExpandFail } -> RawAst() {
+  return expand_with_macros(raw, text, al, text_out);
+};
+
+let run_expand_stage = func(raw: Mut(RawAst()), text: Slice(u8), al: Allocator::Self, exp_out: Mut(RawAst()), text_out: Mut(Slice(u8)), res_out: Mut(RunResult)) -> bool {
+  deref(text_out) = text;
+  let te0: u64 = trace::span_begin();
+  let ok: bool = handle run_expand_body(raw, text, al, text_out) with {
+    return(expanded) => {
+      trace::span_end("expand", "compiler", te0, 0);
+      deref(exp_out) = reloc(expanded);
+      true },
+    oom(_) => {
+      trace::span_end("expand", "compiler", te0, 0);
+      trace::sample_resources();
+      diag::emit_msg("expand", "Out of memory during macro expansion");
+      deref(res_out) = RunResult { ok: false, stage: 2, value: 1 };
+      false
+    },
+    fail(_) => {
+      trace::span_end("expand", "compiler", te0, 0);
+      trace::sample_resources();
+      deref(res_out) = RunResult { ok: false, stage: 2, value: 2 };
+      false
+    }
+  };
+  RawAst()::deinit(raw);
+  return ok;
+};
+
+let compile_unit_to_ir_ex = func(
+  effective: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult),
+  allow_inner_pool: bool, is_lib_emit: bool, lib_sym_pool: Mut(Vec(u8))
 ) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
-  let effective: Slice(u8) = text;
-  let load_ok: bool = true;
-  if loader::has_import(text) {
-    load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
-  }
-  if load_ok == false {
-    diag::emit_msg("loader", "Failed to load or bundle import");
-    deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
-    return false;
-  }
+  let rewritten: Slice(u8) = effective;
   let src: SourceId = SourceId { idx: 0 };
-  let cur: SliceCursor = SliceCursor::new(effective);
+
+  let cur: SliceCursor = SliceCursor::new(rewritten);
   let raw_arena: ChunkArena = ChunkArena::new();
   let raw_al: Allocator::Self = ChunkArena::allocator(mut_of(raw_arena));
+  let td: u64 = trace::span_begin();
   let raw: RawAst() = RawAst()::empty(src, raw_al);
   let rd_ok: bool = handle read(src, mut_of(cur), raw_al) with {
-    return(r) => { raw = reloc(r); true },
-    oom(_) => { deref(res_out) = RunResult { ok: false, stage: 1, value: 1 }; false },
-    fail(_) => { deref(res_out) = RunResult { ok: false, stage: 1, value: 2 }; false }
+    return(r) => {
+      raw = reloc(r);
+      true },
+    oom(_) => {
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 1 };
+      false
+    },
+    fail(_) => {
+      deref(res_out) = RunResult { ok: false, stage: 1, value: 2 };
+      false
+    }
   };
+  trace::span_end("read", "compiler", td, 0);
   if rd_ok == false {
     RawAst()::deinit(mut_of(raw));
     ChunkArena::drop(mut_of(raw_arena));
     return false;
   }
   let expanded: RawAst() = RawAst()::empty(src, raw_al);
-  let has_macros: bool = has_macro_decls(ref_of(raw), effective);
-  let exp_text: Slice(u8) = effective;
+  let has_macros: bool = has_macro_decls(ref_of(raw), rewritten);
+  let exp_text: Slice(u8) = rewritten;
   if has_macros {
-    if run_expand_stage(mut_of(raw), effective, raw_al, mut_of(expanded), mut_of(exp_text), res_out) == false {
+    if run_expand_stage(mut_of(raw), rewritten, raw_al, mut_of(expanded), mut_of(exp_text), res_out) == false {
       ChunkArena::drop(mut_of(raw_arena));
       return false;
     }
@@ -757,12 +739,16 @@ pub let emit_graph_with_report = func(
   let ast: AstModule() = AstModule()::with_alloc(src, ast_al);
   let parse_in: Mut(RawAst()) = if has_macros { mut_of(expanded) } else { mut_of(raw) };
   if run_parse_stage(parse_in, exp_text, ast_al, mut_of(ast), res_out) == false {
-    if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+    if has_macros == false {
+      RawAst()::deinit(mut_of(raw));
+    }
     ChunkArena::drop(mut_of(raw_arena));
     ChunkArena::drop(mut_of(ast_arena));
     return false;
   }
-  if has_macros == false { RawAst()::deinit(mut_of(raw)); }
+  if has_macros == false {
+    RawAst()::deinit(mut_of(raw));
+  }
   ChunkArena::drop(mut_of(raw_arena));
   let sema_arena: ChunkArena = ChunkArena::new();
   let sema_al: Allocator::Self = ChunkArena::allocator(mut_of(sema_arena));
@@ -773,20 +759,242 @@ pub let emit_graph_with_report = func(
     return false;
   }
   ChunkArena::drop(mut_of(ast_arena));
-  let gbuf: Vec(u8) = Vec(u8)::new();
-  if as_sql {
-    graph::emit_graph_sql(ref_of(hir), exp_text, mut_of(gbuf));
-  } else {
-    graph::emit_graph_jsonl(ref_of(hir), exp_text, mut_of(gbuf));
+  let lib_syms: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let use_prebuilt: bool = (is_lib_emit == false) and (is_null(prebuilt_libs) == false);
+  if is_lib_emit or use_prebuilt {
+    libcache::build_fn_lib_syms(ref_of(hir), exp_text, mut_of(lib_syms), lib_sym_pool);
+    if use_prebuilt {
+      for fi in 0..hir.fn_count() {
+        let matched: Slice(u8) = libcache::lib_table_find_sym(prebuilt_libs, lib_syms.get(fi as u64));
+        if matched.len > 0 {
+          let hf_m: Mut(HirFn) = hir.fns.get_mut(fi as u64);
+          hf_m.is_extern = true;
+          hf_m.link_name = matched;
+        }
+      };
+    }
   }
-  HirModule::deinit(mut_of(hir));
+  let use_pool: bool = false;
+  if allow_inner_pool {
+    if hir.fn_count() >= (128 as u32) {
+      use_pool = true;
+    }
+  }
+  let shared_p: Option(Mut(pool::ThreadPool)) = if use_pool { Option(Mut(pool::ThreadPool))::some(pool::pool_new(os::cpu_count(), 32)) } else { Option(Mut(pool::ThreadPool))::none() };
+  if run_after_lower(mut_of(hir), exp_text, entry, mod_prefix, ir_out, res_out, use_pool, shared_p) == false {
+    lib_syms.drop();
+    ChunkArena::drop(mut_of(sema_arena));
+    if let Some(sp) = shared_p { pool::pool_shutdown(sp); }
+    return false;
+  }
   ChunkArena::drop(mut_of(sema_arena));
-  let wrote: bool = if out_path.len > 0 {
-    fs::write_bytes(out_path, gbuf.as_slice())
-  } else {
-    io::print(gbuf.as_slice());
-    true
-  };
-  gbuf.drop();
-  return wrote;
+  if is_lib_emit {
+    let np_lib: u64 = ir_out.procs.len();
+    for pi in 0..np_lib {
+      if pi < lib_syms.len() {
+        let lsym: Slice(u8) = lib_syms.get(pi);
+        if lsym.len > 0 {
+          let pr: Ref(Proc) = ir_out.procs.get_ref(pi);
+          if (pr.is_extern == false) and libcache::proc_is_lib_exportable(ref_of(deref(ir_out)), pr) {
+            ir_out.procs.get_mut(pi).link_name = lsym;
+          }
+        }
+      }
+    };
+  }
+  lib_syms.drop();
+  if use_prebuilt {
+    for ai in 0..prebuilt_libs.archives.len() {
+      ir_out.link_libs.push(prebuilt_libs.archives.get(ai));
+    };
+    for li in 0..prebuilt_libs.links.len() {
+      ir_out.link_libs.push(prebuilt_libs.links.get(li));
+    };
+  }
+  let vrc: u64 = run_verify_opt(ir_out, entry, use_pool, shared_p);
+  if let Some(sp) = shared_p { pool::pool_shutdown(sp); }
+  if vrc != 0 {
+    deref(res_out) = RunResult { ok: false, stage: 6, value: vrc };
+    return false;
+  }
+  return true;
 };
+
+let compile_unit_to_ir = func(
+  effective: Slice(u8), entry: Slice(u8), mod_prefix: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult),
+  allow_inner_pool: bool
+) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+  let dummy_pool: Vec(u8) = Vec(u8)::new();
+  let ok: bool = compile_unit_to_ir_ex(effective, entry, mod_prefix, target_os, ir_out, res_out, allow_inner_pool, false, mut_of(dummy_pool));
+  dummy_pool.drop();
+  return ok;
+};
+
+let compile_to_ir_ex = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult), is_lib_emit: bool, lib_sym_pool: Mut(Vec(u8))) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+  let effective: Slice(u8) = text;
+  let load_ok: bool = true;
+  if loader::has_import(text) {
+    let tl: u64 = trace::span_begin();
+    load_ok = loader::bundle_to_slice(text, current_src_path, mut_of(effective));
+    trace::span_end("loader", "compiler", tl, 0);
+    trace::sample_resources();
+  }
+  if load_ok == false {
+    diag::emit_msg("loader", "Failed to load or bundle import");
+    deref(res_out) = RunResult { ok: false, stage: 1, value: 3 };
+    return false;
+  }
+  return compile_unit_to_ir_ex(effective, entry, "", target_os, ir_out, res_out, true, is_lib_emit, lib_sym_pool);
+};
+
+let compile_to_ir = func(text: Slice(u8), entry: Slice(u8), target_os: Os, ir_out: Mut(IrModule), res_out: Mut(RunResult)) @{ cli_env, prebuilt_libs } !{ OomErr } -> bool {
+  let dummy_pool: Vec(u8) = Vec(u8)::new();
+  let ok: bool = compile_to_ir_ex(text, entry, target_os, ir_out, res_out, false, mut_of(dummy_pool));
+  dummy_pool.drop();
+  return ok;
+};
+
+let emit_c99_with_target = func(ir: Ref(IrModule), entry: Slice(u8), out_path: Slice(u8), target_os: Os) -> bool {
+  let is_wasm: bool = target_os == Os::Wasm;
+  if out_path.len > 0 {
+    let fp: Mut(u8) = fs::open_handle(out_path, "wb");
+    if is_null(fp) {
+      diag::emit_msg("c99", "Failed to open output file");
+      return false;
+    }
+    let ce0: u64 = trace::span_begin();
+    let ok: bool = @{ out_fp: fp } {
+      let emitted: bool = handle c99::emit_module_for_target(ir, entry, is_wasm) ?{ out: FileSink } with {
+        return(v) => {
+          trace::span_end("c99_emit", "compiler", ce0, 0);
+          v },
+        oom(_) => {
+          trace::span_end("c99_emit", "compiler", ce0, 0);
+          diag::emit_msg("c99", "Out of memory during C99 emission");
+          false }
+      };
+      file_sink_flush();
+      emitted
+    };
+    fs::close_handle(fp);
+    return ok;
+  }
+  let cs0: u64 = trace::span_begin();
+  return @{ out_fp: null_ref(Mut(u8)) } {
+    handle c99::emit_module_for_target(ir, entry, is_wasm) ?{ out: FileSink } with {
+      return(v) => {
+        trace::span_end("c99_emit", "compiler", cs0, 0);
+        v },
+      oom(_) => {
+        trace::span_end("c99_emit", "compiler", cs0, 0);
+        diag::emit_msg("c99", "Out of memory during C99 emission");
+        false }
+    }
+  };
+};
+
+let write_link_libs = func(ir: Ref(IrModule), links_path: Slice(u8)) !{ OomErr } -> bool {
+  if links_path.len == 0 {
+    return true;
+  }
+  let buf: Vec(u8) = Vec(u8)::new();
+  for i in 0..deref(ir).link_libs.len() {
+    let lib: Slice(u8) = deref(ir).link_libs.get(i);
+    for j in 0..lib.len {
+      buf.push(lib[j]);
+    };
+    buf.push(10);
+  };
+
+  let ok: bool = fs::write_bytes(links_path, buf.as_slice());
+  buf.drop();
+  return ok;
+};
+
+let make_ext_path = func(prefix: Slice(u8), ext: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  out.clear();
+  for i in 0..prefix.len { out.push(prefix[i]); };
+  for i in 0..ext.len { out.push(ext[i]); };
+};
+
+let has_fmt_str = func(s: Slice(u8)) -> bool {
+  if s.len < 2 { return false; }
+  for i in 0..(s.len - 1) {
+    if (s[i] == 'f') and (s[i + 1] == '"') {
+      let prev: u8 = if i == 0 { ' ' } else { s[i - 1] };
+      let is_ident_prev: bool = ((prev >= 'a') and (prev <= 'z')) or ((prev >= 'A') and (prev <= 'Z')) or (prev == '_');
+      if is_ident_prev == false { return true; }
+    }
+  };
+  return false;
+};
+
+let try_fix_one_file = func(
+  fpath: Slice(u8), used_exports: Ref(Vec(tidy::ExportEntry)), out: Mut(Vec(u8))
+) !{ OomErr } {
+  let fbuf: Vec(u8) = Vec(u8)::new();
+  if fs::read_all_file(fpath, mut_of(fbuf)) == false {
+    fbuf.drop();
+    return; }
+  let ftext: Slice(u8) = fbuf.as_slice();
+  if has_fmt_str(ftext) {
+    out.extend_slice("tidy-fix: skip (macro f-string) ");
+    out.extend_slice(fpath);
+    out.push('\n');
+    fbuf.drop();
+    return;
+  }
+  let fsrc: SourceId = SourceId { idx: 0 };
+
+  let fcur: SliceCursor = SliceCursor::new(ftext);
+  let fra: ChunkArena = ChunkArena::new();
+  let fral: Allocator::Self = ChunkArena::allocator(mut_of(fra));
+  let fraw: RawAst() = RawAst()::empty(fsrc, fral);
+  let frd_ok: bool = handle read(fsrc, mut_of(fcur), fral) with {
+    return(r) => {
+      fraw = reloc(r);
+      true },
+    oom(_) => false,
+    fail(_) => false
+  };
+  if (frd_ok == false) or has_macro_decls(ref_of(fraw), ftext) {
+    RawAst()::deinit(mut_of(fraw));
+    ChunkArena::drop(mut_of(fra));
+    fbuf.drop();
+    return;
+  }
+  let fa: ChunkArena = ChunkArena::new();
+  let fal: Allocator::Self = ChunkArena::allocator(mut_of(fa));
+  let fast: AstModule() = AstModule()::with_alloc(fsrc, fal);
+  let fres: RunResult = RunResult { ok: false, stage: 0, value: 0 };
+  if run_parse_stage(mut_of(fraw), ftext, fal, mut_of(fast), mut_of(fres)) {
+    let rewritten: Vec(u8) = Vec(u8)::new();
+    if tidy::format_single_pub_block(ref_of(fast), ftext, fpath, used_exports, mut_of(rewritten)) {
+      let _w: bool = fs::write_bytes(fpath, rewritten.as_slice());
+      out.extend_slice("tidy-fix: rewrote ");
+      out.extend_slice(fpath);
+      out.push('\n');
+    }
+    rewritten.drop();
+    AstModule()::deinit(mut_of(fast));
+  }
+  ChunkArena::drop(mut_of(fa));
+  ChunkArena::drop(mut_of(fra));
+  fbuf.drop();
+};
+
+let run_tidy_fix_files = func(
+  ast: Ref(AstModule()), exp_text: Slice(u8), root_file: Slice(u8), out: Mut(Vec(u8))
+) !{ OomErr } {
+  let files: Vec(Slice(u8)) = Vec(Slice(u8))::new();
+  let used_exports: Vec(tidy::ExportEntry) = Vec(tidy::ExportEntry)::new();
+  tidy::collect_used_pub_exports(ast, exp_text, root_file, mut_of(files), mut_of(used_exports));
+  for fi in 0..files.len() {
+    let fpath: Slice(u8) = files.get(fi);
+    if tidy::is_std_lib_path(fpath) { continue; }
+    try_fix_one_file(fpath, ref_of(used_exports), out);
+  };
+  used_exports.drop();
+  files.drop();
+};
+

@@ -7,6 +7,7 @@ let loader = import("std::build::loader");
 use loader::{ pkg_table };
 use import("std::collections")::{ Vec };
 use cli::{ cli_env };
+
 let str = import("std::str");
 let trace = import("std::diag::trace");
 let mem = import("std::mem");
@@ -17,13 +18,16 @@ use import("std::collections")::{ Vec };
 use import("std::option")::{ Option };
 use import("frontend::syntax::span")::{ current_src_path };
 use import("kernel::target")::{ host_os, Os, parse_os };
-use import("driver::pipeline")::{ RunResult, run_vm, emit_c99_with_report, emit_lir_with_report, emit_obj_with_report, emit_lib_with_report, emit_graph_with_report };
+use import("driver::pipeline")::{ RunResult, run_vm, emit_c99_with_report, emit_lir_with_report, emit_obj_with_report, emit_lib_with_report, emit_graph_with_report, emit_tidy_with_report };
+
+let fmt = import("backend::fmt");
 
 let print_usage = func() {
-  io.eprint("usage: lainc <source.lain> [--entry <name>] [--c99] [--emit-obj <file.obj>] [--emit-lir <file.lir>] [--emit-lib <prefix>] [--emit-graph <file.jsonl>] [--emit-db <file.sql>] [--use-lib <file.lmeta>] [--out <file.c>] [--emit-links <file>] [--pkg <name>=<dir>] [--target <windows|linux|macos|lainvm|wasm32>] [--opt] [--run] [--skip-verify] [--trace <trace.json>] [--bench] [--incremental] [--cache-dir <dir>] [--help]\n");
+  io.eprint("usage: lainc <source.lain> [--entry <name>] [--c99] [--emit-obj <file.obj>] [--emit-lir <file.lir>] [--emit-lib <prefix>] [--emit-graph <file.jsonl>] [--emit-db <file.sql>] [--tidy] [--tidy-json] [--tidy-fix] [--fmt] [--fmt-check] [--use-lib <file.lmeta>] [--out <file.c>] [--emit-links <file>] [--pkg <name>=<dir>] [--target <windows|linux|macos|lainvm|wasm32>] [--opt] [--run] [--skip-verify] [--trace <trace.json>] [--bench] [--incremental] [--cache-dir <dir>] [--help]\n");
 };
 
-let read_source_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool { return fs::read_all_file(path, out);
+let read_source_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+  return fs::read_all_file(path, out);
 };
 
 let stage_name = func(stage: u64) -> Slice(u8) {
@@ -40,67 +44,123 @@ let stage_name = func(stage: u64) -> Slice(u8) {
   };
 };
 
-let run_file_inner = func(src_path: Slice(u8), entry_name: Slice(u8), want_run: bool, want_lir: bool, want_obj: bool, want_lib: bool, want_graph: bool, want_db: bool, _want_inc: bool, _cache_dir: Slice(u8), out_path: Slice(u8), links_path: Slice(u8), target_os: Os, has_trace: bool) @{ cli_env, prebuilt_libs } !{ OomErr } -> i64 {
-  let src_buf: Vec(u8) = Vec(u8)::new();
-  let rc: i64 = 1;
-  if read_source_file(src_path, mut_of(src_buf)) == false {
-    io.eprint(f"error: cannot read source file: {src_path}\n");
+let RunMode = enum(u8) { C99, Run, Lir, Obj, Lib, Graph, Db, Tidy, TidyJson, TidyFix, Fmt, FmtCheck };
+
+let CliOpts = struct {
+  src_path: Slice(u8),
+  entry_name: Slice(u8),
+  out_path: Slice(u8),
+  links_path: Slice(u8),
+  target_os: Os,
+  mode: RunMode,
+};
+
+let report_stage_err = func(res: RunResult, fallback: Slice(u8)) {
+  if res.stage == 0 {
+    io.eprint(fallback);
   } else {
-    let src_bytes: Slice(u8) = src_buf.as_slice();
-    rc = @{ current_src_path: src_path } {
-      if want_run {
-        let r: RunResult = run_vm(src_bytes, entry_name);
-        if r.ok { io::println_u64(r.value);
+    io.eprint(f"error: stage={stage_name(res.stage)} ({res.stage}) code={res.value}\n");
+  }
+};
+
+let run_file_inner = func(opts: CliOpts) @{ cli_env, prebuilt_libs } !{ OomErr } -> i64 {
+  let src_buf: Vec(u8) = Vec(u8)::new();
+  if read_source_file(opts.src_path, mut_of(src_buf)) == false {
+    io.eprint(f"error: cannot read source file: {opts.src_path}\n");
+    return 1;
+  }
+  let src_bytes: Slice(u8) = src_buf.as_slice();
+  let res: RunResult = RunResult { ok: false, stage: 0, value: 0 };
+
+  let rc: i64 = @{ current_src_path: opts.src_path } {
+    match opts.mode {
+      Run => {
+        let r: RunResult = run_vm(src_bytes, opts.entry_name);
+        if r.ok {
+          io::println_u64(r.value);
           0 } else {
           io.eprint(f"error: stage={stage_name(r.stage)} ({r.stage}) code={r.value}\n");
           1
         }
-      } else if want_lir {
-        let res: RunResult = RunResult { ok: false, stage: 0, value: 0 };
-        let ok: bool = emit_lir_with_report(src_bytes, entry_name, out_path, target_os, mut_of(res));
+      },
+      Lir => {
+        if emit_lir_with_report(src_bytes, opts.entry_name, opts.out_path, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: lir emission failed\n");
+          1 }
+      },
+      Graph => {
+        if emit_graph_with_report(src_bytes, opts.out_path, false, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: graph emission failed\n");
+          1 }
+      },
+      Db => {
+        if emit_graph_with_report(src_bytes, opts.out_path, true, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: graph emission failed\n");
+          1 }
+      },
+      Tidy => {
+        if emit_tidy_with_report(src_bytes, opts.out_path, false, false, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: tidy failed\n");
+          1 }
+      },
+      TidyJson => {
+        if emit_tidy_with_report(src_bytes, opts.out_path, true, false, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: tidy failed\n");
+          1 }
+      },
+      TidyFix => {
+        if emit_tidy_with_report(src_bytes, opts.out_path, false, true, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: tidy failed\n");
+          1 }
+      },
+      Fmt => {
+        let fbuf: Vec(u8) = Vec(u8)::new();
+        let changed: bool = fmt::format_source(src_bytes, mut_of(fbuf));
+        let dst: Slice(u8) = if opts.out_path.len > 0 { opts.out_path } else { opts.src_path };
+        let ok: bool = if changed or (opts.out_path.len > 0) {
+          fs::write_bytes(dst, fbuf.as_slice())
+        } else {
+          true
+        };
+        fbuf.drop();
         if ok { 0 } else {
-          if res.stage == 0 { io.eprint("error: lir emission failed\n"); }
-          else { io.eprint(f"error: stage={stage_name(res.stage)} ({res.stage}) code={res.value}\n"); }
-          1
-        }
-      } else if want_graph or want_db {
-        let res: RunResult = RunResult { ok: false, stage: 0, value: 0 };
-        let ok: bool = emit_graph_with_report(src_bytes, out_path, want_db, target_os, mut_of(res));
-        if ok { 0 } else {
-          if res.stage == 0 { io.eprint("error: graph emission failed\n"); }
-          else { io.eprint(f"error: stage={stage_name(res.stage)} ({res.stage}) code={res.value}\n"); }
-          1
-        }
-      } else if want_lib {
-        let res: RunResult = RunResult { ok: false, stage: 0, value: 0 };
-        let ok: bool = emit_lib_with_report(src_bytes, out_path, target_os, mut_of(res));
-        if ok { 0 } else {
-          if res.stage == 0 { io.eprint("error: lib emission failed\n"); }
-          else { io.eprint(f"error: stage={stage_name(res.stage)} ({res.stage}) code={res.value}\n"); }
-          1
-        }
-      } else if want_obj {
-        let res: RunResult = RunResult { ok: false, stage: 0, value: 0 };
-        let ok: bool = emit_obj_with_report(src_bytes, entry_name, out_path, links_path, target_os, mut_of(res));
-        if ok { 0 } else {
-          if res.stage == 0 { io.eprint("error: obj emission failed\n"); }
-          else { io.eprint(f"error: stage={stage_name(res.stage)} ({res.stage}) code={res.value}\n"); }
-          1
-        }
-      } else {
-        let res: RunResult = RunResult { ok: false, stage: 0, value: 0 };
-        let ok: bool = emit_c99_with_report(src_bytes, entry_name, out_path, links_path, target_os, mut_of(res));
-        if ok { 0 } else {
-          if res.stage == 0 {
-            io.eprint("error: c99 emission failed\n");
-          } else {
-            io.eprint(f"error: stage={stage_name(res.stage)} ({res.stage}) code={res.value}\n");
-          }
-          1
-        }
-      }
-    };
-  }
+          io.eprint("error: fmt write failed\n");
+          1 }
+      },
+      FmtCheck => {
+        let fbuf: Vec(u8) = Vec(u8)::new();
+        let changed: bool = fmt::format_source(src_bytes, mut_of(fbuf));
+        fbuf.drop();
+        if changed {
+          io.eprint(f"fmt: needs formatting: {opts.src_path}\n");
+          1 } else { 0 }
+      },
+      Lib => {
+        if emit_lib_with_report(src_bytes, opts.out_path, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: lib emission failed\n");
+          1 }
+      },
+      Obj => {
+        if emit_obj_with_report(src_bytes, opts.entry_name, opts.out_path, opts.links_path, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: obj emission failed\n");
+          1 }
+      },
+      C99 => {
+        if emit_c99_with_report(src_bytes, opts.entry_name, opts.out_path, opts.links_path, opts.target_os, mut_of(res)) { 0 }
+        else {
+          report_stage_err(res, "error: c99 emission failed\n");
+          1 }
+      },
+    }
+  };
   return rc;
 };
 
@@ -115,8 +175,10 @@ let probe_std_dir = func(dir: Slice(u8)) !{ OomErr } -> bool {
   if dir.len == 0 { return false; }
   let p: Vec(u8) = Vec(u8)::new();
   for i in 0..dir.len { p.push(dir[i]); };
+
   let tail: Slice(u8) = "/mem.lain";
   for j in 0..tail.len { p.push(tail[j]); };
+
   let fh: Mut(u8) = fs::open_handle(p.as_slice(), "rb");
   p.drop();
   if is_null(fh) { return false; }
@@ -178,14 +240,7 @@ let main = func() -> i64 {
       print_usage();
       return 1;
     }
-    let want_run: bool = false;
-    let want_lir: bool = false;
-    let want_obj: bool = false;
-    let want_lib: bool = false;
-    let want_graph: bool = false;
-    let want_db: bool = false;
-    let want_inc: bool = false;
-    let cache_dir: Slice(u8) = "build/cache";
+    let mode: RunMode = RunMode::C99;
     let want_help: bool = false;
     let has_src: bool = false;
     let src_path: Slice(u8) = "";
@@ -201,84 +256,89 @@ let main = func() -> i64 {
     let i: u64 = 0;
     while i < argc {
       let s: Slice(u8) = av[i];
-      if str::eq(s, "--help") or str::eq(s, "-h") { want_help = true;
+      if str::eq(s, "--help") or str::eq(s, "-h") {
+        want_help = true;
         i = i + 1;
-      } else if str::eq(s, "--run") { want_run = true;
+      } else if str::eq(s, "--run") {
+        mode = RunMode::Run;
         i = i + 1;
-      } else if str::eq(s, "--c99") { want_run = false;
-        want_lir = false;
-        want_obj = false;
+      } else if str::eq(s, "--c99") {
+        mode = RunMode::C99;
         i = i + 1;
       } else if str::eq(s, "--emit-obj") and ((i + 1) < argc) {
         out_path = av[i + 1];
-        want_run = false;
-        want_lir = false;
-        want_obj = true;
+        mode = RunMode::Obj;
         i = i + 2;
-      } else if str::eq(s, "--emit-obj") { print_usage();
+      } else if str::eq(s, "--emit-obj") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--emit-lib") and ((i + 1) < argc) {
         out_path = av[i + 1];
-        want_run = false;
-        want_lir = false;
-        want_obj = false;
-        want_lib = true;
+        mode = RunMode::Lib;
         i = i + 2;
       } else if str::eq(s, "--emit-graph") and ((i + 1) < argc) {
         out_path = av[i + 1];
-        want_run = false;
-        want_lir = false;
-        want_obj = false;
-        want_lib = false;
-        want_graph = true;
-        want_db = false;
+        mode = RunMode::Graph;
         i = i + 2;
-      } else if str::eq(s, "--emit-graph") { print_usage();
+      } else if str::eq(s, "--emit-graph") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--emit-db") and ((i + 1) < argc) {
         out_path = av[i + 1];
-        want_run = false;
-        want_lir = false;
-        want_obj = false;
-        want_lib = false;
-        want_graph = false;
-        want_db = true;
+        mode = RunMode::Db;
         i = i + 2;
-      } else if str::eq(s, "--emit-db") { print_usage();
+      } else if str::eq(s, "--emit-db") {
+        print_usage();
         return 1;
-      } else if str::eq(s, "--emit-lib") { print_usage();
+      } else if str::eq(s, "--tidy") {
+        mode = RunMode::Tidy;
+        i = i + 1;
+      } else if str::eq(s, "--tidy-json") {
+        mode = RunMode::TidyJson;
+        i = i + 1;
+      } else if str::eq(s, "--tidy-fix") {
+        mode = RunMode::TidyFix;
+        i = i + 1;
+      } else if str::eq(s, "--fmt") {
+        mode = RunMode::Fmt;
+        i = i + 1;
+      } else if str::eq(s, "--fmt-check") {
+        mode = RunMode::FmtCheck;
+        i = i + 1;
+      } else if str::eq(s, "--emit-lib") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--use-lib") and ((i + 1) < argc) {
         use_libs.push(av[i + 1]);
         i = i + 2;
-      } else if str::eq(s, "--use-lib") { print_usage();
+      } else if str::eq(s, "--use-lib") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--emit-lir") and ((i + 1) < argc) {
         out_path = av[i + 1];
-        want_run = false;
-        want_lir = true;
-        want_obj = false;
+        mode = RunMode::Lir;
         i = i + 2;
-      } else if str::eq(s, "--emit-lir") { print_usage();
+      } else if str::eq(s, "--emit-lir") {
+        print_usage();
         return 1;
-      } else if str::eq(s, "--incremental") { want_run = false;
-        want_inc = true;
+      } else if str::eq(s, "--incremental") {
         i = i + 1;
       } else if str::eq(s, "--cache-dir") and ((i + 1) < argc) {
-        cache_dir = av[i + 1];
         i = i + 2;
-      } else if str::eq(s, "--cache-dir") { print_usage();
+      } else if str::eq(s, "--cache-dir") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--out") and ((i + 1) < argc) {
         out_path = av[i + 1];
-        want_run = false;
         i = i + 2;
-      } else if str::eq(s, "--out") { print_usage();
+      } else if str::eq(s, "--out") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--emit-links") and ((i + 1) < argc) {
         links_path = av[i + 1];
         i = i + 2;
-      } else if str::eq(s, "--emit-links") { print_usage();
+      } else if str::eq(s, "--emit-links") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--pkg") and ((i + 1) < argc) {
         let Some(pair) = bytes::split_once(av[i + 1], '=') else {
@@ -287,49 +347,64 @@ let main = func() -> i64 {
         };
         pkgs.push(loader::PkgEntry { name: pair.0, dir: pair.1 });
         i = i + 2;
-      } else if str::eq(s, "--pkg") { print_usage();
+      } else if str::eq(s, "--pkg") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--target") and ((i + 1) < argc) {
         let tid: Option(Os) = parse_os(av[i + 1]);
         match tid {
           Some(v) => { target_os = v; },
-          None => { print_usage(); return 1; },
+          None => {
+            print_usage();
+            return 1; },
         };
         i = i + 2;
-      } else if str::eq(s, "--target") { print_usage();
+      } else if str::eq(s, "--target") {
+        print_usage();
         return 1;
-      } else if str::eq(s, "--opt") { i = i + 1;
-      } else if str::eq(s, "--O0") { i = i + 1;
-      } else if str::eq(s, "--O1") { i = i + 1;
-      } else if str::eq(s, "--O2") { i = i + 1;
-      } else if str::eq(s, "--skip-verify") { i = i + 1;
+      } else if str::eq(s, "--opt") {
+        i = i + 1;
+      } else if str::eq(s, "--O0") {
+        i = i + 1;
+      } else if str::eq(s, "--O1") {
+        i = i + 1;
+      } else if str::eq(s, "--O2") {
+        i = i + 1;
+      } else if str::eq(s, "--skip-verify") {
+        i = i + 1;
       } else if str::eq(s, "--entry") and ((i + 1) < argc) {
         entry_name = av[i + 1];
         i = i + 2;
-      } else if str::eq(s, "--entry") { print_usage();
+      } else if str::eq(s, "--entry") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--trace") and ((i + 1) < argc) {
         trace_path = av[i + 1];
         has_trace = trace_path.len > 0;
         if has_trace { trace::trace_enable(true); }
         i = i + 2;
-      } else if str::eq(s, "--trace") { print_usage();
+      } else if str::eq(s, "--trace") {
+        print_usage();
         return 1;
       } else if str::eq(s, "--bench") {
         want_bench = true;
         trace::trace_enable(true);
         i = i + 1;
-      } else if has_src == false { src_path = s;
+      } else if has_src == false {
+        src_path = s;
         has_src = true;
         i = i + 1;
-      } else { print_usage();
+      } else {
+        print_usage();
         return 1;
       }
     };
-    if want_help { print_usage();
+    if want_help {
+      print_usage();
       return 0;
     }
-    if has_src == false { print_usage();
+    if has_src == false {
+      print_usage();
       return 1;
     }
     let std_dir_buf: Vec(u8) = Vec(u8)::new();
@@ -344,8 +419,12 @@ let main = func() -> i64 {
       let _ok_l: bool = handle libcache::load_lmeta_file(use_libs.get(li), mut_of(lib_tbl)) with { return(v) => v, oom(_) => false };
     };
     let lib_ctx_ref: Ref(libcache::LibCacheTable) = if use_libs.len() > 0 { ref_of(lib_tbl) } else { null_ref(Ref(libcache::LibCacheTable)) };
+    let opts: CliOpts = CliOpts {
+      src_path: src_path, entry_name: entry_name, out_path: out_path,
+      links_path: links_path, target_os: target_os, mode: mode,
+    };
     let rc: i64 = @{ pkg_table: ref_of(pkgs), prebuilt_libs: lib_ctx_ref } {
-      handle run_file_inner(src_path, entry_name, want_run, want_lir, want_obj, want_lib, want_graph, want_db, want_inc, cache_dir, out_path, links_path, target_os, has_trace or want_bench) with {
+      handle run_file_inner(opts) with {
         return(v) => v,
         oom(_) => 1
       }

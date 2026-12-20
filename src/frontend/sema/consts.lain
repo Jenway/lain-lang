@@ -2,16 +2,60 @@
 
 use import("std::mem")::{ OomErr };
 use import("std::option")::{ Option };
-
 use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{ AstModule, decl_at, decl_span_at };
 use import("frontend::sema::hir")::{ HirModule, TypeId, HirExprId, SemaErrKind, SemaFail, HirType, HirLocal, HirExprKind, HirGlobal, HirContextRead };
 use import("frontend::sema::resolve")::{ Scope, SymEntry };
 use import("frontend::sema::comptime")::{ eval_hir_u64 };
-
 use import("frontend::sema::ctx")::{ ConstCtxEntry, ConstDecl, ContextDefInfo, Ctx, expr_ty, fail, fail_with, mk, call_check_expr, src_slice };
 use import("frontend::sema::type_ops")::{ intern, same_type, type_size };
 use import("frontend::sema::types")::{ resolve_type, ensure_type_laid_out, is_type_expr_at };
+
+pub {
+  let eval_all_consts = func(ast: Ref(AstModule()), c: Mut(Ctx))
+  !{ OomErr, SemaFail }
+  {
+    for i in 0..c.consts.len() {
+      ensure_const(ast, c, i as u32);
+    };
+  };
+
+  let const_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32, sp: Span) !{ OomErr, SemaFail } -> HirExprId {
+    ensure_const(ast, c, cidx);
+    let cd: ConstDecl = c.consts.get(cidx as u64);
+    if cd.is_global { return mk(c, HirExprKind::Global(cd.val as u32), cd.ty, sp) }
+    let k: HirExprKind = if same_type(c, cd.ty, c.bool_tid) { HirExprKind::BoolConst { cd.val != 0 } } else { HirExprKind::IntConst(cd.val as i64) };
+    return mk(c, k, cd.ty, sp) };
+
+  let expr_of_sym = func(ast: Ref(AstModule()), c: Mut(Ctx), ent: SymEntry, sp: Span)
+  !{ OomErr, SemaFail } -> HirExprId
+  {
+    return match ent.kind {
+      Local(lid) => {
+        let lt: HirLocal = HirModule::local_at(ref_of(c.hir), lid);
+        mk(c, HirExprKind::Local { lid }, lt.ty, sp)
+      },
+      Func(fid) => mk(c, HirExprKind::Fn { fid }, intern(c, HirType::Fn { fid.idx }), sp),
+      ConstVal(cidx) => const_expr(ast, c, cidx, sp),
+      ContextDef(cidx) => {
+        let ci_k: u64 = c.const_ctxs.len();
+        while ci_k > 0 {
+          ci_k = ci_k - 1;
+          let ce: ConstCtxEntry = c.const_ctxs.get(ci_k);
+          if ce.ctx_idx == cidx {
+            return ce.val_expr;
+          }
+        };
+        let cinfo: ContextDefInfo = c.contexts.get(cidx as u64);
+        mk(c, HirExprKind::ContextRead(HirContextRead {
+              val_global: cinfo.val_global, init_global: cinfo.init_global,
+              default_expr: cinfo.default_expr
+          }), cinfo.ty, sp)
+      },
+      _ => fail(SemaErrKind::TypeMismatch, sp),
+    };
+  };
+};
 
 let is_global_agg_ty = func(c: Mut(Ctx), t: TypeId) -> bool {
   return match HirModule::type_at(ref_of(c.hir), t) {
@@ -20,7 +64,7 @@ let is_global_agg_ty = func(c: Mut(Ctx), t: TypeId) -> bool {
     Simd(_) => true,
     Enum(idx) => HirModule::enum_at(ref_of(c.hir), idx).is_tagged_union,
     _ => false,
-  } };
+} };
 
 let is_zero_const_expr = func(c: Mut(Ctx), eid: HirExprId) -> bool {
   let h: Ref(HirModule) = ref_of(c.hir);
@@ -43,9 +87,10 @@ let is_zero_const_expr = func(c: Mut(Ctx), eid: HirExprId) -> bool {
   return false;
 };
 
-pub let ensure_const = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32) !{ OomErr, SemaFail } {
+let ensure_const = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32) !{ OomErr, SemaFail } {
   let cd: ConstDecl = c.consts.get(cidx as u64);
-  if cd.evaluated { return;
+  if cd.evaluated {
+    return;
   }
   let saved_cm: u32 = c.cur_mod;
   c.cur_mod = cd.mod_idx;
@@ -76,54 +121,11 @@ pub let ensure_const = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32) !{ Oo
       out.evaluated = true;
       out.is_global = is_agg;
     }
-  } else { fail_with(SemaErrKind::Unsupported, "Unsupported", sp);
+  } else {
+    fail_with(SemaErrKind::Unsupported, "Unsupported", sp);
   }
   let _spent: Scope = Scope::swap(mut_of(c.locals), reloc(saved));
   Scope::deinit(mut_of(_spent));
   c.cur_mod = saved_cm;
 };
-
-pub let eval_all_consts = func(ast: Ref(AstModule()), c: Mut(Ctx))
-!{ OomErr, SemaFail }
-{
-  for i in 0..c.consts.len() { ensure_const(ast, c, i as u32);
-  };
-};
-
-
-pub let const_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), cidx: u32, sp: Span) !{ OomErr, SemaFail } -> HirExprId { ensure_const(ast, c, cidx);
-  let cd: ConstDecl = c.consts.get(cidx as u64);
-  if cd.is_global { return mk(c, HirExprKind::Global(cd.val as u32), cd.ty, sp) }
-  let k: HirExprKind = if same_type(c, cd.ty, c.bool_tid) { HirExprKind::BoolConst { cd.val != 0 } } else { HirExprKind::IntConst(cd.val as i64) };
-  return mk(c, k, cd.ty, sp) };
-
-
-pub let expr_of_sym = func(ast: Ref(AstModule()), c: Mut(Ctx), ent: SymEntry, sp: Span)
-!{ OomErr, SemaFail } -> HirExprId
-{
-  return match ent.kind {
-    Local(lid) => {
-      let lt: HirLocal = HirModule::local_at(ref_of(c.hir), lid);
-      mk(c, HirExprKind::Local { lid }, lt.ty, sp)
-    },
-    Func(fid) => mk(c, HirExprKind::Fn { fid }, intern(c, HirType::Fn { fid.idx }), sp),
-    ConstVal(cidx) => const_expr(ast, c, cidx, sp),
-    ContextDef(cidx) => {
-      let ci_k: u64 = c.const_ctxs.len();
-      while ci_k > 0 {
-        ci_k = ci_k - 1;
-        let ce: ConstCtxEntry = c.const_ctxs.get(ci_k);
-        if ce.ctx_idx == cidx { return ce.val_expr;
-        }
-      };
-      let cinfo: ContextDefInfo = c.contexts.get(cidx as u64);
-      mk(c, HirExprKind::ContextRead(HirContextRead {
-        val_global: cinfo.val_global, init_global: cinfo.init_global,
-        default_expr: cinfo.default_expr
-      }), cinfo.ty, sp)
-    },
-    _ => fail(SemaErrKind::TypeMismatch, sp),
-  };
-};
-
 

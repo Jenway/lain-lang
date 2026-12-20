@@ -7,15 +7,101 @@ use import("std::str")::{ parse_i64 };
 use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{ AstModule, IdRange, LitKind, ArrayRepeatExpr, expr_at, expr_span_at };
 use import("frontend::sema::hir")::{ HirModule, TypeId, HirExprId, HirRange, SemaErrKind, SemaFail, ArrayInfo, HirType, StructInfo, HirFieldInit, HirStructLit, HirExprKind, HirArrayRepeat, HirArrayLit };
-
 use import("frontend::sema::ctx")::{ TupleTyInfo, Ctx, expr_ty, fail, fail_with, mk, type_index, call_check_expr, flush_arg_buf, src_slice };
 use import("frontend::sema::type_ops")::{ intern, same_type, type_align, type_size };
 use import("frontend::sema::hir_builders")::{ str_lit_hir };
 use import("frontend::sema::types")::{ intern_tuple_type, find_tuple_info };
 
+pub {
+  let check_lit = func(ast: Ref(AstModule()), c: Mut(Ctx), lk: LitKind, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
+    let tid: TypeId = want.unwrap_or(c.i64_tid);
+    match lk {
+      Int => {
+        let Some(v) = parse_i64(src_slice(c, sp)) else {
+          return fail(SemaErrKind::TypeMismatch, sp);
+        };
+        return mk(c, HirExprKind::IntConst(v), tid, sp);
+      },
+      Char => {
+        let ch: u8 = decode_char_lit(c, src_slice(c, sp), sp);
+        let ctid: TypeId = want.unwrap_or(c.u8_tid);
+        return mk(c, HirExprKind::IntConst(ch as i64), ctid, sp);
+      },
+      Bool(b) => {
+        return mk(c, HirExprKind::BoolConst { b }, c.bool_tid, sp);
+      },
+      Str => {
+        let buf: Vec(u8) = unescape_str(c, src_slice(c, sp), sp);
+        let h: HirExprId = str_lit_hir(c, want, buf.as_slice(), sp);
+        buf.drop();
+        return h;
+      },
+      _ => fail_with(SemaErrKind::Unsupported, "LitUnsupported", sp),
+    };
+  };
+
+  let check_array_repeat_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), ar: ArrayRepeatExpr, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
+    let want_elem: Option(TypeId) = array_want_elem(c, want);
+    let elem_h: HirExprId = call_check_expr(ast, c, ar.elem, want_elem);
+    let ety: TypeId = expr_ty(c, elem_h);
+    let cnt_val: u64 = match expr_at(ast, ar.count) {
+      Lit(lk) => match lk { Int => parse_i64(src_slice(c, expr_span_at(ast, ar.count))).unwrap_or(0) as u64, _ => 0 },
+      _ => 0,
+    };
+    return mk(c, HirExprKind::ArrayRepeat { HirArrayRepeat { elem: elem_h, count: cnt_val, elem_size: type_size(c, ety) } }, intern_array_ty(c, ety, cnt_val), sp);
+  };
+
+  let check_array_lit_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), alx: IdRange, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
+    let want_elem: Option(TypeId) = array_want_elem(c, want);
+    let wl: u64 = alx.len as u64;
+    let abase: u64 = c.arg_buf.len();
+    for ai in 0..wl {
+      c.arg_buf.push(call_check_expr(ast, c, ast.expr_lists.get((alx.start as u64) + ai), want_elem));
+    };
+    let ety: TypeId = if wl > 0 { expr_ty(c, c.arg_buf.get(abase)) } else { want_elem.unwrap_or(c.u64_tid) };
+    for vi in 0..wl {
+      if same_type(c, expr_ty(c, c.arg_buf.get(abase + vi)), ety) == false {
+        c.arg_buf.truncate(abase);
+        return fail(SemaErrKind::TypeMismatch, sp);
+      }
+    };
+    let erng: HirRange = flush_arg_buf(c, abase);
+    return mk(c, HirExprKind::ArrayLit { HirArrayLit { elems: erng, elem_size: type_size(c, ety) } }, intern_array_ty(c, ety, wl), sp);
+  };
+
+  let check_tuple_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), er: IdRange, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
+    let abase: u64 = c.arg_buf.len();
+    let want_tup: Option(TupleTyInfo) = match want { Some(wt) => find_tuple_info(c, wt), None => Option(TupleTyInfo)::none() };
+    for i in 0..(er.len as u64) {
+      let ew: Option(TypeId) = Option(TypeId)::none();
+      if let Some(tinfo) = want_tup {
+        if i < (tinfo.elem_len as u64) {
+          ew = Option(TypeId)::some(c.tuple_elems.get((tinfo.elem_start as u64) + i));
+        }
+      }
+      c.arg_buf.push(call_check_expr(ast, c, ast.expr_lists.get((er.start as u64) + i), ew));
+    };
+    let tbase: u64 = c.tid_buf.len();
+    for j in abase..c.arg_buf.len() {
+      c.tid_buf.push(expr_ty(c, c.arg_buf.get(j)));
+    };
+    let tup_tid: TypeId = intern_tuple_type(c, tbase, er.len);
+    c.tid_buf.truncate(tbase);
+    let sidx: u32 = type_index(HirModule::type_at(ref_of(c.hir), tup_tid));
+    let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+    let istart: u32 = c.hir.inits.len() as u32;
+    for k in 0..(er.len as u64) {
+      HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start + (k as u32), val: c.arg_buf.get(abase + k) });
+    };
+    c.arg_buf.truncate(abase);
+    return mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: sidx, inits: HirRange { start: istart, len: er.len } } }, tup_tid, sp);
+  };
+};
+
 let array_want_elem = func(c: Mut(Ctx), want: Option(TypeId)) -> Option(TypeId) {
   if let Some(wt) = want {
-    if let Array(ai) = HirModule::type_at(ref_of(c.hir), wt) { return Option(TypeId)::some(ai.elem);
+    if let Array(ai) = HirModule::type_at(ref_of(c.hir), wt) {
+      return Option(TypeId)::some(ai.elem);
     }
   }
   return Option(TypeId)::none();
@@ -31,6 +117,7 @@ let unescape_str = func(c: Mut(Ctx), raw: Slice(u8), sp: Span) !{ OomErr, SemaFa
   let n: u64 = raw.len;
   let quoted: bool = (n >= 2) and (raw[0] == 34) and (raw[n - 1] == 34);
   let i: u64 = if quoted { 1 } else { 0 };
+
   let hi: u64 = if quoted { n - 1 } else { n };
   while i < hi {
     let ch: u8 = raw[i];
@@ -41,7 +128,8 @@ let unescape_str = func(c: Mut(Ctx), raw: Slice(u8), sp: Span) !{ OomErr, SemaFa
       else { fail(SemaErrKind::Unsupported, sp) };
       buf.push(dec);
       i = i + 2;
-    } else { buf.push(ch);
+    } else {
+      buf.push(ch);
       i = i + 1;
     }
   };
@@ -65,89 +153,5 @@ let decode_char_lit = func(c: Mut(Ctx), raw: Slice(u8), sp: Span) !{ SemaFail } 
     if (esc == 92) or (esc == 39) or (esc == 34) { return esc; }
   }
   return fail(SemaErrKind::Unsupported, sp);
-};
-
-pub let check_lit = func(ast: Ref(AstModule()), c: Mut(Ctx), lk: LitKind, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
-  let tid: TypeId = want.unwrap_or(c.i64_tid);
-  match lk {
-    Int => {
-      let Some(v) = parse_i64(src_slice(c, sp)) else { return fail(SemaErrKind::TypeMismatch, sp);
-      };
-      return mk(c, HirExprKind::IntConst(v), tid, sp);
-    },
-    Char => {
-      let ch: u8 = decode_char_lit(c, src_slice(c, sp), sp);
-      let ctid: TypeId = want.unwrap_or(c.u8_tid);
-      return mk(c, HirExprKind::IntConst(ch as i64), ctid, sp);
-    },
-    Bool(b) => { return mk(c, HirExprKind::BoolConst { b }, c.bool_tid, sp);
-    },
-    Str => {
-      let buf: Vec(u8) = unescape_str(c, src_slice(c, sp), sp);
-      let h: HirExprId = str_lit_hir(c, want, buf.as_slice(), sp);
-      buf.drop();
-      return h;
-    },
-    _ => fail_with(SemaErrKind::Unsupported, "LitUnsupported", sp),
-  };
-};
-
-
-pub let check_array_repeat_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), ar: ArrayRepeatExpr, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
-  let want_elem: Option(TypeId) = array_want_elem(c, want);
-  let elem_h: HirExprId = call_check_expr(ast, c, ar.elem, want_elem);
-  let ety: TypeId = expr_ty(c, elem_h);
-  let cnt_val: u64 = match expr_at(ast, ar.count) {
-    Lit(lk) => match lk { Int => parse_i64(src_slice(c, expr_span_at(ast, ar.count))).unwrap_or(0) as u64, _ => 0 },
-    _ => 0,
-  };
-  return mk(c, HirExprKind::ArrayRepeat { HirArrayRepeat { elem: elem_h, count: cnt_val, elem_size: type_size(c, ety) } }, intern_array_ty(c, ety, cnt_val), sp);
-};
-
-pub let check_array_lit_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), alx: IdRange, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
-  let want_elem: Option(TypeId) = array_want_elem(c, want);
-  let wl: u64 = alx.len as u64;
-  let abase: u64 = c.arg_buf.len();
-  for ai in 0..wl {
-    c.arg_buf.push(call_check_expr(ast, c, ast.expr_lists.get((alx.start as u64) + ai), want_elem));
-  };
-  let ety: TypeId = if wl > 0 { expr_ty(c, c.arg_buf.get(abase)) } else { want_elem.unwrap_or(c.u64_tid) };
-  for vi in 0..wl {
-    if same_type(c, expr_ty(c, c.arg_buf.get(abase + vi)), ety) == false {
-      c.arg_buf.truncate(abase);
-      return fail(SemaErrKind::TypeMismatch, sp);
-    }
-  };
-  let erng: HirRange = flush_arg_buf(c, abase);
-  return mk(c, HirExprKind::ArrayLit { HirArrayLit { elems: erng, elem_size: type_size(c, ety) } }, intern_array_ty(c, ety, wl), sp);
-};
-
-
-pub let check_tuple_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), er: IdRange, sp: Span, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
-  let abase: u64 = c.arg_buf.len();
-  let want_tup: Option(TupleTyInfo) = match want { Some(wt) => find_tuple_info(c, wt), None => Option(TupleTyInfo)::none() };
-  for i in 0..(er.len as u64) {
-    let ew: Option(TypeId) = Option(TypeId)::none();
-    if let Some(tinfo) = want_tup {
-      if i < (tinfo.elem_len as u64) {
-        ew = Option(TypeId)::some(c.tuple_elems.get((tinfo.elem_start as u64) + i));
-      }
-    }
-    c.arg_buf.push(call_check_expr(ast, c, ast.expr_lists.get((er.start as u64) + i), ew));
-  };
-  let tbase: u64 = c.tid_buf.len();
-  for j in abase..c.arg_buf.len() {
-    c.tid_buf.push(expr_ty(c, c.arg_buf.get(j)));
-  };
-  let tup_tid: TypeId = intern_tuple_type(c, tbase, er.len);
-  c.tid_buf.truncate(tbase);
-  let sidx: u32 = type_index(HirModule::type_at(ref_of(c.hir), tup_tid));
-  let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
-  let istart: u32 = c.hir.inits.len() as u32;
-  for k in 0..(er.len as u64) {
-    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start + (k as u32), val: c.arg_buf.get(abase + k) });
-  };
-  c.arg_buf.truncate(abase);
-  return mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: sidx, inits: HirRange { start: istart, len: er.len } } }, tup_tid, sp);
 };
 
