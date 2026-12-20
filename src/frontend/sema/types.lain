@@ -10,7 +10,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::comptime_cond")::{ is_ct_cond_fast, eval_comptime_cond };
 
 use import("kernel::target")::{ Os };
-use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtRange, CtSeq, CtVar, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail_sema, FlatDecl, FnMeta, GenericFnDef, INST_EFF, INST_MOD, INST_TY, ident_name, is_type_param_expr, mk, ModuleDefInfo, sema_note, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type };
+use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail_sema, FlatDecl, FnMeta, GenericFnDef, INST_EFF, INST_MOD, INST_TY, ident_name, is_type_param_expr, mk, ModuleDefInfo, sema_note, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type };
 use import("frontend::sema::type_ops")::{ assign_compat, enum_tid, fn_matches_ptr, intern, intern_fn_ptr, same_type, strip_refs, struct_index, struct_size, struct_tid, type_align, type_size };
 use import("frontend::sema::inst_cache")::{ find_inst, hash_inst_key, record_inst };
 use import("frontend::sema::symbols")::{ lookup_type_sym, lookup_value_sym, mod_define, mod_lookup, module_self_tid, named_tid, open_module_into_mod, resolve_path_sym, type_from_name, unit_type };
@@ -199,7 +199,17 @@ pub {
       Range(r) => CtSeq::Range(CtRange { from: ct_int_of(ast, text, c, r.from, sp), to: ct_int_of(ast, text, c, r.to, sp) }),
       Call(cl) => {
         let cname: Slice(u8) = match ast.exprs.get(cl.callee.idx as u64) { Ident(nsp) => Span::slice(nsp, text), Path(_) => eff_callee_name(ast, text, cl.callee), Field(fe) => Span::slice(fe.field, text), _ => no_name() };
-        if (eq(cname, "fields_of") == false) and (eq(cname, "fields") == false) { fail_sema(c, SemaErrKind::Unsupported, sp) }
+        if eq(cname, "variants_of") or eq(cname, "variants") {
+          if (cl.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp) }
+          else {
+            let tid_v: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
+            ensure_type_laid_out(ast, text, c, tid_v);
+            match HirModule::type_at(ref_of(c.hir), tid_v) {
+              Enum(eidx_v) => CtSeq::Variants(CtVariants { enum_idx: eidx_v, count: HirModule::enum_at(ref_of(c.hir), eidx_v).variants.len }),
+              _ => fail_sema(c, SemaErrKind::TypeMismatch, sp),
+            }
+          }
+        } else if (eq(cname, "fields_of") == false) and (eq(cname, "fields") == false) { fail_sema(c, SemaErrKind::Unsupported, sp) }
         else if (cl.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp) }
         else { let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
           ensure_type_laid_out(ast, text, c, tid);
@@ -1159,15 +1169,33 @@ pub {
     return mk(c, HirExprKind::StrLit { sidx }, rtid, sp) };
 
   let ct_field_value = func(c: Mut(Ctx), want: Option(TypeId), bv: CtBind, f: FieldExpr, text: Slice(u8), sp: Span) !{ OomErr, SemaFail } -> HirExprId { let fname: Slice(u8) = Span::slice(f.field, text);
-    let Field(fi) = bv else { sema_note(c, "CtIntField");
-      return fail_sema(c, SemaErrKind::TypeMismatch, sp) };
-    if eq(fname, "name") { return str_lit_hir(c, want, fi.name, sp) }
-    if eq(fname, "offset") { return mk(c, HirExprKind::IntConst(fi.offset as i64), c.u64_tid, sp) }
-    if eq(fname, "size") { return mk(c, HirExprKind::IntConst(fi.size as i64), c.u64_tid, sp) }
-    if eq(fname, "index") { return mk(c, HirExprKind::IntConst(fi.index as i64), c.u64_tid, sp) }
-    if eq(fname, "type") { sema_note(c, "CtTypeValue");
-      return fail_sema(c, SemaErrKind::Unsupported, sp) }
-    return fail_sema(c, SemaErrKind::UnknownField, sp) };
+    match bv {
+      Variant(vi) => {
+        if eq(fname, "name") { return str_lit_hir(c, want, vi.name, sp) }
+        if eq(fname, "tag") { return mk(c, HirExprKind::IntConst(vi.tag_val as i64), c.u64_tid, sp) }
+        if eq(fname, "index") { return mk(c, HirExprKind::IntConst(vi.variant_idx as i64), c.u64_tid, sp) }
+        if eq(fname, "value") {
+          if vi.has_payload { sema_note(c, "VariantHasPayload"); return fail_sema(c, SemaErrKind::TypeMismatch, sp) }
+          let ei_v: EnumInfo = HirModule::enum_at(ref_of(c.hir), vi.enum_idx);
+          return enum_lit_expr(c, vi.enum_idx, ei_v.variants.start + vi.variant_idx, Option(HirExprId)::none(), sp)
+        }
+        return fail_sema(c, SemaErrKind::UnknownField, sp)
+      },
+      Field(fi) => {
+        if eq(fname, "name") { return str_lit_hir(c, want, fi.name, sp) }
+        if eq(fname, "offset") { return mk(c, HirExprKind::IntConst(fi.offset as i64), c.u64_tid, sp) }
+        if eq(fname, "size") { return mk(c, HirExprKind::IntConst(fi.size as i64), c.u64_tid, sp) }
+        if eq(fname, "index") { return mk(c, HirExprKind::IntConst(fi.index as i64), c.u64_tid, sp) }
+        if eq(fname, "type") { sema_note(c, "CtTypeValue");
+          return fail_sema(c, SemaErrKind::Unsupported, sp) }
+        return fail_sema(c, SemaErrKind::UnknownField, sp)
+      },
+      Int(_) => {
+        sema_note(c, "CtIntField");
+        return fail_sema(c, SemaErrKind::TypeMismatch, sp)
+      },
+    }
+  };
 
   let generic_ret_kind = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), gidx: u32) -> u8 { let Let(gld) = ast.decls.get(c.generic_fns.get(gidx as u64).decl_id as u64) else { return 0 };
     let Func(gfe) = ast.exprs.get(gld.init.idx as u64) else { return 0 };
