@@ -2,7 +2,8 @@ use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr, align_up };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq, parse_i64, starts_with };
-use import("std::hash")::{ fnv1a_mix, fnv1a_mix_bytes };
+use import("std::hash")::{ Hash64, fnv1a_mix, fnv1a_mix_bytes };
+use import("std::lookup")::{ Lookup };
 let en = import("std::enum");
 use import("frontend::syntax::span")::{ Span, SourceId };
 use import("frontend::ast::model")::{ AstModule, IdRange, Expr, ExprId, StmtId, LetDecl, FuncExpr, StructExpr, FieldDef, FieldInit, Param, BinOp, EnumExpr, VariantDef, CallExpr, WitnessParam, FieldExpr, UseDecl, ExternDecl, ContextBind, ContextDecl, decl_at, decl_span_at, expr_at, expr_span_at, stmt_at };
@@ -12,7 +13,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::comptime_cond")::{ is_ct_cond_fast, eval_comptime_cond };
 
 use import("kernel::target")::{ Os };
-use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtMember, CtMembers, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, GenericFnDef, InstKind, ident_name, is_type_param_expr, mk, ModuleDefInfo, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type, src_slice };
+use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, BufRange, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtMember, CtMembers, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, GenericFnDef, InstKind, ident_name, is_type_param_expr, mk, ModuleDefInfo, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type, src_slice };
 use import("frontend::sema::type_ops")::{ assign_compat, enum_tid, fn_matches_ptr, intern, intern_fn_ptr, same_type, strip_refs, struct_index, struct_size, struct_tid, type_align, type_size };
 use import("frontend::sema::inst_cache")::{ find_inst, hash_inst_key, record_inst };
 use import("frontend::sema::symbols")::{ lookup_type_sym, lookup_value_sym, mod_define, mod_lookup, module_self_tid, named_tid, open_module_into_mod, resolve_path_sym, type_from_name, unit_type };
@@ -22,13 +23,11 @@ use import("frontend::sema::witness")::{ mod_self_opt, pop_type_params_and_witne
 
 pub {
   // 泛型实例化（Type / Module / Effect）共享入口：解析实参、写入 tid_buf、计算实例键并查缓存
-  let InstLookup = struct {
+  let InstMiss = struct {
     decl: LetDecl,
     fn_expr: FuncExpr,
-    args_start: u64,
-    args_len: u64,
-    key_hash: u64,
-    cached: Option(u32),
+    args: BufRange,
+    key_hash: Hash64,
   };
 
   let enter_generic_inst = func(
@@ -38,7 +37,7 @@ pub {
     call: CallExpr,
     sp: Span,
     mode: InstKind,
-  ) !{ OomErr, SemaFail } -> InstLookup {
+  ) !{ OomErr, SemaFail } -> Lookup(u32, InstMiss) {
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
     let Let(gld) = decl_at(ast, gf.decl_id) else { return fail(SemaErrKind::Unsupported, sp) };
     let Func(gfe) = expr_at(ast, gld.init) else { return fail(SemaErrKind::Unsupported, sp) };
@@ -73,8 +72,8 @@ pub {
         c.tid_buf.push(atid)
       }
     };
-    let count: u64 = c.tid_buf.len() - base;
-    let h: u64 = hash_inst_key(gidx, ref_of(c.tid_buf), base, count);
+    let args: BufRange = BufRange { start: base, len: c.tid_buf.len() - base };
+    let h: u64 = hash_inst_key(gidx, ref_of(c.tid_buf), args).raw;
     let wlen: u64 = call.witnesses.len as u64;
     h = fnv1a_mix(h, wlen + 1);
     for wi in 0..wlen {
@@ -87,8 +86,17 @@ pub {
       h = fnv1a_mix_bytes(h, wtxt);
     };
 
-    let cached: Option(u32) = find_inst(c, mode, gidx, base, count, h);
-    InstLookup { decl: gld, fn_expr: gfe, args_start: base, args_len: count, key_hash: h, cached: cached }
+    let key_hash: Hash64 = Hash64 { raw: h };
+    if let Some(cid) = find_inst(c, mode, gidx, args, key_hash) {
+      c.tid_buf.truncate(args.start);
+      return Lookup(u32, InstMiss)::hit(cid);
+    }
+    return Lookup(u32, InstMiss)::miss(InstMiss {
+      decl: gld,
+      fn_expr: gfe,
+      args: args,
+      key_hash: key_hash,
+    });
   };
 
   let call_check_expr_cb = func(
@@ -110,17 +118,16 @@ pub {
   ) !{ OomErr, SemaFail } -> Option(u32) {
     let Some(ops) = functor_ops_of(ast, c, gidx) else { return Option(u32)::none() };
     if functor_fn_of(ast, c, gidx).is_none() { return Option(u32)::none() }
-    let s: InstLookup = enter_generic_inst(ast, c, gidx, call, sp, InstKind::Effect);
-    if let Some(cid) = s.cached {
-      c.tid_buf.truncate(s.args_start);
-      return Option(u32)::some(cid);
-    }
-    let has_tp: bool = s.args_len > 0;
+    let s: InstMiss = match enter_generic_inst(ast, c, gidx, call, sp, InstKind::Effect) {
+      Hit(cid) => { return Option(u32)::some(cid); },
+      Miss(m) => m,
+    };
+    let has_tp: bool = s.args.len > 0;
     let eidx: u32 = c.effects.len() as u32;
-    c.effects.push(EffectDefInfo { name: ename, ops: ops, has_tp: has_tp, tp_name: if has_tp { src_slice(c, ast.params.get(s.fn_expr.params.start as u64).name) } else { no_name() }, tp_tid: if has_tp { c.tid_buf.get(s.args_start) } else { void_t() }, def_mod: c.generic_fns.get(gidx as u64).def_mod });
+    c.effects.push(EffectDefInfo { name: ename, ops: ops, has_tp: has_tp, tp_name: if has_tp { src_slice(c, ast.params.get(s.fn_expr.params.start as u64).name) } else { no_name() }, tp_tid: if has_tp { c.tid_buf.get(s.args.start) } else { void_t() }, def_mod: c.generic_fns.get(gidx as u64).def_mod });
     if has_tp {
-      record_inst(c, InstKind::Effect, gidx, s.args_start, 1, s.key_hash, eidx, true);
-      c.tid_buf.truncate(s.args_start);
+      record_inst(c, InstKind::Effect, gidx, BufRange { start: s.args.start, len: 1 }, s.key_hash, eidx, true);
+      c.tid_buf.truncate(s.args.start);
     }
     return Option(u32)::some(eidx)
   };
@@ -1017,38 +1024,37 @@ pub {
     call: CallExpr,
     sp: Span,
   ) !{ OomErr, SemaFail } -> TypeId {
-    let s: InstLookup = enter_generic_inst(ast, c, gidx, call, sp, InstKind::Type);
-    if let Some(cid) = s.cached {
-      c.tid_buf.truncate(s.args_start);
-      return TypeId { idx: cid };
-    }
+    let s: InstMiss = match enter_generic_inst(ast, c, gidx, call, sp, InstKind::Type) {
+      Hit(cid) => { return TypeId { idx: cid }; },
+      Miss(m) => m,
+    };
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
-    let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.fn_expr, s.args_start, s.args_len);
+    let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.fn_expr, s.args.start, s.args.len);
     let ret_ok: bool = false;
     let rex: ExprId = extract_returned_expr(ast, s.fn_expr.body, mut_of(ret_ok));
     if ret_ok == false {
       pop_type_params_and_witnesses(c, wcount);
-      c.tid_buf.truncate(s.args_start);
+      c.tid_buf.truncate(s.args.start);
       fail_with(SemaErrKind::Unsupported, "GenTyNoRet", sp)
     }
     let name: Slice(u8) = src_slice(c, s.decl.name);
     let res: TypeId = match expr_at(ast, rex) {
       Struct(se) => {
         let (sidx, tid) = new_struct_slot(c, name, ExprId { idx: 0 }, 0 as u32);
-        record_inst(c, InstKind::Type, gidx, s.args_start, s.args_len, s.key_hash, tid.idx, true);
+        record_inst(c, InstKind::Type, gidx, s.args, s.key_hash, tid.idx, true);
         layout_struct(ast, c, sidx, se);
         tid
       },
       Enum(ee) => {
         let (eidx, tid) = new_enum_slot(c, name, ExprId { idx: 0 }, 0 as u32);
-        record_inst(c, InstKind::Type, gidx, s.args_start, s.args_len, s.key_hash, tid.idx, true);
+        record_inst(c, InstKind::Type, gidx, s.args, s.key_hash, tid.idx, true);
         layout_enum(ast, c, eidx, ee);
         tid
       },
       _ => resolve_type(ast, c, rex, sp),
     };
     pop_type_params_and_witnesses(c, wcount);
-    c.tid_buf.truncate(s.args_start);
+    c.tid_buf.truncate(s.args.start);
     return res
   };
 
@@ -1458,14 +1464,13 @@ pub {
     sp: Span,
   ) !{ OomErr, SemaFail } -> u32 {
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
-    let s: InstLookup = enter_generic_inst(ast, c, gidx, call, sp, InstKind::Module);
-    if let Some(cid) = s.cached {
-      c.tid_buf.truncate(s.args_start);
-      return cid;
-    }
+    let s: InstMiss = match enter_generic_inst(ast, c, gidx, call, sp, InstKind::Module) {
+      Hit(cid) => { return cid; },
+      Miss(m) => m,
+    };
     Scope::push_scope(mut_of(c.type_params));
     bind_call_witnesses(ast, c, gidx, call);
-    let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.fn_expr, s.args_start, s.args_len);
+    let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.fn_expr, s.args.start, s.args.len);
     let saved_cm: u32 = c.cur_mod;
     let ret_ok: bool = false;
     let bs_start: u64 = 0;
@@ -1478,7 +1483,7 @@ pub {
       ModuleLit(mr) => {
         c.modules.push(ModuleDefInfo { name: src_slice(c, s.decl.name), self_tid: Option(TypeId)::none(), parent_mod: Option(u32)::some(gf.def_mod) });
         let inst_i: i64 = c.insts.len() as i64;
-        record_inst(c, InstKind::Module, gidx, s.args_start, s.args_len, s.key_hash, midx, true);
+        record_inst(c, InstKind::Module, gidx, s.args, s.key_hash, midx, true);
         populate_module(ast, c, midx, mr, inst_i);
         c.cur_mod = saved_cm
       },
@@ -1486,14 +1491,14 @@ pub {
         c.cur_mod = gf.def_mod;
         let Some(sub) = callee_generic_idx(ast, c, rcall.callee, sp) else { fail_with(SemaErrKind::Unsupported, "Unsupported", sp) };
         midx = instantiate_generic_module(ast, c, sub, rcall, sp);
-        record_inst(c, InstKind::Module, gidx, s.args_start, s.args_len, s.key_hash, midx, true);
+        record_inst(c, InstKind::Module, gidx, s.args, s.key_hash, midx, true);
         c.cur_mod = saved_cm
       },
       _ => fail_with(SemaErrKind::Unsupported, "Unsupported", sp),
     };
     pop_type_params_and_witnesses(c, wcount);
     Scope::pop_scope(mut_of(c.type_params));
-    c.tid_buf.truncate(s.args_start);
+    c.tid_buf.truncate(s.args.start);
     return midx
   };
 
