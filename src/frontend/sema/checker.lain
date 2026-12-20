@@ -10,7 +10,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::ownership")::{ SLOT_MAYBE, SLOT_MOVED, slot_init, slot_get, slot_set, slot_push_snap, slot_restore_snap_range, slot_join_snap_range, check_scope_linear_consumed };
 use import("kernel::target")::{ Os };
 use import("std::hash")::{ Hash64 };
-use import("frontend::sema::ctx")::{ ActiveMod, BufRange, alias_tid_of, no_name, CaptureVar, ClosureTyInfo, ConstCtxEntry, ContextDefInfo, Ctx, deinit_ctx, diag, expr_ty, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, FnPtrInfo, GenericFnDef, GenericInst, InstKind, hir_type_tag, is_comparison, is_type_param_expr, LoopKind, mk, new_ctx_with_alloc, report_sema_err, FieldDefault, type_index, TypeIdVec, void_expr, void_t, flush_arg_buf, src_slice };
+use import("frontend::sema::ctx")::{ ActiveMod, BufRange, alias_tid_of, no_name, CaptureVar, ClosureTyInfo, ConstCtxEntry, ContextDefInfo, Ctx, deinit_ctx, diag, expr_ty, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, FnPtrInfo, GenericFnDef, GenericInst, InstKind, hir_type_tag, is_comparison, is_type_param_expr, LoopKind, mk, new_ctx_with_alloc, report_sema_err, FieldDefault, type_index, TypeIdVec, void_expr, void_t, flush_arg_buf, src_slice, sema_ctx, sema_ast };
 use import("frontend::sema::type_ops")::{ assign_compat, closure_ty_index, fn_index, fn_ptr_index, intern, is_never_ty, same_type, strip_refs, struct_index, type_size };
 use import("frontend::sema::inst_cache")::{ find_inst, hash_inst_key, record_inst };
 use import("frontend::sema::type_caps")::{ ty_is_copy, ty_is_reloc };
@@ -35,23 +35,27 @@ pub {
     target_os: Os,
     alloc: Allocator::Self,
   ) !{ OomErr, SemaFail } -> HirModule {
-    let sema_ctx: Ctx = new_ctx_with_alloc(source, target_os, alloc);
-    on_abort { deinit_ctx(mut_of(sema_ctx)); };
+    let sema_state: Ctx = new_ctx_with_alloc(source, target_os, alloc);
+    on_abort { deinit_ctx(mut_of(sema_state)); };
 
-    handle run(ast, mut_of(sema_ctx)) with {
-      return(_) => {},
-      fail(err) => {
-        report_sema_err(mut_of(sema_ctx), err);
-        perform SemaFail::fail(err);
-      },
+    @{ sema_ast: ast, sema_ctx: mut_of(sema_state) } {
+      handle {
+        sema_state.check_expr_cb = check_expr_cb_wrap;
+        seed_builtins();
+        populate_module(0, ast.top_decls, -1)!;
+        check_bodies()!;
+        eval_all_consts()!;
+      } with {
+        return(_) => {},
+        fail(err) => {
+          report_sema_err(mut_of(sema_state), err);
+          perform SemaFail::fail(err);
+        },
+      };
     };
 
-    if sema_ctx.failed {
-      perform SemaFail::fail(sema_ctx.first_err);
-    }
-
-    let hir_module: HirModule = HirModule::take(mut_of(sema_ctx.hir));
-    deinit_ctx(mut_of(sema_ctx));
+    let hir_module: HirModule = HirModule::take(mut_of(sema_state.hir));
+    deinit_ctx(mut_of(sema_state));
     return reloc(hir_module);
   };
 };
@@ -323,14 +327,7 @@ let finish_fn_call = func(ast: Ref(AstModule()), c: Mut(Ctx), fidx: u32, cal: Hi
 };
 
 let check_call_non_ufcs = func(ast: Ref(AstModule()), c: Mut(Ctx), call: CallExpr, sp: Span) !{ OomErr, SemaFail } -> HirExprId {
-  if c.failed {
-    return HirExprId { idx: 0 };
-  };
-
   let cal: HirExprId = check_expr_as(ast, c, call.callee, Option(TypeId)::none());
-  if c.failed {
-    return HirExprId { idx: 0 };
-  };
 
   let ct: TypeId = expr_ty(c, cal);
   if let Some(fp_idx) = fn_ptr_index(c, ct) {
@@ -560,11 +557,11 @@ let check_if_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), ifx: IfExpr, sp: Sp
     else if else_div {
       et = tt;
     }
-    else if (same_type(c, tt, et) == false) and want.is_none() and (c.failed == false) {
+    else if !same_type(c, tt, et) and want.is_none() {
       slot_restore_snap_range(c, pre_base, then_base);
       let then2: HirExprId = check_expr_as(ast, c, ifx.then_block, Option(TypeId)::some(et));
       let tt2: TypeId = expr_ty(c, then2);
-      if (c.failed == false) and same_type(c, tt2, et) {
+      if same_type(c, tt2, et) {
         then_id = then2;
         tt = tt2;
       }
@@ -737,7 +734,6 @@ let check_block_expr = func(ast: Ref(AstModule()), c: Mut(Ctx), bl: BlockExpr, s
 };
 
 let check_expr_as = func(ast: Ref(AstModule()), c: Mut(Ctx), e: ExprId, want: Option(TypeId)) !{ OomErr, SemaFail } -> HirExprId {
-  if c.failed { return HirExprId { idx: 0 } }
   let sp: Span = expr_span_at(ast, e);
   return match expr_at(ast, e) {
     Lit(lk) => check_lit(ast, c, lk, sp, want),
@@ -1098,7 +1094,7 @@ let check_fn_decl = func(ast: Ref(AstModule()), c: Mut(Ctx), fd: FlatDecl, fidx:
 let ensure_fn_checked = func(ast: Ref(AstModule()), c: Mut(Ctx), fidx: u32)
 !{ OomErr, SemaFail }
 {
-  if c.failed or ((fidx as u64) >= c.fn_metas.len()) {
+  if (fidx as u64) >= c.fn_metas.len() {
     return;
   }
   let fm: FnMeta = c.fn_metas.get(fidx as u64);
@@ -1140,13 +1136,13 @@ let ensure_fn_checked = func(ast: Ref(AstModule()), c: Mut(Ctx), fidx: u32)
   c.cur_mod = saved_cm;
 };
 
-let check_bodies = func(ast: Ref(AstModule()), c: Mut(Ctx))
-!{ OomErr, SemaFail }
-{
-  c.in_bodies = true;
+let check_bodies = func() @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } {
+  let ast: Ref(AstModule()) = sema_ast;
+  let ctx: Mut(Ctx) = sema_ctx;
+  ctx.in_bodies = true;
   let i: u64 = 0;
-  while i < c.fn_metas.len() {
-    ensure_fn_checked(ast, c, i as u32);
+  while i < ctx.fn_metas.len() {
+    ensure_fn_checked(ast, ctx, i as u32);
     i = i + 1;
   };
 };
@@ -1158,15 +1154,5 @@ let check_expr_cb_wrap = func(ast: Ref(AstModule()), raw_c: Mut(u8), eidx: u32, 
 
   let h: HirExprId = check_expr_as(ast, ptr_cast(Mut(Ctx), raw_c), ExprId { idx: eidx }, want);
   return h.idx;
-};
-
-let run = func(ast: Ref(AstModule()), c: Mut(Ctx))
-!{ OomErr, SemaFail }
-{
-  c.check_expr_cb = check_expr_cb_wrap;
-  seed_builtins(c, Span::empty(ast.src, 0));
-  populate_module(ast, c, 0, ast.top_decls, -1)!;
-  check_bodies(ast, c)!;
-  eval_all_consts(ast, c)!;
 };
 
