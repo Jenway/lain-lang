@@ -13,7 +13,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::comptime_cond")::{ is_ct_cond_fast, eval_comptime_cond };
 
 use import("kernel::target")::{ Os };
-use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, BufRange, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtMember, CtMembers, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, GenericFnDef, InstKind, ident_name, is_type_param_expr, mk, ModuleDefInfo, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type, src_slice };
+use import("frontend::sema::ctx")::{ TupleTyInfo, ActiveMod, BufRange, alias_tid_of, no_name, no_span, ClosureTyInfo, const_init_expr, ConstDecl, ContextDefInfo, CtBind, CtField, CtFields, CtMember, CtMembers, CtRange, CtSeq, CtVar, CtVariant, CtVariants, Ctx, EffectDefInfo, expr_ty, extract_returned_expr, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, GenericFnDef, InstKind, ident_name, is_type_param_expr, mk, ModuleDefInfo, SigDefInfo, span_at, StructExprInfo, FieldDefault, type_index, TypeIdVec, void_t, wrap_tag, wrap_type, src_slice, sema_ctx, sema_ast };
 use import("frontend::sema::type_ops")::{ assign_compat, enum_tid, fn_matches_ptr, intern, intern_fn_ptr, same_type, strip_refs, struct_index, struct_size, struct_tid, type_align, type_size };
 use import("frontend::sema::inst_cache")::{ find_inst, hash_inst_request, record_inst };
 use import("frontend::sema::symbols")::{ lookup_type_sym, lookup_value_sym, mod_define, mod_lookup, module_self_tid, named_tid, open_module_into_mod, resolve_path_sym, type_from_name, unit_type };
@@ -30,57 +30,88 @@ pub {
     key_hash: Hash64,
   };
 
+  let resolve_one_inst_arg = func(
+    param: Param,
+    arg_expr: ExprId,
+    mode: InstKind,
+    sp: Span,
+    args_start: u64,
+  ) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> TypeId {
+    let is_mod_param: bool = match expr_at(sema_ast, param.ty) {
+      Ident(psp) => eq(src_slice(sema_ctx, psp), "Module"),
+      _ => false,
+    };
+    return match mode {
+      Module => {
+        if is_mod_param {
+          let Some(ami) = resolve_module_expr(sema_ast, sema_ctx, arg_expr, sp) else {
+            fail(SemaErrKind::TypeMismatch, sp);
+          };
+          TypeId { idx: ami }
+        } else {
+          let tid: TypeId = resolve_type(sema_ast, sema_ctx, arg_expr, sp);
+          ensure_type_laid_out(sema_ast, sema_ctx, tid);
+          tid
+        }
+      },
+      Type => {
+        if is_type_param_expr(sema_ast, sema_ctx.src_text.raw, param.ty) == false {
+          sema_ctx.tid_buf.truncate(args_start);
+          fail_with(SemaErrKind::Unsupported, "GenTyBadArgs", sp);
+        }
+        resolve_type(sema_ast, sema_ctx, arg_expr, sp)
+      },
+      _ => resolve_type(sema_ast, sema_ctx, arg_expr, sp),
+    };
+  };
+
+  let resolve_inst_args = func(
+    fn_expr: FuncExpr,
+    call: CallExpr,
+    mode: InstKind,
+    sp: Span,
+  ) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> BufRange {
+    let expected: u64 = fn_expr.params.len as u64;
+    let count: u64 = match mode {
+      Effect => if (expected > 0) and (call.args.len > 0) { 1 } else { 0 },
+      _ => {
+        if (call.args.len as u64) != expected {
+          fail(SemaErrKind::ArityMismatch, sp);
+        }
+        expected
+      },
+    };
+    let start: u64 = sema_ctx.tid_buf.len();
+    for i in 0..count {
+      let param: Param = sema_ast.params.get((fn_expr.params.start as u64) + i);
+      let arg_expr: ExprId = sema_ast.expr_lists.get((call.args.start as u64) + i);
+      sema_ctx.tid_buf.push(resolve_one_inst_arg(param, arg_expr, mode, sp, start)!);
+    };
+    return BufRange { start: start, len: sema_ctx.tid_buf.len() - start };
+  };
+
   let enter_generic_inst = func(
-    ast: Ref(AstModule()),
-    c: Mut(Ctx),
     gidx: u32,
     call: CallExpr,
     sp: Span,
     mode: InstKind,
-  ) !{ OomErr, SemaFail } -> Lookup(u32, InstMiss) {
-    let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
-    let Let(gld) = decl_at(ast, gf.decl_id) else { return fail(SemaErrKind::Unsupported, sp) };
-    let Func(gfe) = expr_at(ast, gld.init) else { return fail(SemaErrKind::Unsupported, sp) };
-    let np: u64 = gfe.params.len as u64;
-    let is_type: bool = mode == InstKind::Type;
-    let is_mod: bool = mode == InstKind::Module;
-    let is_eff: bool = mode == InstKind::Effect;
-    if (is_eff == false) and ((call.args.len as u64) != np) {
-      if is_mod {
-        return fail_with(SemaErrKind::ArityMismatch, "ArityMismatch", sp);
-      }
-      return fail(SemaErrKind::ArityMismatch, sp);
-    }
-    let base: u64 = c.tid_buf.len();
-    let n: u64 = if is_eff { if (np > 0) and (call.args.len > 0) { 1 } else { 0 } } else { np };
-    for pi in 0..n {
-      let p: Param = ast.params.get((gfe.params.start as u64) + pi);
-      let aex: ExprId = ast.expr_lists.get((call.args.start as u64) + pi);
-      let is_mod_p: bool = match expr_at(ast, p.ty) {
-        Ident(psp) => eq(src_slice(c, psp), "Module"),
-        _ => false,
-      };
-      if is_mod and is_mod_p {
-        let Some(ami) = resolve_module_expr(ast, c, aex, sp) else { return fail(SemaErrKind::TypeMismatch, sp) };
-        c.tid_buf.push(TypeId { idx: ami })
-      } else if is_type and (is_type_param_expr(ast, c.src_text.raw, p.ty) == false) {
-        c.tid_buf.truncate(base);
-        return fail_with(SemaErrKind::Unsupported, "GenTyBadArgs", sp)
-      } else {
-        let atid: TypeId = resolve_type(ast, c, aex, sp);
-        if is_mod { ensure_type_laid_out(ast, c, atid) }
-        c.tid_buf.push(atid)
-      }
+  ) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Lookup(u32, InstMiss) {
+    let gf: GenericFnDef = sema_ctx.generic_fns.get(gidx as u64);
+    let Let(decl) = decl_at(sema_ast, gf.decl_id) else {
+      fail(SemaErrKind::Unsupported, sp);
     };
-    let args: BufRange = BufRange { start: base, len: c.tid_buf.len() - base };
-    let key_hash = hash_inst_request(ast, ref_of(deref(c)), gidx, args, call.witnesses);
-    if let Some(cid) = find_inst(c, mode, gidx, args, key_hash) {
-      c.tid_buf.truncate(args.start);
+    let Func(fn_expr) = expr_at(sema_ast, decl.init) else {
+      fail(SemaErrKind::Unsupported, sp);
+    };
+    let args: BufRange = resolve_inst_args(fn_expr, call, mode, sp)!;
+    let key_hash = hash_inst_request(sema_ast, ref_of(deref(sema_ctx)), gidx, args, call.witnesses);
+    if let Some(cid) = find_inst(sema_ctx, mode, gidx, args, key_hash) {
+      sema_ctx.tid_buf.truncate(args.start);
       return Lookup(u32, InstMiss)::hit(cid);
     }
     return Lookup(u32, InstMiss)::miss(InstMiss {
-      decl: gld,
-      fn_expr: gfe,
+      decl: decl,
+      fn_expr: fn_expr,
       args: args,
       key_hash: key_hash,
     });
@@ -105,9 +136,11 @@ pub {
   ) !{ OomErr, SemaFail } -> Option(u32) {
     let Some(ops) = functor_ops_of(ast, c, gidx) else { return Option(u32)::none() };
     if functor_fn_of(ast, c, gidx).is_none() { return Option(u32)::none() }
-    let s: InstMiss = match enter_generic_inst(ast, c, gidx, call, sp, InstKind::Effect) {
-      Hit(cid) => { return Option(u32)::some(cid); },
-      Miss(m) => m,
+    let s: InstMiss = @{ sema_ast: ast, sema_ctx: c } {
+      match enter_generic_inst(gidx, call, sp, InstKind::Effect) {
+        Hit(cid) => { return Option(u32)::some(cid); },
+        Miss(m) => m,
+      }
     };
     let has_tp: bool = s.args.len > 0;
     let eidx: u32 = c.effects.len() as u32;
@@ -1011,9 +1044,11 @@ pub {
     call: CallExpr,
     sp: Span,
   ) !{ OomErr, SemaFail } -> TypeId {
-    let s: InstMiss = match enter_generic_inst(ast, c, gidx, call, sp, InstKind::Type) {
-      Hit(cid) => { return TypeId { idx: cid }; },
-      Miss(m) => m,
+    let s: InstMiss = @{ sema_ast: ast, sema_ctx: c } {
+      match enter_generic_inst(gidx, call, sp, InstKind::Type) {
+        Hit(cid) => { return TypeId { idx: cid }; },
+        Miss(m) => m,
+      }
     };
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
     let wcount: u64 = bind_type_params_and_witnesses(ast, c, gf, s.fn_expr, s.args.start, s.args.len);
@@ -1451,9 +1486,11 @@ pub {
     sp: Span,
   ) !{ OomErr, SemaFail } -> u32 {
     let gf: GenericFnDef = c.generic_fns.get(gidx as u64);
-    let s: InstMiss = match enter_generic_inst(ast, c, gidx, call, sp, InstKind::Module) {
-      Hit(cid) => { return cid; },
-      Miss(m) => m,
+    let s: InstMiss = @{ sema_ast: ast, sema_ctx: c } {
+      match enter_generic_inst(gidx, call, sp, InstKind::Module) {
+        Hit(cid) => { return cid; },
+        Miss(m) => m,
+      }
     };
     Scope::push_scope(mut_of(c.type_params));
     bind_call_witnesses(ast, c, gidx, call);
