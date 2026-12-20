@@ -2,6 +2,7 @@ use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr, align_up };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq, parse_i64, starts_with };
+let en = import("std::enum");
 use import("frontend::syntax::span")::{ Span, SourceId };
 use import("frontend::ast::model")::{ AstModule, IdRange, Expr, ExprId, StmtId, LetDecl, FuncExpr, StructExpr, FieldDef, FieldInit, Param, BinOp, EnumExpr, VariantDef, CallExpr, WitnessParam, FieldExpr, UseDecl, ExternDecl, ContextBind, ContextDecl };
 use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirRange, SemaErrKind, SemaFail, ArrayInfo, SimdInfo, HirType, FieldInfo, StructInfo, HirParam, HirCall, HirBlock, HirField, HirFieldInit, HirStructLit, HirExprKind, HirExpr, HirFn, HirDropFn, VariantInfo, EnumInfo, HirEnumLit, HirPtrOffset, HirFieldPtr, HirGlobal };
@@ -144,9 +145,23 @@ pub {
     resolve_effect_list_into(ast, text, c, eff_r, mut_of(c.cur_effs), 0, no_span());
     return base };
 
+  let BuiltinEff = enum(u8) { Trap, OomErr, OomOf };
+  let CtSeqKind = enum(u8) { MembersOf, Members, VariantsOf, Variants, FieldsOf, Fields };
+  let BuiltinTyCtor = enum(u8) { Array, Simd, Slice, MutSlice, Ref, Mut, Uninit, Opaque, Closure };
+  let ExternAbi = enum(u8) { C, Lainvm };
+  let CtMemberField = enum(u8) { Name, Value };
+  let CtVariantField = enum(u8) { Name, Tag, Index, Value };
+  let CtStructField = enum(u8) { Name, Offset, Size, Index, Type };
+  let GenericRetKind = enum(u8) { Other, Type, Module, Sig };
+
+  let is_slice_struct_name = func(name: Slice(u8)) -> bool {
+    let Some(c) = en::from_name(BuiltinTyCtor, name) else { return false };
+    return match c { Slice | MutSlice => true, _ => false };
+  };
+
   let eff_allowed = func(c: Mut(Ctx), eidx: u32) !{ OomErr } -> bool {
     let ename: Slice(u8) = c.effects.get(eidx as u64).name;
-    if eq(ename, "Trap") or eq(ename, "OomErr") or eq(ename, "OomOf") { return true }
+    if en::from_name(BuiltinEff, ename).is_some() { return true }
     for hi in 0..c.handled_effs.len() { if c.handled_effs.get(hi) == eidx { c.used_handle_effs.push(eidx);
         return true;
       } };
@@ -199,9 +214,10 @@ pub {
       Range(r) => CtSeq::Range(CtRange { from: ct_int_of(ast, text, c, r.from, sp), to: ct_int_of(ast, text, c, r.to, sp) }),
       Call(cl) => {
         let cname: Slice(u8) = match ast.exprs.get(cl.callee.idx as u64) { Ident(nsp) => Span::slice(nsp, text), Path(_) => eff_callee_name(ast, text, cl.callee), Field(fe) => Span::slice(fe.field, text), _ => no_name() };
-        if eq(cname, "members_of") or eq(cname, "members") {
-          if (cl.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp) }
-          else {
+        let Some(sk) = en::from_name(CtSeqKind, cname) ?{ M: en::SnakeCase } else { return fail_sema(c, SemaErrKind::Unsupported, sp) };
+        if (cl.args.len as u64) != 1 { return fail_sema(c, SemaErrKind::ArityMismatch, sp) }
+        match sk {
+          MembersOf | Members => {
             let a_e: ExprId = call_arg(ast, cl, 0);
             let m_opt: Option(SymEntry) = match ast.exprs.get(a_e.idx as u64) {
               Ident(isp) => lookup_type_sym(c, Span::slice(isp, text)),
@@ -222,23 +238,21 @@ pub {
               },
               None => fail_sema(c, SemaErrKind::TypeMismatch, sp),
             }
-          }
-        } else if eq(cname, "variants_of") or eq(cname, "variants") {
-          if (cl.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp) }
-          else {
+          },
+          VariantsOf | Variants => {
             let tid_v: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
             ensure_type_laid_out(ast, text, c, tid_v);
             match HirModule::type_at(ref_of(c.hir), tid_v) {
               Enum(eidx_v) => CtSeq::Variants(CtVariants { enum_idx: eidx_v, count: HirModule::enum_at(ref_of(c.hir), eidx_v).variants.len }),
               _ => fail_sema(c, SemaErrKind::TypeMismatch, sp),
             }
-          }
-        } else if (eq(cname, "fields_of") == false) and (eq(cname, "fields") == false) { fail_sema(c, SemaErrKind::Unsupported, sp) }
-        else if (cl.args.len as u64) != 1 { fail_sema(c, SemaErrKind::ArityMismatch, sp) }
-        else { let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
-          ensure_type_laid_out(ast, text, c, tid);
-          let Some(v) = struct_index(c, tid) else { return fail_sema(c, SemaErrKind::TypeMismatch, sp) };
-          CtSeq::Fields(CtFields { struct_idx: v, count: HirModule::struct_at(ref_of(c.hir), v).fields.len })
+          },
+          FieldsOf | Fields => {
+            let tid: TypeId = resolve_type(ast, text, c, call_arg(ast, cl, 0), sp);
+            ensure_type_laid_out(ast, text, c, tid);
+            let Some(v) = struct_index(c, tid) else { return fail_sema(c, SemaErrKind::TypeMismatch, sp) };
+            CtSeq::Fields(CtFields { struct_idx: v, count: HirModule::struct_at(ref_of(c.hir), v).fields.len })
+          },
         }
       },
       _ => fail_sema(c, SemaErrKind::Unsupported, sp),
@@ -371,9 +385,11 @@ pub {
         Call(call) => { let callee: Expr = ast.exprs.get(call.callee.idx as u64);
           let cname: Slice(u8) = ident_name(callee, text);
           let tag: u8 = wrap_tag(cname);
+          let ctor_opt: Option(BuiltinTyCtor) = en::from_name(BuiltinTyCtor, cname);
+          let is_closure_ctor: bool = match ctor_opt { Some(bc) => match bc { Closure => call.args.len == 1, _ => false }, None => false };
           if (tag != 0) and (call.args.len == 1) { wrappers.push(tag);
             cur = ast.expr_lists.get(call.args.start as u64) }
-          else if eq(cname, "Closure") and (call.args.len == 1) { let Func(fe_c) = ast.exprs.get(ast.expr_lists.get(call.args.start as u64).idx as u64) else { wrappers.drop();
+          else if is_closure_ctor { let Func(fe_c) = ast.exprs.get(ast.expr_lists.get(call.args.start as u64).idx as u64) else { wrappers.drop();
               fail_note(c, SemaErrKind::Unsupported, "UnsupportedClosureType", sp) };
             tid = resolve_fn_sig_type(ast, text, c, fe_c, sp, true);
             done = true }
@@ -385,29 +401,49 @@ pub {
                 tid = if is_module_ret_fn(ast, text, c, gi) { module_self_tid(c, instantiate_generic_module(ast, text, c, gi, call, sp), sp) } else { instantiate_generic_type(ast, text, c, gi, call, sp) };
                 if wl > 0 { Scope::pop_scope(mut_of(c.type_params)) };
                 done = true } }
-            if is_gen == false { if (eq(cname, "Array") or eq(cname, "Simd")) and (call.args.len == 2) { let elem_tid: TypeId = resolve_type(ast, text, c, ast.expr_lists.get(call.args.start as u64), sp);
-                let n_e: ExprId = ast.expr_lists.get((call.args.start as u64) + 1);
-                let n_val: u64 = match ast.exprs.get(n_e.idx as u64) { Lit(lk) => match lk { Int => parse_i64(Span::slice(ast.expr_spans.get(n_e.idx as u64), text)).unwrap_or(0) as u64, _ => 0 }, _ => 0 };
-                let total_sz: u32 = type_size(c, elem_tid) * (n_val as u32);
-                if eq(cname, "Array") { tid = intern(c, HirType::Array { ArrayInfo { elem: elem_tid, len: n_val, size: total_sz, align: type_align(c, elem_tid) } }) }
-                else { require(c, (total_sz == 16) or (total_sz == 32) or (total_sz == 64), SemaErrKind::Unsupported, sp);
-                  tid = intern(c, HirType::Simd { SimdInfo { elem: elem_tid, lanes: n_val as u16, size: total_sz, align: total_sz } }) }
-                done = true }
-              else if (eq(cname, "Slice") or eq(cname, "MutSlice")) and (call.args.len == 1) { tid = slice_ty_of(c, resolve_type(ast, text, c, ast.expr_lists.get(call.args.start as u64), sp), eq(cname, "MutSlice"));
-                done = true }
-              else if eq(cname, "typeof") and (call.args.len == 1) {
-                let arg_e: ExprId = ast.expr_lists.get(call.args.start as u64);
-                let Ident(an) = ast.exprs.get(arg_e.idx as u64) else { wrappers.drop();
-                  return fail_sema(c, SemaErrKind::Unsupported, sp) };
-                let Some(ent) = lookup_value_sym(c, Span::slice(an, text)) else { wrappers.drop();
-                  return fail_sema(c, SemaErrKind::UnknownIdent, sp) };
-                match ent.kind {
-                  Local(lid) => { tid = HirModule::local_at(ref_of(c.hir), lid).ty; done = true },
-                  _ => { wrappers.drop(); return fail_sema(c, SemaErrKind::Unsupported, sp) },
+            if is_gen == false {
+              let handled_ctor: bool = false;
+              if let Some(bc) = ctor_opt {
+                match bc {
+                  Array | Simd => if call.args.len == 2 {
+                    let elem_tid: TypeId = resolve_type(ast, text, c, ast.expr_lists.get(call.args.start as u64), sp);
+                    let n_e: ExprId = ast.expr_lists.get((call.args.start as u64) + 1);
+                    let n_val: u64 = match ast.exprs.get(n_e.idx as u64) { Lit(lk) => match lk { Int => parse_i64(Span::slice(ast.expr_spans.get(n_e.idx as u64), text)).unwrap_or(0) as u64, _ => 0 }, _ => 0 };
+                    let total_sz: u32 = type_size(c, elem_tid) * (n_val as u32);
+                    match bc {
+                      Array => { tid = intern(c, HirType::Array { ArrayInfo { elem: elem_tid, len: n_val, size: total_sz, align: type_align(c, elem_tid) } }) },
+                      _ => {
+                        require(c, (total_sz == 16) or (total_sz == 32) or (total_sz == 64), SemaErrKind::Unsupported, sp);
+                        tid = intern(c, HirType::Simd { SimdInfo { elem: elem_tid, lanes: n_val as u16, size: total_sz, align: total_sz } });
+                      },
+                    };
+                    done = true;
+                    handled_ctor = true;
+                  },
+                  Slice | MutSlice => if call.args.len == 1 {
+                    let is_m: bool = match bc { MutSlice => true, _ => false };
+                    tid = slice_ty_of(c, resolve_type(ast, text, c, ast.expr_lists.get(call.args.start as u64), sp), is_m);
+                    done = true;
+                    handled_ctor = true;
+                  },
+                  _ => {},
                 };
               }
-              else { wrappers.drop();
-                fail_note(c, SemaErrKind::Unsupported, "UnsupportedCallType", sp) } } }
+              if handled_ctor == false {
+                if eq(cname, "typeof") and (call.args.len == 1) {
+                  let arg_e: ExprId = ast.expr_lists.get(call.args.start as u64);
+                  let Ident(an) = ast.exprs.get(arg_e.idx as u64) else { wrappers.drop();
+                    return fail_sema(c, SemaErrKind::Unsupported, sp) };
+                  let Some(ent) = lookup_value_sym(c, Span::slice(an, text)) else { wrappers.drop();
+                    return fail_sema(c, SemaErrKind::UnknownIdent, sp) };
+                  match ent.kind {
+                    Local(lid) => { tid = HirModule::local_at(ref_of(c.hir), lid).ty; done = true },
+                    _ => { wrappers.drop(); return fail_sema(c, SemaErrKind::Unsupported, sp) },
+                  };
+                } else { wrappers.drop();
+                  fail_note(c, SemaErrKind::Unsupported, "UnsupportedCallType", sp) }
+              }
+            } }
         },
         Func(fe) => { tid = resolve_fn_sig_type(ast, text, c, fe, sp, false);
           done = true },
@@ -744,11 +780,13 @@ pub {
   let declare_extern_common = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), fd: FlatDecl, ed: ExternDecl, midx: u32) !{ OomErr, SemaFail } { let name: Slice(u8) = Span::slice(ed.name, text);
     if ed.abi.end > ed.abi.start {
       let abi: Slice(u8) = Span::slice(ed.abi, text);
-      if eq(abi, "lainvm") {
-        if c.target_os != Os::LainVm { fail_sema(c, SemaErrKind::Unsupported, ast.decl_spans.get(fd.id as u64)) }
-      } else if eq(abi, "C") == false {
-        fail_sema(c, SemaErrKind::Unsupported, ast.decl_spans.get(fd.id as u64))
-      }
+      let Some(ak) = en::from_name(ExternAbi, abi) ?{ M: en::IgnoreCase } else {
+        return fail_sema(c, SemaErrKind::Unsupported, ast.decl_spans.get(fd.id as u64));
+      };
+      match ak {
+        Lainvm => if c.target_os != Os::LainVm { fail_sema(c, SemaErrKind::Unsupported, ast.decl_spans.get(fd.id as u64)) },
+        C => {},
+      };
     }
     if ed.lib.end > ed.lib.start { HirModule::add_link_lib(mut_of(c.hir), Span::slice(ed.lib, text)) }
     let fid: HirFnId = emit_hir_fn(ast, text, c, name, ed.params, ed.ret, ed.effects, fd.is_pub or ed.is_pub, true, Span::slice(ed.link, text), ast.decl_spans.get(fd.id as u64), c.cur_mod);
@@ -994,7 +1032,7 @@ pub {
 
   let slice_ptr_elem = func(c: Mut(Ctx), t: TypeId) -> Option(TypeId) { let Some(sidx) = struct_index(c, t) else { return Option(TypeId)::none() };
     let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
-    if ((eq(sinfo.name, "Slice") or eq(sinfo.name, "MutSlice")) == false) or (sinfo.fields.len != 2) { return Option(TypeId)::none() }
+    if (is_slice_struct_name(sinfo.name) == false) or (sinfo.fields.len != 2) { return Option(TypeId)::none() }
     return match HirModule::type_at(ref_of(c.hir), HirModule::field_at(ref_of(c.hir), sinfo.fields.start).ty) { Ref(x) | Mut(x) => Option(TypeId)::some(x), _ => Option(TypeId)::none() } };
 
   let slice_ty_of = func(c: Mut(Ctx), elem: TypeId, is_mut: bool) !{ OomErr } -> TypeId { let cache: Mut(Vec(u32)) = if is_mut { mut_of(c.mut_slice_cache) } else { mut_of(c.slice_cache) };
@@ -1195,36 +1233,40 @@ pub {
   let ct_field_value = func(c: Mut(Ctx), want: Option(TypeId), bv: CtBind, f: FieldExpr, text: Slice(u8), sp: Span) !{ OomErr, SemaFail } -> HirExprId { let fname: Slice(u8) = Span::slice(f.field, text);
     match bv {
       Member(mi) => {
-        if eq(fname, "name") { return str_lit_hir(c, want, mi.name, sp) }
-        if eq(fname, "value") {
-          let se: SymEntry = c.mod_syms.get(mi.sym_idx as u64);
-          return match se.kind {
-            Func(fid) => mk(c, HirExprKind::Fn { fid }, intern(c, HirType::Fn { fid.idx }), sp),
-            _ => fail_sema(c, SemaErrKind::TypeMismatch, sp),
-          };
-        } else {
-          return fail_sema(c, SemaErrKind::UnknownField, sp)
+        let Some(mf) = en::from_name(CtMemberField, fname) ?{ M: en::SnakeCase } else { return fail_sema(c, SemaErrKind::UnknownField, sp) };
+        match mf {
+          Name => str_lit_hir(c, want, mi.name, sp),
+          Value => {
+            let se: SymEntry = c.mod_syms.get(mi.sym_idx as u64);
+            match se.kind {
+              Func(fid) => mk(c, HirExprKind::Fn { fid }, intern(c, HirType::Fn { fid.idx }), sp),
+              _ => fail_sema(c, SemaErrKind::TypeMismatch, sp),
+            }
+          },
         }
       },
       Variant(vi) => {
-        if eq(fname, "name") { return str_lit_hir(c, want, vi.name, sp) }
-        if eq(fname, "tag") { return mk(c, HirExprKind::IntConst(vi.tag_val as i64), c.u64_tid, sp) }
-        if eq(fname, "index") { return mk(c, HirExprKind::IntConst(vi.variant_idx as i64), c.u64_tid, sp) }
-        if eq(fname, "value") {
-          if vi.has_payload { sema_note(c, "VariantHasPayload"); return fail_sema(c, SemaErrKind::TypeMismatch, sp) }
-          let ei_v: EnumInfo = HirModule::enum_at(ref_of(c.hir), vi.enum_idx);
-          return enum_lit_expr(c, vi.enum_idx, ei_v.variants.start + vi.variant_idx, Option(HirExprId)::none(), sp)
+        let Some(vf) = en::from_name(CtVariantField, fname) ?{ M: en::SnakeCase } else { return fail_sema(c, SemaErrKind::UnknownField, sp) };
+        match vf {
+          Name => str_lit_hir(c, want, vi.name, sp),
+          Tag => mk(c, HirExprKind::IntConst(vi.tag_val as i64), c.u64_tid, sp),
+          Index => mk(c, HirExprKind::IntConst(vi.variant_idx as i64), c.u64_tid, sp),
+          Value => {
+            if vi.has_payload { sema_note(c, "VariantHasPayload"); return fail_sema(c, SemaErrKind::TypeMismatch, sp) }
+            let ei_v: EnumInfo = HirModule::enum_at(ref_of(c.hir), vi.enum_idx);
+            enum_lit_expr(c, vi.enum_idx, ei_v.variants.start + vi.variant_idx, Option(HirExprId)::none(), sp)
+          },
         }
-        return fail_sema(c, SemaErrKind::UnknownField, sp)
       },
       Field(fi) => {
-        if eq(fname, "name") { return str_lit_hir(c, want, fi.name, sp) }
-        if eq(fname, "offset") { return mk(c, HirExprKind::IntConst(fi.offset as i64), c.u64_tid, sp) }
-        if eq(fname, "size") { return mk(c, HirExprKind::IntConst(fi.size as i64), c.u64_tid, sp) }
-        if eq(fname, "index") { return mk(c, HirExprKind::IntConst(fi.index as i64), c.u64_tid, sp) }
-        if eq(fname, "type") { sema_note(c, "CtTypeValue");
-          return fail_sema(c, SemaErrKind::Unsupported, sp) }
-        return fail_sema(c, SemaErrKind::UnknownField, sp)
+        let Some(sf) = en::from_name(CtStructField, fname) ?{ M: en::SnakeCase } else { return fail_sema(c, SemaErrKind::UnknownField, sp) };
+        match sf {
+          Name => str_lit_hir(c, want, fi.name, sp),
+          Offset => mk(c, HirExprKind::IntConst(fi.offset as i64), c.u64_tid, sp),
+          Size => mk(c, HirExprKind::IntConst(fi.size as i64), c.u64_tid, sp),
+          Index => mk(c, HirExprKind::IntConst(fi.index as i64), c.u64_tid, sp),
+          Type => { sema_note(c, "CtTypeValue"); fail_sema(c, SemaErrKind::Unsupported, sp) },
+        }
       },
       Int(_) => {
         sema_note(c, "CtIntField");
@@ -1238,7 +1280,7 @@ pub {
     let Some(re) = gfe.ret_ty else { return 0 };
     let Ident(rsp) = ast.exprs.get(re.idx as u64) else { return 0 };
     let rn: Slice(u8) = Span::slice(rsp, text);
-    return if eq(rn, "Module") { 2 } else if eq(rn, "Type") { 1 } else if eq(rn, "Sig") { 3 } else { 0 } };
+    return match en::from_name(GenericRetKind, rn) { Some(rk) => rk as u8, None => 0 } };
 
   let sym_of_expr = func(ast: Ref(AstModule()), text: Slice(u8), c: Mut(Ctx), e: ExprId) !{ OomErr, SemaFail } -> Option(SymEntry) { return match ast.exprs.get(e.idx as u64) {
       Ident(nsp) => lookup_value_sym(c, Span::slice(nsp, text)),
@@ -1258,7 +1300,7 @@ pub {
     return match ast.exprs.get(e.idx as u64) {
       Struct(_) | SigLit(_) | EffectRow(_) => true,
       Call(call) => { let cn: Slice(u8) = ident_name(ast.exprs.get(call.callee.idx as u64), text);
-        if eq(cn, "Array") or eq(cn, "Slice") or eq(cn, "MutSlice") or eq(cn, "Ref") or eq(cn, "Mut") or eq(cn, "Uninit") or eq(cn, "Opaque") { true }
+        if match en::from_name(BuiltinTyCtor, cn) { Some(bc) => match bc { Closure => false, _ => true }, None => false } { true }
         else { match sym_of_expr(ast, text, c, call.callee) { Some(se) => match se.kind { GenericFn(gi) => generic_ret_kind(ast, text, c, gi) != 0, _ => false }, None => false } } },
       Ident(_) | Path(_) | Field(_) => type_entry_at(ast, text, c, sym_of_expr(ast, text, c, e), depth),
       _ => false,
