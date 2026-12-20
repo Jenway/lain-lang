@@ -1,0 +1,164 @@
+// Small HIR expression, slice, pointer, and sema diagnostic helpers (split from types.lain).
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+let en = import("std::enum");
+use import("frontend::syntax::span")::{ Span };
+use import("frontend::ast::model")::{ ExprId, BinOp };
+use import("frontend::sema::hir")::{
+  HirModule, TypeId, HirExprId, HirRange, SemaErrKind, SemaFail,
+  HirType, FieldInfo, StructInfo, HirField, HirFieldInit, HirStructLit,
+  HirExprKind, HirPtrOffset, HirFieldPtr
+};
+use import("frontend::sema::ctx")::{
+  Ctx, StructExprInfo, expr_ty, fail_sema, mk, sema_note, void_t
+};
+use import("frontend::sema::type_ops")::{ intern, struct_index, type_size };
+
+pub {
+  let BuiltinTyCtor = enum(u8) { Array, Simd, Slice, MutSlice, Ref, Mut, Uninit, Opaque, Closure };
+
+  let is_slice_struct_name = func(name: Slice(u8)) -> bool {
+    let Some(c) = en::from_name(BuiltinTyCtor, name) else { return false };
+    return match c { Slice | MutSlice => true, _ => false };
+  };
+
+  let fail_note = func(c: Mut(Ctx), kind: SemaErrKind, note: Slice(u8), sp: Span) !{ SemaFail } -> Never {
+    sema_note(c, note);
+    fail_sema(c, kind, sp)
+  };
+
+  let require = func(c: Mut(Ctx), ok: bool, kind: SemaErrKind, sp: Span) !{ SemaFail } {
+    if ok == false { fail_sema(c, kind, sp) }
+  };
+
+  let slice_ptr_elem = func(c: Mut(Ctx), t: TypeId) -> Option(TypeId) {
+    let Some(sidx) = struct_index(c, t) else { return Option(TypeId)::none() };
+    let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+    if (is_slice_struct_name(sinfo.name) == false) or (sinfo.fields.len != 2) { return Option(TypeId)::none() }
+    return match HirModule::type_at(ref_of(c.hir), HirModule::field_at(ref_of(c.hir), sinfo.fields.start).ty) {
+      Ref(x) | Mut(x) => Option(TypeId)::some(x),
+      _ => Option(TypeId)::none(),
+    };
+  };
+
+  let slice_ty_of = func(c: Mut(Ctx), elem: TypeId, is_mut: bool) !{ OomErr } -> TypeId {
+    let cache: Mut(Vec(u32)) = if is_mut { mut_of(c.mut_slice_cache) } else { mut_of(c.slice_cache) };
+    let eidx: u64 = elem.idx as u64;
+    if eidx < cache.len() {
+      let cached: u32 = cache.get(eidx);
+      if cached > 0 { return TypeId { idx: cached - 1 } }
+    }
+    let cname: Slice(u8) = if is_mut { "MutSlice" } else { "Slice" };
+    let ptr_ty: TypeId = intern(c, if is_mut { HirType::Mut { elem } } else { HirType::Ref { elem } });
+    let fstart: u32 = c.hir.fields.len() as u32;
+    HirModule::add_field(mut_of(c.hir), FieldInfo { name: "ptr", ty: ptr_ty, offset: 0 });
+    HirModule::add_field(mut_of(c.hir), FieldInfo { name: "len", ty: c.u64_tid, offset: 8 });
+    let sidx: u32 = HirModule::add_struct(mut_of(c.hir), StructInfo { name: cname, fields: HirRange { start: fstart, len: 2 }, size: 16, align: 8, no_reloc: false });
+    let rtid: TypeId = HirModule::add_type(mut_of(c.hir), HirType::Struct { sidx });
+    c.struct_tys.push(rtid);
+    c.struct_exprs.push(StructExprInfo { expr: ExprId { idx: 0 }, mod_idx: 0 as u32 });
+    while cache.len() <= eidx { cache.push(0) };
+    cache.set(eidx, rtid.idx + 1);
+    return rtid;
+  };
+
+  let ptr_elem_type = func(c: Mut(Ctx), tid: TypeId) -> Option(TypeId) {
+    return match HirModule::type_at(ref_of(c.hir), tid) {
+      Ref(et) | Mut(et) => Option(TypeId)::some(et),
+      _ => Option(TypeId)::none(),
+    };
+  };
+
+  let slot_elem_type = func(c: Mut(Ctx), tid: TypeId) -> Option(TypeId) {
+    return match HirModule::type_at(ref_of(c.hir), tid) {
+      Ref(et) | Mut(et) | Uninit(et) => Option(TypeId)::some(et),
+      _ => Option(TypeId)::none(),
+    };
+  };
+
+  let is_add_op = func(op: BinOp) -> bool {
+    return match op { Add => true, _ => false };
+  };
+
+  let finish_index_expr = func(c: Mut(Ctx), base_h: HirExprId, idx_h: HirExprId, sp: Span) !{ OomErr, SemaFail } -> HirExprId {
+    let bt: TypeId = expr_ty(c, base_h);
+    let ptr_h: HirExprId = base_h;
+    let ptr_ty: TypeId = bt;
+    if let Some(sidx) = struct_index(c, bt) {
+      if let Some(abs) = HirModule::find_field(ref_of(c.hir), sidx, "ptr") {
+        ptr_ty = HirModule::field_at(ref_of(c.hir), abs).ty;
+        ptr_h = mk(c, HirExprKind::Field { HirField { base: base_h, struct_idx: sidx, field: abs } }, ptr_ty, sp);
+      }
+    }
+    let is_arr: bool = match HirModule::type_at(ref_of(c.hir), ptr_ty) { Array(_) => true, _ => false };
+    let elem: TypeId = match HirModule::type_at(ref_of(c.hir), ptr_ty) {
+      Ref(t) | Mut(t) => t,
+      Array(ai) => ai.elem,
+      _ => fail_sema(c, SemaErrKind::TypeMismatch, sp),
+    };
+    let res_ptr_ty: TypeId = if is_arr { intern(c, HirType::Mut { elem }) } else { ptr_ty };
+    let inner: HirExprId = mk(c, HirExprKind::PtrOffset { po: HirPtrOffset { base: ptr_h, index: idx_h, elem_size: type_size(c, elem) } }, res_ptr_ty, sp);
+    return mk(c, HirExprKind::Deref { inner }, elem, sp);
+  };
+
+  let mk_slice_lit = func(c: Mut(Ctx), stid: TypeId, sidx: u32, fstart: u32, p_h: HirExprId, l_h: HirExprId, sp: Span) !{ OomErr } -> HirExprId {
+    let istart: u32 = c.hir.inits.len() as u32;
+    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fstart, val: p_h });
+    HirModule::add_init(mut_of(c.hir), HirFieldInit { index: fstart + (1 as u32), val: l_h });
+    return mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: sidx, inits: HirRange { start: istart, len: 2 } } }, stid, sp);
+  };
+
+  let str_as_slice_expr = func(c: Mut(Ctx), want: Option(TypeId), sidx: u32, rtid: TypeId, slen: u64, sp: Span) !{ OomErr } -> Option(HirExprId) {
+    let Some(wt) = want else { return Option(HirExprId)::none() };
+    let Some(st_idx) = struct_index(c, wt) else { return Option(HirExprId)::none() };
+    let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), st_idx);
+    if sinfo.fields.len == 1 {
+      let f0: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start);
+      if let Some(inner_sl) = str_as_slice_expr(c, Option(TypeId)::some(f0.ty), sidx, rtid, slen, sp) {
+        let istart1: u32 = c.hir.inits.len() as u32;
+        HirModule::add_init(mut_of(c.hir), HirFieldInit { index: sinfo.fields.start, val: inner_sl });
+        return Option(HirExprId)::some(mk(c, HirExprKind::StructLit { HirStructLit { struct_idx: st_idx, inits: HirRange { start: istart1, len: 1 } } }, wt, sp));
+      }
+      return Option(HirExprId)::none();
+    }
+    if (eq(sinfo.name, "Slice") == false) or (sinfo.fields.len != 2) { return Option(HirExprId)::none() }
+    let ptr_h: HirExprId = mk(c, HirExprKind::StrLit { sidx }, rtid, sp);
+    let len_h: HirExprId = mk(c, HirExprKind::IntConst(slen as i64), c.u64_tid, sp);
+    return Option(HirExprId)::some(mk_slice_lit(c, wt, st_idx, sinfo.fields.start, ptr_h, len_h, sp));
+  };
+
+  let make_field_ptr = func(c: Mut(Ctx), base: HirExprId, want_sidx: Option(u32), fidx: u64, off_opt: Option(u32), fty_opt: Option(TypeId), sp: Span) !{ OomErr, SemaFail } -> HirExprId {
+    let bt: TypeId = expr_ty(c, base);
+    let is_mut: bool = match HirModule::type_at(ref_of(c.hir), bt) { Mut(_) => true, _ => false };
+    let Some(inner) = ptr_elem_type(c, bt) else { return fail_sema(c, SemaErrKind::TypeMismatch, sp) };
+    let Some(sidx) = struct_index(c, inner) else { return fail_sema(c, SemaErrKind::TypeMismatch, sp) };
+    if let Some(ws) = want_sidx { if sidx != ws { return fail_sema(c, SemaErrKind::TypeMismatch, sp) } }
+    let off: u32 = 0;
+    let fty: TypeId = void_t();
+    if let Some(o) = off_opt {
+      off = o;
+      fty = fty_opt.unwrap_or(void_t());
+    } else {
+      let sinfo: StructInfo = HirModule::struct_at(ref_of(c.hir), sidx);
+      if fidx >= (sinfo.fields.len as u64) { return fail_sema(c, SemaErrKind::UnknownField, sp) }
+      let fi: FieldInfo = HirModule::field_at(ref_of(c.hir), sinfo.fields.start + (fidx as u32));
+      off = fi.offset;
+      fty = fi.ty;
+    }
+    let res_ty: TypeId = intern(c, if is_mut { HirType::Mut { fty } } else { HirType::Ref { fty } });
+    return mk(c, HirExprKind::FieldPtr { HirFieldPtr { base: base, offset: off } }, res_ty, sp);
+  };
+
+  let str_lit_hir = func(c: Mut(Ctx), want: Option(TypeId), bytes: Slice(u8), sp: Span) !{ OomErr } -> HirExprId {
+    let buf: Vec(u8) = Vec(u8)::new();
+    for i in 0..bytes.len { buf.push(bytes[i]) };
+    buf.push(0);
+    let sidx: u32 = HirModule::add_str_lit(mut_of(c.hir), buf.as_slice());
+    let rtid: TypeId = intern(c, HirType::Ref { c.u8_tid });
+    if let Some(h) = str_as_slice_expr(c, want, sidx, rtid, buf.len() - 1, sp) { return h }
+    return mk(c, HirExprKind::StrLit { sidx }, rtid, sp);
+  };
+};
