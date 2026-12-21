@@ -1,6 +1,6 @@
 # Wired Standalone Self-Hosting Specification (`WIR1` / `WMAN1`)
 
-Wired is a standalone RVSDG graph compiler and MCP JSON-RPC engine. It has zero dependency on any external host language or runtime — only a C99 compiler (`clang`/`gcc`).
+Wired is a standalone RVSDG graph compiler, live graph editor, and MCP JSON-RPC engine. It has zero dependency on any external host language or runtime — after a one-time C99 bootstrap compile, its native Windows x86_64 PE32+ backend (`08_emit_pe_x64.wpkg`) self-hosts and self-iterates with zero external toolchain (importing only 11 functions from `kernel32.dll`).
 
 ## 1. File Formats
 
@@ -12,6 +12,8 @@ wired/pkgs/01_util.wpkg
 wired/pkgs/02_loader.wpkg
 wired/pkgs/03_verify.wpkg
 wired/pkgs/04_emit_c.wpkg
+wired/pkgs/07_edit.wpkg
+wired/pkgs/08_emit_pe_x64.wpkg
 wired/pkgs/05_mcp.wpkg
 wired/pkgs/06_main.wpkg
 ```
@@ -20,6 +22,7 @@ wired/pkgs/06_main.wpkg
 Line-oriented ASCII file. Blank lines and lines starting with `#` are ignored.
 - `WIR1` — required header magic (first non-comment, non-blank line).
 - `ENTRY <region_id>` — optional; sets entry region (default `0`).
+- `M <region_id> <name>` — optional; records an ASCII identifier name for `<region_id>` (metadata only, ignored by verifier/codegen).
 - `S <str_id> <byte_len> <hex_bytes>` — string table entry. `<hex_bytes>` is `2 * byte_len` lowercase hex chars, or `-` when `byte_len == 0`.
 - `R <region_id> <kind> <num_in> <num_out> <in_ty_0> ... <out_ty_0> ...` — begins a region.
   - `<kind>`: `0` = Root/Callable, `1` = GammaBranch, `2` = ThetaBody.
@@ -133,8 +136,8 @@ Every valid graph emits one self-contained C99 file:
    - `EXIT` stores wired sources into `out[p]`.
 5. `int main(int argc, char **argv)` setting binary stdin/stdout on `_WIN32`, saving `g_argc`/`g_argv`, calling `w_reg_<entry_id>(in0, out0)`, returning `(int)out0[1]`.
 
-## 6. In-Memory Flat Graph Store Layout (5 Linear `buf` Handles)
-Passed across `02_loader` -> `03_verify` -> `04_emit_c` -> `05_mcp`:
+## 6. In-Memory Flat Graph Store Layout (5 Linear `buf` Handles + Optional `meta`)
+Passed across `02_loader` -> `03_verify` -> `04_emit_c` / `08_emit_pe_x64`:
 1. `strs` (`buf`): sequential records `[str_id, byte_len, b0, ..., b_{len-1}]`.
 2. `regs` (`buf`): fixed **10-slot stride** per region:
    `[reg_id, kind, num_in, num_out, ty_off, node_off, node_cnt, wire_off, wire_cnt, entry_flag]`.
@@ -146,6 +149,13 @@ Passed across `02_loader` -> `03_verify` -> `04_emit_c` -> `05_mcp`:
 4. `nodes` (`buf`): fixed **4-slot stride**: `[node_id, opcode, imm0, imm1]`.
 5. `wires` (`buf`): fixed **4-slot stride**: `[src_node, src_port, dst_node, dst_port]`.
 
+Optional 6th buffer `meta` (passed across `02_loader` -> `07_edit` -> `05_mcp`; NOT passed to verifier/backends):
+- Sequential tagged records:
+  - Tag `1`: `[1, reg_id, name_len, c_0 .. c_{name_len-1}]` (symbolic region name; stride `3 + name_len`).
+  - Tag `2`: `[2, pkg_idx, path_len, c_0 .. c_{path_len-1}]` (loaded package path; stride `3 + path_len`).
+  - Tag `3`: `[3, reg_id, pkg_idx]` (region ownership; stride `3`).
+  - Tag `4`: `[4, str_id, pkg_idx]` (string ownership; stride `3`).
+
 ## 7. Package ID Partitions & Cross-Package Region Signatures
 | Package | Regions | Strings |
 |---|---|---|
@@ -154,7 +164,9 @@ Passed across `02_loader` -> `03_verify` -> `04_emit_c` -> `05_mcp`:
 | `02_loader.wpkg` | `200..299` | `200..299` |
 | `03_verify.wpkg` | `300..399` | `300..399` |
 | `04_emit_c.wpkg` | `400..499` | `400..499` |
-| `05_mcp.wpkg` | `500..599` | `500..599` |
+| `05_mcp.wpkg` | `500..599` + aux `1500..1999` (entry `500`) | `500..699` |
+| `07_edit.wpkg` | `700..999` (public `700..711`) | `700..799` |
+| `08_emit_pe_x64.wpkg` | `2000..2999` (entry `2000`) | `2000..2099` |
 
 ### Frozen Public Regions
 - **`01_util.wpkg`**:
@@ -168,16 +180,22 @@ Passed across `02_loader` -> `03_verify` -> `04_emit_c` -> `05_mcp`:
   - `107` `read_token`: `(buf data, i64 pos, buf tok) -> (buf data, buf tok, i64 new_pos)`
 - **`02_loader.wpkg`**:
   - `200` `load_manifest_or_pkg`: `(io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires) -> (io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires, i64 entry_id, bool ok)`
+  - `201` `load_with_meta`: `(io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires, buf meta) -> (io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires, buf meta, i64 entry_id, bool ok)`
 - **`03_verify.wpkg`**:
   - `300` `verify_graph`: `(buf strs, buf regs, buf tys, buf nodes, buf wires) -> (buf strs, buf regs, buf tys, buf nodes, buf wires, i64 err_code)`
 - **`04_emit_c.wpkg`**:
   - `400` `emit_c99`: `(buf strs, buf regs, buf tys, buf nodes, buf wires, i64 entry_id, buf out) -> (buf strs, buf regs, buf tys, buf nodes, buf wires, buf out)`
+- **`07_edit.wpkg`**:
+  - `700..711`: `list_pkgs_json`, `list_regions_json`, `list_strs_json`, `inspect_region_json`, `apply_wir1`, `upsert_str_bytes`, `delete_region`, `delete_str`, `serialize_pkg`, `save_all_pkgs`, `set_region_name`, `set_entry_reg`
+- **`08_emit_pe_x64.wpkg`**:
+  - `2000` `emit_pe_x64`: `(buf strs, buf regs, buf tys, buf nodes, buf wires, i64 entry_id, buf out) -> (buf strs, buf regs, buf tys, buf nodes, buf wires, buf out)` (emits deterministic Windows x86_64 PE32+ executable importing only `kernel32.dll`)
 - **`05_mcp.wpkg`**:
-  - `500` `run_mcp_loop`: `(io) -> (io, i64 exit_code)`
+  - `500` `run_mcp_loop`: `(io) -> (io, i64 exit_code)` (22 `wired_command` ops including transactional edits, `save_pkg`, `save_all`, `emit_c99`, `emit_exe`)
 - **`06_main.wpkg`**:
   - `0` `main` (entry): `(io) -> (io, i64 exit_code)`
-    - `--version` -> prints `wired 1.0.0\n`, returns `0`
+    - `--version` -> prints `wired 2.0.0\n`, returns `0`
     - `--help` -> prints usage, returns `0`
     - `--verify <path>` -> loads & verifies, prints `OK\n` (exit `0`) or `ERR_... (code)\n` (exit `1`)
     - `--build <path> --out <out.c>` -> loads, verifies, emits C99, writes `<out.c>` (exit `0` on success)
+    - `--build-exe <path> --out <out.exe>` -> loads, verifies, emits native Windows x86_64 PE32+ executable via `2000`, writes `<out.exe>` (exit `0` on success)
     - `--mcp` -> calls region `500`
