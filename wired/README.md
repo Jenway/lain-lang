@@ -6,18 +6,18 @@ Once bootstrapped from `wired/bootstrap/wired.c` (one-time C99 compile), Wired c
 
 ## Layout
 
-- `bootstrap/wired.c` — zero-dependency C99 self-hosted compiler seed (`2,683,123` bytes, generated from `pkgs/manifest.wman`)
-- `pkgs/manifest.wman` — manifest listing all 10 Wired packages (**1,805 regions** total, 191 public annotated regions):
-  - `pkgs/01_util.wpkg` — 63 regions (`100..162`): buffer, token, integer, hex, and table lookup helpers
-  - `pkgs/02_loader.wpkg` — 104 regions (`200..299` + overflow `1200..1203`), 13 strings (`200..212`): `WIR1`/`WMAN1` parser with `M`/`P`/`D`/`T` metadata (`201`, `209`)
-  - `pkgs/03_verify.wpkg` — 36 regions (`300..350`), 1 string (`300`): structured diagnostic verifier (`301 verify_graph_diag`, `312`, `313`) with hot-loop guards (`310`/`312`)
+- `bootstrap/wired.c` — zero-dependency C99 self-hosted compiler seed (`3,111,922` bytes, generated from `pkgs/manifest.wman`)
+- `pkgs/manifest.wman` — manifest listing all 10 Wired packages (**2,118 regions** total after dead-region GC):
+  - `pkgs/01_util.wpkg` — 84 regions (`100..183`): branchless `THETA` lookup, bitmask whitespace/token/int scanners (`INT64_MIN`-safe)
+  - `pkgs/02_loader.wpkg` — 196 regions (`200..1295`), 13 strings (`200..212`): `WIR1`/`WMAN1` parser with `O(1)` open-addressed hash-table duplicate checks, fused `W`/`N` line drainer, and `M`/`P`/`D`/`T` metadata (`201`, `209`)
+  - `pkgs/03_verify.wpkg` — 96 regions (`300..399`), 1 string (`300`): `O(log N)` bsearch + signature-cached verifier with CSR Kahn FIFO queue, pigeonhole Step C bypass, and guarded `313 record_err`
   - `pkgs/04_emit_c.wpkg` — 58 regions (`400..457`), 4 strings (`400..403`): deterministic C99 emitter
   - `pkgs/07_edit.wpkg` — 278 regions (`700..977`), 64 strings (`700..763`): JSON inspection, `P`/`D`/`T`/`PKG` mutation, Shellsort (`718`), and `WIR1` serializer
-  - `pkgs/08_emit_pe_x64.wpkg` — 262 regions (`2000..2274`), 9 strings (`2000..2008`): native Windows x86_64 PE32+ emitter (`2000`, `2025 bsearch_i64`, `2026 load_in_src`, CSR Kahn)
-  - `pkgs/09_ai_native.wpkg` — 423 regions (`3000..3437`), 102 strings (`3000..3101`): discovery, slicing, FNV-1a hashing, `GPATCH1` OCC patching, parallel merge, constant-fold/DCE optimizer, cost ranking
+  - `pkgs/08_emit_pe_x64.wpkg` — 322 regions (`2000..2930`), 9 strings (`2000..2008`): evolved PE32+ emitter (`disp8`, `imm`-arith, dead-`CONST` skip, `lastRaxDisp` cache, `RSI/RDI` tight frame, short `GAMMA`/`THETA` jumps, LIFO Kahn, inline `WBuf` ops, 8x-unrolled `append_all`)
+  - `pkgs/09_ai_native.wpkg` — 488 regions (`3000..3592`), 102 strings (`3000..3101`): discovery, slicing, FNV-1a hashing, `GPATCH1` OCC patching, parallel merge, evolved multi-round RVSDG optimizer (`3010`/`3031`), cost ranking
   - `pkgs/05_mcp.wpkg` — 328 regions (`500..1804`), 109 strings (`500..608`): transactional JSON-RPC 2.0 MCP stdio server (`serverInfo.version: "3.0.0"`, `wired_command`, 38 ops)
   - `pkgs/06_main.wpkg` — 60 regions (`0..59`, `ENTRY 0`), 25 strings (`0..24`): CLI entry (`--version`, `--help`, `--verify`, `--build`, `--build-exe`, `--build-wasm`, `--mcp`)
-  - `pkgs/10_emit_wasm.wpkg` — 193 regions (`4000..4716`), 13 strings (`4000..4042`): deterministic WebAssembly emitter (`4000 emit_wasm`), built in parallel by 3 AI agents and merged through Wired's own `GPATCH1` pipeline
+  - `pkgs/10_emit_wasm.wpkg` — 208 regions (`4000..4716`), 13 strings (`4000..4042`): deterministic WebAssembly emitter with 6 inlined hot `WBuf`/`STR_BYTE` ops (incl. `BUF_PUSH` fast path)
 - `tests/` — `fib.wpkg` (exit `55`), `neg_cycle.wpkg` (`ERR_CYCLE`), `neg_linear.wpkg` (`ERR_LINEAR`), `neg_type.wpkg` (`ERR_TYPE`)
 - `SPEC.md` — `WIR1`/`WMAN1`/`GPATCH1` formats, `P`/`D`/`T`/`PKG` metadata, opcode table `0..49`, WASM ABI, package ID partitions, and cross-package ABIs
 
@@ -26,32 +26,36 @@ Once bootstrapped from `wired/bootstrap/wired.c` (one-time C99 compile), Wired c
 1. **Semantic Discovery & Slicing**: `arch_overview`, `query_graph` (`name`/`op`/`str`/`io`/`call_graph`), `slice_region` (`forward`/`backward`), `inspect_structured` (topo order + metadata + hash), `alloc_ids`.
 2. **Parallel Conflict-Free Editing**: `fingerprint` (64-bit FNV-1a), `GPATCH1` OCC (`patch_apply`/`patch_apply_file`), disjoint write-set parallel merge (`patch_merge_files`, rejects overlapping writes with `ERR_MERGE_CONFLICT`).
 3. **Exact Correctness Diagnostics**: `verify_diag` returns structured `{ok, err_code, reg_id, node_id, port, expected, actual}` (and `tx_commit`/`patch_apply`/`emit_*` reject invalid graphs before commit or emit).
-4. **Performance & Cost Ranking**: `optimize` (constant folding, `DROP(CONST)`, algebraic identities) and `cost_report` (static hotspot ranking). Guarding hot loops in `03_verify` (`310`/`312`) accelerated `--verify` from `3,800 ms -> 552 ms` (**6.9x**) and native PE `--build-exe` from `3,391 ms -> 587 ms` (8 pkgs, **5.8x**) / `971 ms` (9 pkgs) / `1,145 ms` (10 pkgs).
+4. **Performance & Self-Evolution (2A Arena, 3 Generations)**: `optimize` (`3010`/`3031`) performs constant folding, trap-safe annihilators (`x*0`, `x&0`, `x%1`), `x*2^k -> x<<k` strength reduction, `NOT(NOT(x))` / `NOT(cmp)` folding, dead pure-node `DROP` elimination, and `AND`/`OR` constant short-circuiting; `cost_report` ranks static hotspots. Three generations of multi-AI `GPATCH1` evolution (including a `T1 vs T2` tournament, real `ERR_MERGE_CONFLICT` detection + AI semantic fusion, and dead-region GC pruning 384 orphaned branches) drove:
+   - Native PE `--build-exe`: `1,128 ms -> 103 ms` (**10.95x**, beating Clang `-O2`'s `132 ms`) and `1,117,696 B -> 973,824 B` (**-12.87%**)
+   - CLI `--verify`: `1,083 ms -> 67 ms` (**16.16x**)
+   - WASM `--build-wasm`: `651 ms -> 188 ms` (**3.46x**)
+   - Runtime work (`build_exe`): `116.51M -> 5.23M` region calls (**22.28x** fewer), `888.02M -> 62.53M` node visits (**-92.96%**)
 
-## Cold-Start Build & 3-Backend Fixed-Point Verification (`v3.0.0`, 10 Packages / 1,805 Regions)
+## Cold-Start Build & 3-Backend Fixed-Point Verification (`v3.0.0`, Evolved Gen 3 `gen3_gc`, 10 Packages / 2,118 Regions)
 
 ```powershell
-# 1. Cold-start from C99 seed and confirm C99 fixed point (153 ms)
+# 1. Cold-start from C99 seed and confirm C99 fixed point (132 ms)
 clang -std=c99 -O2 "-Wl,/STACK:16777216" wired/bootstrap/wired.c -o build/wired_c.exe
 .\build\wired_c.exe --verify wired/pkgs/manifest.wman
 .\build\wired_c.exe --build wired/pkgs/manifest.wman --out build/wired_c_fp.c
-# C99 fixed point (2,683,123 bytes):
-# SHA-256: 032E66B32B37CCEFB8864C078AD4C3972970F803567A60DF5332D3495A750D77
+# C99 fixed point (3,111,922 bytes):
+# SHA-256: E655C95FC730C011B623A2801476E0EAB8FFC840BF58BA4232DA47E8FD625220
 
-# 2. Native PE32+ triple fixed point with ZERO external toolchain (1,145 ms / 1,177 ms)
+# 2. Native PE32+ triple fixed point with ZERO external toolchain (104 ms / 103 ms median)
 .\build\wired_c.exe --build-exe wired/pkgs/manifest.wman --out build/wired_pe_s1.exe
 .\build\wired_pe_s1.exe --build-exe wired/pkgs/manifest.wman --out build/wired_pe_s2.exe
 .\build\wired_pe_s2.exe --build-exe wired/pkgs/manifest.wman --out build/wired_pe_s3.exe
-# PE32+ triple fixed point (1,117,696 bytes, kernel32.dll-only, 11 imports):
-# SHA-256: DD568D02C84E3EB9308C9832E761A1BD369EC70D6A812F7D93BCAC25CC787BDC
+# PE32+ triple fixed point (973,824 bytes, kernel32.dll-only, 11 imports):
+# SHA-256: D55169AF37D9A44C45CCDA1CF3EA6FEAADD539A8828298D536CC05AA09CCCB2C
 
-# 3. WebAssembly self-hosting & cross-backend fixed points (483,669 bytes)
+# 3. WebAssembly self-hosting & cross-backend fixed points (605,037 bytes, 188 ms median)
 .\build\wired_pe_s2.exe --build-wasm wired/pkgs/manifest.wman --out build/wired.wasm
-# SHA-256: 93F3A9FBCE55A9B11B4D06E283561C09243218D609269BDE28A4FA0EFF92005C
+# SHA-256: 44490595DE08C2488CB17D8A600F3B57E56423D65CD8191229328C03BBCF65E5
 # Running wired.wasm via a minimal Node.js env host (10 imports):
-#   --build-wasm wired/pkgs/manifest.wman -> 93F3A9FB... (629 ms, exact match)
-#   --build-exe  wired/pkgs/manifest.wman -> DD568D02... (643 ms, exact match)
-#   --build      wired/pkgs/manifest.wman -> 032E66B3... (827 ms, exact match)
+#   --build-wasm wired/pkgs/manifest.wman -> 44490595... (exact match)
+#   --build-exe  wired/pkgs/manifest.wman -> D55169AF... (exact match)
+#   --build      wired/pkgs/manifest.wman -> E655C95F... (exact match)
 ```
 
 On POSIX (`gcc`/`clang`), omit `"-Wl,/STACK:16777216"` for the C99 backend (`--build-exe` targets Windows x86_64 PE32+; `--build-wasm` is platform-independent).

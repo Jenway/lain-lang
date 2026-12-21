@@ -216,11 +216,11 @@ Optional 6th buffer `meta` (passed across `02_loader` -> `07_edit` -> `09_ai_nat
   - `107` `read_token`: `(buf data, i64 pos, buf tok) -> (buf data, buf tok, i64 new_pos)`
 - **`02_loader.wpkg`**:
   - `200` `load_manifest_or_pkg`: `(io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires) -> (..., i64 entry_id, bool ok)`
-  - `201` `load_with_meta`: `(io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires, buf meta) -> (..., buf meta, i64 entry_id, bool ok)`
+  - `201` `load_with_meta`: `(io, buf path, buf strs, buf regs, buf tys, buf nodes, buf wires, buf meta) -> (..., buf meta, i64 entry_id, bool ok)` (uses `O(1)` open-addressed hash tables + fused `W`/`N` drainer)
   - `209` `parse_ext_meta_decl`: parses `P` (tag `5`), `D` (tag `6`), and `T` (tag `7`) records
 - **`03_verify.wpkg`**:
   - `300` `verify_graph`: `(buf strs, buf regs, buf tys, buf nodes, buf wires) -> (..., i64 err_code)` (delegates to `301`)
-  - `301` `verify_graph_diag`: `(buf strs, buf regs, buf tys, buf nodes, buf wires) -> (..., i64 err_code, i64 reg_id, i64 node_id, i64 port, i64 expected, i64 actual)`
+  - `301` `verify_graph_diag`: `(buf strs, buf regs, buf tys, buf nodes, buf wires) -> (..., i64 err_code, i64 reg_id, i64 node_id, i64 port, i64 expected, i64 actual)` (Shellsort + `O(log N)` bsearch index, per-region signature cache, CSR Kahn FIFO queue, pigeonhole Step C bypass, guarded `313`)
 - **`04_emit_c.wpkg`**:
   - `400` `emit_c99`: `(buf strs, buf regs, buf tys, buf nodes, buf wires, i64 entry_id, buf out) -> (..., buf out)`
 - **`07_edit.wpkg`**:
@@ -230,7 +230,7 @@ Optional 6th buffer `meta` (passed across `02_loader` -> `07_edit` -> `09_ai_nat
   - `2025` `bsearch_i64`: `(buf sorted, i64 key) -> (buf sorted, i64 idx_or_neg1)`
   - `2026` `load_in_src`: O(1) input-wire source table lookup
 - **`09_ai_native.wpkg`**:
-  - `3000` `arch_overview_json`, `3001` `query_graph_json`, `3002` `slice_region_json`, `3003` `inspect_structured_json`, `3004` `region_hash` (64-bit FNV-1a), `3005` `fingerprint_json`, `3006` `alloc_ids_json`, `3007` `apply_patch`, `3008` `merge_patches`, `3009` `merge_patch_files`, `3010` `optimize_graph`, `3011` `graph_cost_json`, `3022` `append_diag_json`
+  - `3000` `arch_overview_json`, `3001` `query_graph_json`, `3002` `slice_region_json`, `3003` `inspect_structured_json`, `3004` `region_hash` (64-bit FNV-1a), `3005` `fingerprint_json`, `3006` `alloc_ids_json`, `3007` `apply_patch`, `3008` `merge_patches`, `3009` `merge_patch_files`, `3010` `optimize_graph` (via evolved `3031 opt_one_region`: constant fold, trap-safe annihilators, `2^k` strength reduction, `NOT(NOT)`/`NOT(cmp)`, pure `DROP` elimination, `AND`/`OR` constant short-circuit), `3011` `graph_cost_json`, `3022` `append_diag_json`
 - **`10_emit_wasm.wpkg`**:
   - `4000` `emit_wasm`: `(buf strs, buf regs, buf tys, buf nodes, buf wires, i64 entry_id, buf out) -> (..., buf out)`
   - `4010` `emit_uleb`, `4011` `emit_sleb`, `4012` `emit_section`, `4020` `emit_wasm_preamble_sections`, `4021` `emit_wasm_rt_bodies`, `4022` `emit_wasm_start_and_data`, `4303` `emit_wasm_region_body`
