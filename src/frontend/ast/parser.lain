@@ -20,13 +20,13 @@ pub {
 let Parser = func() -> Module {
   return module {
     let OpHit = struct { ok: bool, op: BinOp, prec: u32 };
-    let FnTail = struct { ret: Option(ExprId), effects: IdRange };
+    let FnTail = struct { ret: Option(ExprId), effects: IdRange, effects_closed: bool };
     let Attr = struct { link: Span, lib: Span, abi: Span };
 
     pub {
       let Self = struct {
         raw: Ref(RawAst()), text: Slice(u8), src: SourceId, out: Mut(AstModule()),
-        pos: u32, end: u32, frames: Vec(u32), decl_buf: Vec(DeclId), expr_buf: Vec(ExprId), last: Span, no_struct: bool
+        pos: u32, end: u32, frames: Vec(u32), decl_buf: Vec(DeclId), expr_buf: Vec(ExprId), last: Span, no_struct: bool, no_call_wits: bool
       };
       let rng_from = func(start: u32, end: u32) -> IdRange { IdRange { start: start, len: end - start } };
       let no_range = func() -> IdRange { IdRange { start: 0, len: 0 } };
@@ -263,9 +263,12 @@ let Parser = func() -> Module {
         };
         add_expr_to(ctx, expr_span(ctx, lhs), Expr::Call(CallExpr { callee: callee, args: rng_from(start, deref(ctx.out).expr_lists.len() as u32), witnesses: wits }))! };
       let parse_fn_tail = func(ctx: Mut(Self)) !{ OomErr, ParseFail } -> FnTail {
-        let effs: IdRange = if want_punct(ctx, 33) { parse_expr_list(ctx, Delim::Brace, true)! } else { no_range() };
+        let has_bang: bool = false;
+        let effs: IdRange = if want_punct(ctx, 33) { has_bang = true; parse_expr_list(ctx, Delim::Brace, true)! } else { no_range() };
         let ret: Option(ExprId) = parse_opt_after(ctx, OP_ARROW, true)!;
-        FnTail { ret: ret, effects: if (effs.len == 0) and want_punct(ctx, 33) { parse_expr_list(ctx, Delim::Brace, true)! } else { effs } } };
+        let effs2: IdRange = effs;
+        if (effs.len == 0) and want_punct(ctx, 33) { has_bang = true; effs2 = parse_expr_list(ctx, Delim::Brace, true)! };
+        FnTail { ret: ret, effects: effs2, effects_closed: has_bang and (effs2.len == 0) } };
       let parse_colon_path = func(ctx: Mut(Self), first: Option(Span)) !{ OomErr, ParseFail } -> IdRange {
         let start: u32 = deref(ctx.out).path_segs.len() as u32;
         deref(ctx.out).path_segs.push(if let Some(f) = first { f } else { expect_ident(ctx)! })!;
@@ -282,7 +285,15 @@ let Parser = func() -> Module {
         let id: u32 = peek_node(ctx)!;
         let n: TokKind = node_at(ctx, id);
         let sp: Span = span_at(ctx, id);
-        if sigil_group(ctx, 64) { return add_expr_to(ctx, sp, Expr::ContextBlock(ContextBlockExpr { binds: parse_context_list(ctx)!, body: parse_block(ctx)!, span: sp }))! }
+        if cur_punct(ctx, OP_DOT2) and ident_at(ctx, 1) {
+          bump(ctx);
+          let nsp: Span = expect_ident(ctx)!;
+          return add_expr_to(ctx, sp, Expr::RowTail(nsp))! }
+        if sigil_group(ctx, 64) {
+          let binds: IdRange = parse_context_list(ctx)!;
+          if (!ctx.no_struct) and cur_group(ctx, Delim::Brace) {
+            return add_expr_to(ctx, sp, Expr::ContextBlock(ContextBlockExpr { binds: binds, body: parse_block(ctx)!, span: sp }))! }
+          return add_expr_to(ctx, sp, Expr::ContextGroup(binds))! }
         if sigil_group(ctx, 33) {
           bump(ctx);
           return add_expr_to(ctx, sp, Expr::EffectRow(parse_expr_list(ctx, Delim::Brace, true)!))! }
@@ -334,6 +345,10 @@ let Parser = func() -> Module {
         if eq(word, "reloc") {
           bump(ctx);
           return add_expr_to(ctx, sp, Expr::Reloc(parse_paren_expr(ctx)!))! }
+        if eq(word, "dyn") and (ident_at(ctx, 1) or punct_at(ctx, 1, OP_COLON2)) {
+          bump(ctx);
+          let inner: ExprId = parse_ns(ctx, false)!;
+          return add_expr_to(ctx, sp, Expr::DynSig(inner))! }
         if (eq(word, "Fn") or eq(word, "Closure")) and group_at(ctx, 1, Delim::Paren) { return parse_ty_func(ctx, sp, eq(word, "Closure"))! }
         let first: Span = expect_ident(ctx)!;
         if (!cur_punct(ctx, OP_COLON2)) or group_at(ctx, 1, Delim::Brace) { return parse_postfix(ctx, add_expr(ctx, Expr::Ident(first), first)!)! }
@@ -389,7 +404,7 @@ let Parser = func() -> Module {
         let tail: FnTail = parse_fn_tail(ctx)!;
         let ctxs: IdRange = if (ctxr.len == 0) and sigil_group(ctx, 64) { parse_context_list(ctx)! } else { ctxr };
         let body: ExprId = if ctx.no_struct and (!cur_group(ctx, Delim::Brace)) { empty_block(ctx, sp)! } else { parse_block(ctx)! };
-        add_expr_to(ctx, sp, Expr::Func(FuncExpr { params: params, has_captures: has_caps, captures: caps, witnesses: wits, contexts: ctxs, ret_ty: tail.ret, effects: tail.effects, body: body }))! };
+        add_expr_to(ctx, sp, Expr::Func(FuncExpr { params: params, has_captures: has_caps, captures: caps, witnesses: wits, contexts: ctxs, ret_ty: tail.ret, effects: tail.effects, effects_closed: tail.effects_closed, body: body }))! };
       let parse_captures = func(ctx: Mut(Self)) !{ OomErr, ParseFail } -> IdRange {
         let start: u32 = deref(ctx.out).captures.len() as u32;
         each_group(ctx, Delim::Bracket, true, func(ctx: Mut(Self)) !{ OomErr, ParseFail } { parse_capture(ctx)! })!;
@@ -501,7 +516,10 @@ let Parser = func() -> Module {
         let ptys: IdRange = if cur_group(ctx, Delim::Paren) { parse_expr_list(ctx, Delim::Paren, true)! } else { no_range() };
         want_punct(ctx, OP_ARROW);
         let rty: ExprId = parse_ns(ctx, false)!;
+        let ctxs: IdRange = if sigil_group(ctx, 64) { parse_context_list(ctx)! } else { no_range() };
+        let has_bang_e: bool = false;
         let effs: IdRange = if sigil_group(ctx, 33) {
+          has_bang_e = true;
           bump(ctx);
           parse_expr_list(ctx, Delim::Brace, true)! } else { no_range() };
         leave_group(ctx);
@@ -510,7 +528,7 @@ let Parser = func() -> Module {
           let pty: ExprId = deref(ctx.out).expr_lists.get((ptys.start + pi) as u64);
           deref(ctx.out).params.push(Param { name: expr_span(ctx, pty), ty: pty, span: expr_span(ctx, pty), noalias: false })!;
         };
-        let fe: ExprId = add_expr(ctx, Expr::Func(FuncExpr { params: rng_from(pstart, deref(ctx.out).params.len() as u32), has_captures: false, captures: no_range(), witnesses: no_range(), contexts: no_range(), ret_ty: some_expr(rty), effects: effs, body: ExprId { idx: 0 } }), sp)!;
+        let fe: ExprId = add_expr(ctx, Expr::Func(FuncExpr { params: rng_from(pstart, deref(ctx.out).params.len() as u32), has_captures: false, captures: no_range(), witnesses: no_range(), contexts: ctxs, ret_ty: some_expr(rty), effects: effs, effects_closed: has_bang_e and (effs.len == 0), body: ExprId { idx: 0 } }), sp)!;
         if !closure { return fe }
         let astart: u32 = deref(ctx.out).expr_lists.len() as u32;
         deref(ctx.out).expr_lists.push(fe)!;
@@ -526,7 +544,7 @@ let Parser = func() -> Module {
           else if cur_group(ctx, Delim::Paren) { expr = add_expr_to(ctx, esp, Expr::Call(CallExpr { callee: expr, args: parse_expr_list(ctx, Delim::Paren, false)!, witnesses: no_range() }))! }
           else if cur_group(ctx, Delim::Bracket) { expr = add_expr_to(ctx, esp, Expr::Index(IndexExpr { base: expr, index: parse_paren_expr(ctx)! }))! }
           else if want_kw(ctx, "as") { expr = add_expr_to(ctx, esp, Expr::Cast(CastExpr { expr: expr, ty: parse_ns(ctx, false)! }))! }
-          else if sigil_group(ctx, 63) { expr = parse_witness_init(ctx, expr, esp)! }
+          else if (!ctx.no_call_wits) and sigil_group(ctx, 63) { expr = parse_witness_init(ctx, expr, esp)! }
           else if cur_punct(ctx, 33) and (!group_at(ctx, 1, Delim::Brace)) { bump(ctx) }
           else if (!ctx.no_struct) and cur_group(ctx, Delim::Brace) { expr = add_expr_to(ctx, esp, Expr::StructLit(StructLitExpr { ty: expr, inits: parse_init_list(ctx)! }))! }
           else { return expr }
@@ -754,10 +772,17 @@ let Parser = func() -> Module {
         rng_from(start, deref(ctx.out).ctx_binds.len() as u32) };
       let parse_context_bind = func(ctx: Mut(Self)) !{ OomErr, ParseFail } {
         let sp: Span = cur_span(ctx);
+        if cur_punct(ctx, OP_DOT2) {
+          bump(ctx);
+          let nm: Span = expect_ident(ctx)!;
+          deref(ctx.out).ctx_binds.push(ContextBind {
+              name: nm, val: no_expr(), is_const: false, is_row: true, span: Span::merge(sp, nm)
+          })!;
+          return }
         let is_const: bool = want_kw(ctx, "const");
         let name: Span = expect_ident(ctx)!;
         let val: Option(ExprId) = parse_opt_after(ctx, 58, false)!;
-        deref(ctx.out).ctx_binds.push(ContextBind { name: name, val: val, is_const: is_const, span: Span::merge(sp, ctx.last) })! };
+        deref(ctx.out).ctx_binds.push(ContextBind { name: name, val: val, is_const: is_const, is_row: false, span: Span::merge(sp, ctx.last) })! };
       let parse_field_defs = func(ctx: Mut(Self), is_sig: bool) !{ OomErr, ParseFail } -> IdRange {
         let start: u32 = deref(ctx.out).fields.len() as u32;
         enter_group(ctx, Delim::Brace)!;
@@ -858,7 +883,18 @@ let Parser = func() -> Module {
       let parse_context_decl = func(ctx: Mut(Self), is_pub: bool) !{ OomErr, ParseFail } -> Decl {
         let param: Param = parse_typed_name(ctx)!;
         expect_punct(ctx, 61)!;
-        Decl::Context(ContextDecl { is_pub: is_pub, name: param.name, ty: param.ty, default_expr: parse_expr(ctx)! }) };
+        let saved_ncw: bool = ctx.no_call_wits;
+        ctx.no_call_wits = true;
+        let def_expr: ExprId = parse_expr(ctx)!;
+        ctx.no_call_wits = saved_ncw;
+        let swits: IdRange = if sigil_group(ctx, 63) { parse_witnesses(ctx)! } else { no_range() };
+        let seffs: IdRange = if sigil_group(ctx, 33) {
+          bump(ctx);
+          parse_expr_list(ctx, Delim::Brace, true)! } else { no_range() };
+        Decl::Context(ContextDecl {
+            is_pub: is_pub, name: param.name, ty: param.ty,
+            default_expr: def_expr, staged_wits: swits, staged_effs: seffs
+        }) };
       let parse_use_names = func(ctx: Mut(Self)) !{ OomErr, ParseFail } -> IdRange {
         if (cur_punct(ctx, OP_COLON2) or cur_punct(ctx, 46)) and group_at(ctx, 1, Delim::Brace) {
           bump(ctx);
@@ -901,7 +937,7 @@ let Parser = func() -> Module {
 
       let run = func(raw: Ref(RawAst()), text: Slice(u8), alloc: Allocator::Self) !{ OomErr, ParseFail } -> AstModule() {
         let out0: AstModule() = AstModule()::with_alloc(raw.src, alloc);
-        let state: Self = Self { raw: raw, text: text, src: raw.src, out: mut_of(out0), pos: 0, end: raw.tok_count() as u32, frames: Vec(u32)::with_alloc(alloc), decl_buf: Vec(DeclId)::with_alloc(alloc), expr_buf: Vec(ExprId)::with_alloc(alloc), last: Span::empty(raw.src, 0), no_struct: false };
+        let state: Self = Self { raw: raw, text: text, src: raw.src, out: mut_of(out0), pos: 0, end: raw.tok_count() as u32, frames: Vec(u32)::with_alloc(alloc), decl_buf: Vec(DeclId)::with_alloc(alloc), expr_buf: Vec(ExprId)::with_alloc(alloc), last: Span::empty(raw.src, 0), no_struct: false, no_call_wits: false };
         out0.top_decls = parse_decls(mut_of(state))!;
         reloc(out0) };
     };
