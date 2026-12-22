@@ -1,0 +1,172 @@
+let Ping = effect {
+  op ping() -> u64;
+};
+
+let Policy = sig {
+  pub let Effects: EffectRow;
+  pub let tag: Fn(() -> u64);
+};
+
+let DefaultP: Policy = module {
+  pub let Effects = !{ Ping };
+  pub let tag = func() -> u64 { return 10; };
+};
+
+let CustomP: Policy = module {
+  pub let Effects = !{};
+  pub let tag = func() -> u64 { return 20; };
+};
+
+let base_default = func() ?{ P: Policy = DefaultP } !{ P::Effects } -> u64 {
+  return P.tag();
+};
+
+let inner_default = func() ?{ P: Policy = DefaultP } !{ P::Effects } -> u64 {
+  return P.tag();
+};
+
+let outer_override = func() ?{ P: Policy = CustomP } !{ P::Effects } -> u64 {
+  let r: u64 = handle {
+    inner_default()
+  } with {
+    return(v) => v,
+    ping() => 0
+  };
+  return r;
+};
+
+let RawSig = sig {
+  pub let Self: Type;
+  pub let raw_alloc: Fn((Mut(Self), u64) -> u64);
+  pub let raw_free: Fn((Mut(Self), u64) -> u64);
+  pub let raw_size: Fn((Ref(Self)) -> u64);
+};
+
+let AllocA = module {
+  pub let Self = struct { magic: u64, used: u64 };
+  pub let make = func() -> Self {
+    return Self { magic: 100, used: 0 };
+  };
+  pub let raw_alloc = func(a: Mut(Self), n: u64) -> u64 {
+    deref(a).used = deref(a).used + n;
+    return deref(a).magic + deref(a).used;
+  };
+  pub let raw_free = func(a: Mut(Self), n: u64) -> u64 {
+    deref(a).used = deref(a).used - (n / 2);
+    return deref(a).used;
+  };
+  pub let raw_size = func(a: Ref(Self)) -> u64 {
+    return deref(a).used;
+  };
+};
+
+let AllocB = module {
+  pub let Self = struct { magic: u64, used: u64 };
+  pub let make = func() -> Self {
+    return Self { magic: 200, used: 0 };
+  };
+  pub let raw_alloc = func(b: Mut(Self), n: u64) -> u64 {
+    deref(b).used = deref(b).used + (n * 2);
+    return deref(b).magic + deref(b).used;
+  };
+  pub let raw_free = func(b: Mut(Self), n: u64) -> u64 {
+    deref(b).used = deref(b).used - n;
+    return deref(b).used;
+  };
+  pub let raw_size = func(b: Ref(Self)) -> u64 {
+    return deref(b).used;
+  };
+};
+
+let drive_dyn = func(d: dyn RawSig, n: u64) -> u64 {
+  let id: u64 = d.raw_alloc(n);
+  let used: u64 = d.raw_size();
+  let after: u64 = d.raw_free(n);
+  return (id * 10000) + (used * 100) + after;
+};
+
+let drive_ref_dyn = func(d: Ref(dyn RawSig)) -> u64 {
+  return d.raw_size();
+};
+
+let static_cycle = func(s: Mut(T), n: u64) ?{ T: Type, S: RawSig } -> u64 {
+  let id: u64 = S.raw_alloc(s, n);
+  let used: u64 = S.raw_size(s);
+  let after: u64 = S.raw_free(s, n);
+  return (id * 10000) + (used * 100) + after;
+};
+
+let ViewSig = sig {
+  pub let Self: Type;
+  pub let peek: Fn((Ref(Self)) -> u64);
+};
+
+let ViewA = module {
+  pub let Self = struct { v: u64 };
+  pub let make = func(x: u64) -> Self { return Self { v: x }; };
+  pub let peek = func(a: Ref(Self)) -> u64 { return deref(a).v; };
+};
+
+let ViewB = module {
+  pub let Self = struct { v: u64, extra: u64 };
+  pub let make = func(x: u64) -> Self { return Self { v: x * 3, extra: 7 }; };
+  pub let peek = func(a: Ref(Self)) -> u64 { return deref(a).v + deref(a).extra; };
+};
+
+let read_view = func(d: dyn ViewSig) -> u64 {
+  return d.peek();
+};
+
+let main = func() -> i64 {
+  // 2.1a: non-generic witness default + effect row resolution.
+  let a_res: u64 = handle {
+    base_default()
+  } with {
+    return(v) => v,
+    ping() => 0
+  };
+  if a_res != 10 { return 11 }
+
+  // 2.1b: inner default witness inherits outer active witness override.
+  let b_res: u64 = handle {
+    outer_override()
+  } with {
+    return(v) => v,
+    ping() => 0
+  };
+  if b_res != 20 { return 12 }
+
+  // 2.2a: zero-allocation dyn boxing on stack instances, size 16, dispatch.
+  let sz: u64 = size_of(dyn RawSig);
+  if sz != 16 { return 21 }
+  let a: AllocA::Self = AllocA::make();
+  let b: AllocB::Self = AllocB::make();
+  let d1: dyn RawSig = mut_of(a);
+  let d2: dyn RawSig = mut_of(b);
+  let r1: u64 = drive_dyn(d1, 4);
+  let r2: u64 = drive_dyn(d2, 4);
+  let s1: u64 = drive_ref_dyn(ref_of(d1));
+  let s2: u64 = drive_dyn(mut_of(b), 0);
+  if r1 != 1040402 { return 22 }
+  if r2 != 2080804 { return 23 }
+  if s1 != 2 { return 24 }
+  if s2 != 2040404 { return 25 }
+
+  // Ref-only sig boxes from Ref(T).
+  let va: ViewA::Self = ViewA::make(11);
+  let vb: ViewB::Self = ViewB::make(5);
+  let dv1: dyn ViewSig = ref_of(va);
+  let dv2: dyn ViewSig = ref_of(vb);
+  if read_view(dv1) != 11 { return 26 }
+  if read_view(dv2) != 22 { return 27 }
+
+  // 2.2b: same sig still drives static monomorphization.
+  let a2: AllocA::Self = AllocA::make();
+  let b2: AllocB::Self = AllocB::make();
+  let st1: u64 = static_cycle(mut_of(a2), 4) ?{ T: AllocA::Self, S: AllocA };
+  let st2: u64 = static_cycle(mut_of(b2), 4) ?{ T: AllocB::Self, S: AllocB };
+  if st1 != 1040402 { return 31 }
+  if st2 != 2080804 { return 32 }
+
+  return 0;
+};
