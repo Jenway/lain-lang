@@ -1,5 +1,5 @@
 let mem = import("std::mem");
-use mem.{ allocator, OomErr, Allocator };
+use mem.{ allocator, OomPolicy, TrapOom, RawAllocSig };
 use import("std::option")::{ Option };
 
 pub let HashMapU64 = func(V: Type) -> Module {
@@ -12,7 +12,7 @@ pub let HashMapU64 = func(V: Type) -> Module {
       vals: Mut(V),
       len: u64,
       cap: u64,
-      alloc: Allocator::Self,
+      alloc: dyn RawAllocSig,
     };
 
     pub let Map = Self;
@@ -122,15 +122,8 @@ pub let HashMapU64 = func(V: Type) -> Module {
       return slot;
     };
 
-    let alloc_bytes = func(a: Allocator::Self, bytes: u64) !{ OomErr } -> u64 {
-      let raw: u64 = Allocator::try_alloc(a, bytes);
-      if raw == 0 {
-        perform OomErr::oom(bytes);
-      }
-      return raw;
-    };
-
-    pub let with_capacity = func(a: Allocator::Self, cap: u64) -> Self {
+    pub let with_capacity = func(a: dyn RawAllocSig, cap: u64)
+      ?{ oom: OomPolicy = TrapOom } !{ oom::Effects } -> Self {
       if cap == 0 {
         return Self {
           keys: null_ref(Mut(u64)),
@@ -141,30 +134,36 @@ pub let HashMapU64 = func(V: Type) -> Module {
           alloc: a,
         };
       }
-      let keys_raw: u64 = alloc_bytes(a, cap * 8);
-      let used_raw: u64 = alloc_bytes(a, cap * (size_of(bool) as u64));
-      let vals_raw: u64 = alloc_bytes(a, cap * elem_bytes());
-      let keys: Mut(u64) = ptr_cast(Mut(u64), keys_raw);
-      let used: Mut(bool) = ptr_cast(Mut(bool), used_raw);
-      let vals: Mut(V) = ptr_cast(Mut(V), vals_raw);
+      let keys_bytes: u64 = cap * 8;
+      let used_bytes: u64 = cap * (size_of(bool) as u64);
+      let vals_off: u64 = mem::align_up(keys_bytes + used_bytes, align_of(V) as u64);
+      let total: u64 = vals_off + cap * elem_bytes();
+      let raw: u64 = mem::alloc_with(a, total) ?{ oom: oom };
+      let keys: Mut(u64) = ptr_cast(Mut(u64), raw);
+      let used: Mut(bool) = ptr_cast(Mut(bool), raw + keys_bytes);
+      let vals: Mut(V) = ptr_cast(Mut(V), raw + vals_off);
       zero_used(used, cap);
       return Self { keys: keys, used: used, vals: vals, len: 0, cap: cap, alloc: a };
     };
 
-    pub let with_alloc = func(a: Allocator::Self) -> Self {
-      return with_capacity(a, 16);
+    pub let with_alloc = func(a: dyn RawAllocSig)
+      ?{ oom: OomPolicy = TrapOom } !{ oom::Effects } -> Self {
+      return with_capacity(a, 16) ?{ oom: oom };
     };
 
-    let grow = func(m: Mut(Self)) {
+    let grow = func(m: Mut(Self))
+      ?{ oom: OomPolicy = TrapOom } !{ oom::Effects } {
       let old_cap: u64 = m.cap;
       let new_cap: u64 = if old_cap == 0 { 16 } else { old_cap * 2 };
-      let a: Allocator::Self = m.alloc;
-      let keys_raw: u64 = alloc_bytes(a, new_cap * 8);
-      let used_raw: u64 = alloc_bytes(a, new_cap * (size_of(bool) as u64));
-      let vals_raw: u64 = alloc_bytes(a, new_cap * elem_bytes());
-      let new_keys: Mut(u64) = ptr_cast(Mut(u64), keys_raw);
-      let new_used: Mut(bool) = ptr_cast(Mut(bool), used_raw);
-      let new_vals: Mut(V) = ptr_cast(Mut(V), vals_raw);
+      let a: dyn RawAllocSig = m.alloc;
+      let keys_bytes: u64 = new_cap * 8;
+      let used_bytes: u64 = new_cap * (size_of(bool) as u64);
+      let vals_off: u64 = mem::align_up(keys_bytes + used_bytes, align_of(V) as u64);
+      let total: u64 = vals_off + new_cap * elem_bytes();
+      let raw: u64 = mem::alloc_with(a, total) ?{ oom: oom };
+      let new_keys: Mut(u64) = ptr_cast(Mut(u64), raw);
+      let new_used: Mut(bool) = ptr_cast(Mut(bool), raw + keys_bytes);
+      let new_vals: Mut(V) = ptr_cast(Mut(V), raw + vals_off);
       zero_used(new_used, new_cap);
       let old_keys: Mut(u64) = m.keys;
       let old_used: Mut(bool) = m.used;
@@ -181,13 +180,7 @@ pub let HashMapU64 = func(V: Type) -> Module {
         i = i + 1;
       };
       if is_null(old_keys) == false {
-        let f0: u64 = Allocator::free(a, old_keys as u64);
-      }
-      if is_null(old_used) == false {
-        let f1: u64 = Allocator::free(a, old_used as u64);
-      }
-      if is_null(old_vals) == false {
-        let f2: u64 = Allocator::free(a, old_vals as u64);
+        let f0: u64 = mem::free_with(a, old_keys as u64);
       }
       m.keys = new_keys;
       m.used = new_used;
@@ -206,16 +199,9 @@ pub let HashMapU64 = func(V: Type) -> Module {
         }
         i = i + 1;
       };
-      let a: Allocator::Self = m.alloc;
       let keys: Mut(u64) = m.keys;
       if is_null(keys) == false {
-        let f0: u64 = Allocator::free(a, keys as u64);
-      }
-      if is_null(used) == false {
-        let f1: u64 = Allocator::free(a, used as u64);
-      }
-      if is_null(vals) == false {
-        let f2: u64 = Allocator::free(a, vals as u64);
+        let f0: u64 = mem::free_with(m.alloc, keys as u64);
       }
       m.keys = null_ref(Mut(u64));
       m.used = null_ref(Mut(bool));
@@ -236,10 +222,11 @@ pub let HashMapU64 = func(V: Type) -> Module {
       return m.len == 0;
     };
 
-    pub let put = func(m: Mut(Self), key: u64, val: V) -> bool {
+    pub let put = func(m: Mut(Self), key: u64, val: V)
+      ?{ oom: OomPolicy = TrapOom } !{ oom::Effects } -> bool {
       let grow_now: bool = (m.cap == 0) or (((m.len + 1) * 10) > (m.cap * 7));
       if grow_now {
-        grow(m);
+        grow(m) ?{ oom: oom };
       }
       let had_old: bool = false;
       let spot: u64 = find_slot_for_put(m.keys, m.used, m.cap, key, mut_of(had_old));
@@ -283,7 +270,7 @@ pub let HashMapU64 = func(V: Type) -> Module {
       }
       let hit: u64 = find_used_in(m.keys, m.used, cap0, key);
       if hit < cap0 {
-        return Option(V)::some(deref(val_at(m.vals, hit)));
+        return Option(V)::some(reloc(deref(val_at(m.vals, hit))));
       }
       return Option(V)::none();
     };
@@ -302,9 +289,7 @@ pub let HashMapU64 = func(V: Type) -> Module {
     };
 
     pub let new = func() @{ allocator } -> Self {
-      let s: Self = Self { };
-      s.alloc = allocator;
-      return s;
+      return with_alloc(allocator) ?{ oom: oom };
     };
   };
 };

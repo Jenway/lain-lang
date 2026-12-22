@@ -7,8 +7,8 @@ use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{ AstModule, IdRange, Expr, ExprId, StmtId, BinOp, expr_at, stmt_at };
 use import("frontend::sema::hir")::{ HirModule, TypeId, HirLocalId, HirExprId, HirStmtId, HirRange, SemaErrKind, SemaFail, FieldInfo, VariantInfo, StructInfo, HirLocal, HirBinary, HirBlock, HirField, HirExprKind, HirLet, HirAssign, HirWhile, HirStmt, HirBreak, HirContinue };
 use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
-use import("frontend::sema::ownership")::{ SLOT_LIVE, SLOT_MAYBE, SLOT_MOVED, is_place_hir, slot_init, slot_get, slot_push_snap, slot_restore_snap_range, check_scope_linear_consumed };
-use import("frontend::sema::ctx")::{ CaptureVar, CtBind, CtField, CtMember, CtMembers, CtSeq, CtVar, CtVariant, Ctx, expr_ty, fail_with, find_loop_depth, loop_kind_at, loop_label_known, LoopKind, mk, void_expr, void_t, flush_arg_buf, call_check_expr, src_slice };
+use import("frontend::sema::ownership")::{ SLOT_LIVE, SLOT_MAYBE, SLOT_MOVED, is_place_hir, slot_init, slot_get, slot_set, slot_push_snap, slot_restore_snap_range, check_scope_linear_consumed };
+use import("frontend::sema::ctx")::{ CaptureVar, CtBind, CtField, CtMember, CtMembers, CtSeq, CtVar, CtVariant, Ctx, expr_ty, fail_with, note_pending_sema, find_loop_depth, loop_kind_at, loop_label_known, LoopKind, mk, void_expr, void_t, flush_arg_buf, call_check_expr, src_slice };
 use import("frontend::sema::type_ops")::{ assign_compat, same_type, struct_index, type_size };
 use import("frontend::sema::type_caps")::{ ty_is_copy, ty_is_linear };
 use import("frontend::sema::symbols")::{ lookup_value_sym };
@@ -94,8 +94,14 @@ let check_let_stmt = func(ast: Ref(AstModule()), ctx: Mut(Ctx), name: Span, ty_o
   if swant.is_none() { if let Some(mst) = try_local_mod_let(ast, ctx, name, init_e, ssp) { return Option(HirStmtId)::some(mst) } }
   let init0: HirExprId = call_check_expr(ast, ctx, init_e, swant);
   let init: HirExprId = coerce_let_init(ctx, init0, swant, ssp);
-  let lname: Slice(u8) = src_slice(ctx, name);
   let ity: TypeId = expr_ty(ctx, init);
+  if !ty_is_copy(ctx, ity) and is_place_hir(ctx, init) {
+    note_pending_sema(ctx, SemaErrKind::TypeMismatch, "ImplicitReloc", ssp);
+    if let Local(src_lid) = HirModule::expr_at(ref_of(ctx.hir), init).kind {
+      slot_set(ctx, src_lid, SLOT_MOVED);
+    }
+  };
+  let lname: Slice(u8) = src_slice(ctx, name);
   let lid: HirLocalId = HirModule::add_local(mut_of(ctx.hir), HirLocal { name: lname, ty: ity });
   slot_init(ctx, lid, ity);
   Scope::define(mut_of(ctx.locals), lname, SymKind::Local { lid }, ssp);
@@ -143,13 +149,21 @@ let check_assign_stmt = func(ast: Ref(AstModule()), ctx: Mut(Ctx), target_e: Exp
   let tt: TypeId = expr_ty(ctx, target);
   let val: HirExprId = call_check_expr(ast, ctx, val_e, Option(TypeId)::some(tt));
   if !assign_compat(ctx, tt, expr_ty(ctx, val)) { return Option(HirStmtId)::some(fail_with(SemaErrKind::TypeMismatch, "AssignTypeMismatch", ssp)) }
+  if !ty_is_copy(ctx, expr_ty(ctx, val)) and is_place_hir(ctx, val) {
+    note_pending_sema(ctx, SemaErrKind::TypeMismatch, "ImplicitReloc", ssp);
+    if let Local(src_lid) = HirModule::expr_at(ref_of(ctx.hir), val).kind {
+      slot_set(ctx, src_lid, SLOT_MOVED);
+    }
+  };
   if let Local(lid) = HirModule::expr_at(ref_of(ctx.hir), target).kind {
     if !ty_is_copy(ctx, tt) {
       let st: u8 = slot_get(ctx, lid);
       if ((st == SLOT_LIVE) or (st == SLOT_MAYBE)) and ty_is_linear(ctx, tt) {
-        return Option(HirStmtId)::some(fail_with(SemaErrKind::TypeMismatch, "OverwriteLinear", ssp))
+        note_pending_sema(ctx, SemaErrKind::TypeMismatch, "OverwriteLinear", ssp);
+        slot_set(ctx, lid, SLOT_MOVED);
+      } else {
+        slot_init(ctx, lid, tt);
       }
-      slot_init(ctx, lid, tt);
     }
   }
   return Option(HirStmtId)::some(HirModule::add_stmt(mut_of(ctx.hir), HirStmt::Assign { HirAssign { target: target, val: val } })) };
@@ -301,6 +315,14 @@ let check_stmt_one = func(ast: Ref(AstModule()), ctx: Mut(Ctx), sid: StmtId) !{ 
     Expr(ee) => Option(HirStmtId)::some(HirModule::add_stmt(mut_of(ctx.hir), HirStmt::Expr { eh: call_check_expr(ast, ctx, ee, Option(TypeId)::none()) })),
     Return(oe) => {
       let ores: Option(HirExprId) = ret_value_opt(ast, ctx, oe);
+      if let Some(rv) = ores {
+        if !ty_is_copy(ctx, expr_ty(ctx, rv)) and is_place_hir(ctx, rv) {
+          note_pending_sema(ctx, SemaErrKind::TypeMismatch, "ImplicitReloc", ssp);
+          if let Local(src_lid) = HirModule::expr_at(ref_of(ctx.hir), rv).kind {
+            slot_set(ctx, src_lid, SLOT_MOVED);
+          }
+        }
+      };
       check_scope_linear_consumed(ctx, ctx.cur_lstart, ssp);
       Option(HirStmtId)::some(HirModule::add_stmt(mut_of(ctx.hir), HirStmt::Return { ores: ores }))
     },

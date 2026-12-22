@@ -1,5 +1,5 @@
 use import("std::collections")::{ Vec };
-use import("std::mem")::{ Allocator, OomErr };
+use import("std::mem")::{ RawAllocSig, OomErr };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend::syntax::span")::{ Span };
@@ -10,7 +10,7 @@ use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::ownership")::{ SLOT_MAYBE, SLOT_MOVED, slot_init, slot_get, slot_set, slot_push_snap, slot_restore_snap_range, slot_join_snap_range, check_scope_linear_consumed };
 use import("kernel::target")::{ Os };
 use import("std::hash")::{ Hash64 };
-use import("frontend::sema::ctx")::{ ActiveMod, BufRange, CtxItem, EffItem, FnStagedStatic, WitItem, alias_tid_of, no_name, CaptureVar, ClosureTyInfo, ConstCtxEntry, ConstDecl, ContextDefInfo, Ctx, DynMethodInfo, DynSigInfo, deinit_ctx, diag, expr_ty, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, FnPtrInfo, GenericFnDef, GenericInst, InstKind, hir_type_tag, ident_name, is_comparison, is_type_param_expr, LoopKind, mk, new_ctx_with_alloc, report_sema_err, FieldDefault, type_index, TypeIdVec, void_expr, void_t, flush_arg_buf, src_slice, sema_ctx, sema_ast, note_pending_sema };
+use import("frontend::sema::ctx")::{ ActiveMod, BufRange, CtxItem, EffItem, FnStagedStatic, WitItem, alias_tid_of, no_name, no_span, CaptureVar, ClosureTyInfo, ConstCtxEntry, ConstDecl, ContextDefInfo, Ctx, DynMethodInfo, DynSigInfo, deinit_ctx, diag, expr_ty, extract_returned_expr_with_stmts, fail, fail_with, FlatDecl, FnMeta, FnPtrInfo, GenericFnDef, GenericInst, InstKind, hir_type_tag, ident_name, is_comparison, is_type_param_expr, LoopKind, mk, new_ctx_with_alloc, report_sema_err, FieldDefault, type_index, TypeIdVec, void_expr, void_t, flush_arg_buf, src_slice, sema_ctx, sema_ast, note_pending_sema };
 use import("frontend::sema::type_ops")::{ assign_compat, closure_ty_index, fn_index, fn_ptr_index, intern, is_never_ty, same_type, strip_refs, struct_index, type_size };
 use import("frontend::sema::inst_cache")::{ find_inst, hash_inst_key, record_inst };
 use import("frontend::sema::type_caps")::{ ty_is_copy, ty_is_reloc };
@@ -44,7 +44,7 @@ pub {
     ast: Ref(AstModule()),
     source: Slice(u8),
     target_os: Os,
-    alloc: Allocator::Self,
+    alloc: dyn RawAllocSig,
   ) !{ OomErr, SemaFail } -> HirModule {
     let sema_state: Ctx = new_ctx_with_alloc(source, target_os, alloc);
     on_abort { deinit_ctx(mut_of(sema_state)); };
@@ -185,20 +185,35 @@ let enum_struct_lit_expr = func(sl: StructLitExpr, sp: Span) @{ sema_ast, sema_c
   let pay: Option(ExprId) = if sl.inits.len == 1 { Option(ExprId)::some(ast.inits.get(sl.inits.start as u64).val) } else { Option(ExprId)::none() };
   return Option(HirExprId)::some(make_enum_lit(enum_idx, vname, pay, sp)) };
 
-let push_generic_call_args = func(call: CallExpr, gfe: FuncExpr, sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> TypeIdVec {
+let gen_arg_count = func(args_len: u32, has_recv: bool) -> u64 {
+  return (args_len as u64) + (if has_recv { 1 as u64 } else { 0 as u64 });
+};
+
+let push_generic_call_args = func(call: CallExpr, gfe: FuncExpr, sp: Span, recv: Option(HirExprId)) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> TypeIdVec {
   let ast: Ref(AstModule()) = sema_ast;
   let ctx: Mut(Ctx) = sema_ctx;
   let ptypes: TypeIdVec = TypeIdVec::new();
+  let has_recv: bool = recv.is_some();
   for pi in 0..(gfe.params.len as u64) {
     let param: Param = ast.params.get((gfe.params.start as u64) + pi);
-    let arg_expr: ExprId = ast.expr_lists.get((call.args.start as u64) + pi);
-    if is_type_param_expr(ast, ctx.src_text.raw, param.ty) { ctx.tid_buf.push(resolve_type(ast, ctx, arg_expr, sp)) }
-    else {
-      let pre: HirExprId = check_expr_as(arg_expr, Option(TypeId)::none());
+    if has_recv and (pi == 0) {
+      let pre: HirExprId = match recv { Some(h) => h, None => void_expr(ctx, sp) };
       ptypes.push(expr_ty(ctx, pre));
       ctx.arg_buf.push(pre);
-      ctx.expr_buf.push(arg_expr) } };
-  return ptypes;
+      ctx.expr_buf.push(ExprId { idx: 0 });
+    } else {
+      let off: u64 = if has_recv { 1 as u64 } else { 0 as u64 };
+      let arg_expr: ExprId = ast.expr_lists.get((call.args.start as u64) + pi - off);
+      if is_type_param_expr(ast, ctx.src_text.raw, param.ty) { ctx.tid_buf.push(resolve_type(ast, ctx, arg_expr, sp)) }
+      else {
+        let pre: HirExprId = check_expr_as(arg_expr, Option(TypeId)::none());
+        ptypes.push(expr_ty(ctx, pre));
+        ctx.arg_buf.push(pre);
+        ctx.expr_buf.push(arg_expr)
+      }
+    }
+  };
+  return reloc(ptypes);
 };
 
 let lookup_cached_inst = func(gidx: u32, gfe: FuncExpr, call: CallExpr, tbase: u64, tcount: u64) @{ sema_ctx } -> Option(u32) {
@@ -220,7 +235,7 @@ let lookup_cached_inst = func(gidx: u32, gfe: FuncExpr, call: CallExpr, tbase: u
   return find_inst(ctx, InstKind::Fn, gidx, gfn_args, gfn_h);
 };
 
-let finalize_generic_call_args = func(fid: HirFnId, pbase: u64, ebase: u64, rcount: u64) @{ sema_ctx } !{ OomErr, SemaFail } -> u32 {
+let finalize_generic_call_args = func(fid: HirFnId, pbase: u64, ebase: u64, rcount: u64, has_recv: bool) @{ sema_ctx } !{ OomErr, SemaFail } -> u32 {
   let ctx: Mut(Ctx) = sema_ctx;
   let fn_info: HirFn = HirModule::fn_at(ref_of(ctx.hir), fid);
   let abase: u64 = ctx.arg_buf.len();
@@ -228,7 +243,8 @@ let finalize_generic_call_args = func(fid: HirFnId, pbase: u64, ebase: u64, rcou
     let param: HirParam = HirModule::param_at(ref_of(ctx.hir), fn_info.params.start + (ai as u32));
     let pre: HirExprId = ctx.arg_buf.get(pbase + ai);
     let ah: HirExprId = pre;
-    if !same_type(ctx, expr_ty(ctx, pre), param.ty) { ah = check_expr_as(ctx.expr_buf.get(ebase + ai), Option(TypeId)::some(param.ty)) }
+    let is_recv_arg: bool = has_recv and (ai == 0);
+    if !same_type(ctx, expr_ty(ctx, pre), param.ty) and !is_recv_arg { ah = check_expr_as(ctx.expr_buf.get(ebase + ai), Option(TypeId)::some(param.ty)) }
     ctx.arg_buf.push(ah) };
   ctx.expr_buf.truncate(ebase);
   let hstart: u32 = flush_arg_buf(ctx, abase).start;
@@ -236,7 +252,7 @@ let finalize_generic_call_args = func(fid: HirFnId, pbase: u64, ebase: u64, rcou
   return hstart;
 };
 
-let generic_call_expr = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Option(HirExprId) {
+let generic_call_impl = func(call: CallExpr, recv: Option(HirExprId), sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Option(HirExprId) {
   let ast: Ref(AstModule()) = sema_ast;
   let ctx: Mut(Ctx) = sema_ctx;
   let cal: Expr = expr_at(ast, call.callee);
@@ -269,6 +285,12 @@ let generic_call_expr = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !
     _ => { return Option(HirExprId)::none() },
   };
 
+  return generic_call_gidx(gidx, call, recv, sp);
+};
+
+let generic_call_gidx = func(gidx: u32, call: CallExpr, recv: Option(HirExprId), sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Option(HirExprId) {
+  let ast: Ref(AstModule()) = sema_ast;
+  let ctx: Mut(Ctx) = sema_ctx;
   let gf: GenericFnDef = ctx.generic_fns.get(gidx as u64);
   let Let(gld) = decl_at(ast, gf.decl_id) else {
     return Option(HirExprId)::some(fail_with(SemaErrKind::Unsupported, "GenCallNoLd", sp));
@@ -277,11 +299,12 @@ let generic_call_expr = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !
   let Func(gfe) = expr_at(ast, gld.init) else {
     return Option(HirExprId)::some(fail_with(SemaErrKind::Unsupported, "GenCallNoFe", sp));
   };
-  if (call.args.len as u64) != (gfe.params.len as u64) { return Option(HirExprId)::some(fail(SemaErrKind::ArityMismatch, sp)) }
+  let has_recv: bool = recv.is_some();
+  if gen_arg_count(call.args.len, has_recv) != (gfe.params.len as u64) { return Option(HirExprId)::some(fail(SemaErrKind::ArityMismatch, sp)) }
   let tbase: u64 = ctx.tid_buf.len();
   let ebase: u64 = ctx.expr_buf.len();
   let pbase: u64 = ctx.arg_buf.len();
-  let ptypes: TypeIdVec = push_generic_call_args(call, gfe, sp)!;
+  let ptypes: TypeIdVec = push_generic_call_args(call, gfe, sp, recv)!;
 
   let tcount: u64 = ctx.tid_buf.len() - tbase;
   let rcount: u64 = ctx.expr_buf.len() - ebase;
@@ -293,17 +316,42 @@ let generic_call_expr = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !
   let fid: HirFnId = HirFnId { idx: 0 };
 
   let need_build: bool = true;
-  if let Some(cached_fn) = lookup_cached_inst(gidx, gfe, call, tbase, tcount) {
-    fid = HirFnId { idx: cached_fn };
-    need_build = false;
+  if !has_recv {
+    if let Some(cached_fn) = lookup_cached_inst(gidx, gfe, call, tbase, tcount) {
+      fid = HirFnId { idx: cached_fn };
+      need_build = false;
+    }
   }
-  if need_build { fid = build_generic_fn(gidx, tbase, tcount, atbase, atcount, call.args, call.witnesses) }
+  if need_build {
+    let saved_gf_locals: Scope = Scope::swap(mut_of(ctx.locals), Scope::new());
+    let saved_gf_tp: Scope = Scope::swap(mut_of(ctx.type_params), Scope::new());
+    let old_tp_n: u32 = Scope::count(ref_of(saved_gf_tp));
+    let si_tp: i64 = (old_tp_n as i64) - 1;
+    while si_tp >= 0 {
+      let ent_tp: SymEntry = Scope::entry_at(ref_of(saved_gf_tp), si_tp as u32);
+      if let ModuleDef(_mi_tp) = ent_tp.kind {
+        if Scope::lookup(ref_of(ctx.type_params), ent_tp.name).is_none() {
+          Scope::define(mut_of(ctx.type_params), ent_tp.name, ent_tp.kind, no_span())!;
+        }
+      };
+      si_tp = si_tp - 1;
+    };
+    fid = build_generic_fn(gidx, tbase, tcount, atbase, atcount, call.args, call.witnesses, has_recv);
+    let spent_gf_tp: Scope = Scope::swap(mut_of(ctx.type_params), reloc(saved_gf_tp));
+    Scope::deinit(mut_of(spent_gf_tp));
+    let spent_gf_locals: Scope = Scope::swap(mut_of(ctx.locals), reloc(saved_gf_locals));
+    Scope::deinit(mut_of(spent_gf_locals));
+  }
   ctx.tid_buf.truncate(tbase);
   let fn_info: HirFn = HirModule::fn_at(ref_of(ctx.hir), fid);
-  let hstart: u32 = finalize_generic_call_args(fid, pbase, ebase, rcount)!;
+  let hstart: u32 = finalize_generic_call_args(fid, pbase, ebase, rcount, has_recv)!;
   let cal_ex: HirExprId = mk(ctx, HirExprKind::Fn { fid }, intern(ctx, HirType::Fn { fid.idx }), sp);
   let hc: HirCall = HirCall { callee: cal_ex, args: HirRange { start: hstart, len: rcount as u32 } };
   return Option(HirExprId)::some(mk(ctx, HirExprKind::Call { hc }, fn_info.ret_ty, sp)) };
+
+let generic_call_expr = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Option(HirExprId) {
+  return generic_call_impl(call, Option(HirExprId)::none(), sp);
+};
 
 let flush_stmt_buf = func(sbase: u64) @{ sema_ctx } !{ OomErr } -> HirRange {
   let ctx: Mut(Ctx) = sema_ctx;
@@ -573,18 +621,22 @@ let dyn_method_call = func(dyn_i: u32, recv_h: HirExprId, rty: TypeId, fname: Sl
   return mk(ctx, HirExprKind::Block { HirBlock { stmts: HirRange { start: st_start, len: 1 }, tail: Option(HirExprId)::some(call_h) } }, m.ret, sp);
 };
 
-let find_ufcs_fn = func(base_ty: TypeId, fname: Slice(u8)) @{ sema_ctx } -> Option(HirFnId) {
+let find_ufcs_sym = func(base_ty: TypeId, fname: Slice(u8)) @{ sema_ctx } -> Option(SymEntry) {
   let ctx: Mut(Ctx) = sema_ctx;
   let mi_u: u64 = 0;
   while mi_u < ctx.modules.len() {
     if match ctx.modules.get(mi_u).self_tid { Some(st) => st.idx == base_ty.idx, None => false } {
       if let Some(me) = mod_lookup(ctx, mi_u as u32, fname) {
-        if let Func(fid_u) = me.kind { return Option(HirFnId)::some(fid_u) }
+        match me.kind {
+          Func(_) => { return Option(SymEntry)::some(me) },
+          GenericFn(_) => { return Option(SymEntry)::some(me) },
+          _ => {},
+        }
       }
     }
     mi_u = mi_u + 1;
   };
-  return Option(HirFnId)::none();
+  return Option(SymEntry)::none();
 };
 
 let try_ufcs_call = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Option(HirExprId) {
@@ -609,15 +661,44 @@ let try_ufcs_call = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !{ Oo
     }
   };
 
-  let Some(uf_fid) = find_ufcs_fn(base_ty, fname_u) else {
+  let Some(uf_ent) = find_ufcs_sym(base_ty, fname_u) else {
     return Option(HirExprId)::none();
   };
 
-  let fn_info: HirFn = HirModule::fn_at(ref_of(ctx.hir), uf_fid);
-  let recv_arg: HirExprId = if fn_info.params.len > 0 { ufcs_receiver(rty, recv_h, fn_info, sp) } else { recv_h };
-
-  let cal_u: HirExprId = mk(ctx, HirExprKind::Fn { uf_fid }, intern(ctx, HirType::Fn { uf_fid.idx }), sp);
-  return Option(HirExprId)::some(finish_fn_call(uf_fid.idx, cal_u, Option(HirExprId)::some(recv_arg), call.args, sp));
+  match uf_ent.kind {
+    Func(uf_fid) => {
+      let fn_info: HirFn = HirModule::fn_at(ref_of(ctx.hir), uf_fid);
+      let recv_arg: HirExprId = if fn_info.params.len > 0 { ufcs_receiver(rty, recv_h, fn_info, sp) } else { recv_h };
+      let cal_u: HirExprId = mk(ctx, HirExprKind::Fn { uf_fid }, intern(ctx, HirType::Fn { uf_fid.idx }), sp);
+      return Option(HirExprId)::some(finish_fn_call(uf_fid.idx, cal_u, Option(HirExprId)::some(recv_arg), call.args, sp));
+    },
+    GenericFn(gidx) => {
+      let gf: GenericFnDef = ctx.generic_fns.get(gidx as u64);
+      let Let(gld) = decl_at(ast, gf.decl_id) else {
+        return Option(HirExprId)::some(fail_with(SemaErrKind::Unsupported, "UfcsNoLd", sp));
+      };
+      let Func(gfe) = expr_at(ast, gld.init) else {
+        return Option(HirExprId)::some(fail_with(SemaErrKind::Unsupported, "UfcsNoFe", sp));
+      };
+      let p0_kind: u8 = if gfe.params.len > 0 {
+        let p0_param: Param = ast.params.get(gfe.params.start as u64);
+        match expr_at(ast, p0_param.ty) {
+          Call(cl) => {
+            let cname: Slice(u8) = ident_name(expr_at(ast, cl.callee), ctx.src_text.raw);
+            if eq(cname, "Mut") { 1 as u8 } else if eq(cname, "Ref") { 2 as u8 } else { 0 as u8 }
+          },
+          _ => 0 as u8,
+        }
+      } else { 0 as u8 };
+      let rty_is_ptr: bool = match HirModule::type_at(ref_of(ctx.hir), rty) { Ref(_) | Mut(_) => true, _ => false };
+      let recv_arg: HirExprId = if (p0_kind != 0) and !rty_is_ptr {
+        let ptr_ty: TypeId = intern(ctx, if p0_kind == 1 { HirType::Mut { inner: base_ty } } else { HirType::Ref { inner: base_ty } });
+        mk(ctx, HirExprKind::AddrOf { recv_h }, ptr_ty, sp)
+      } else { recv_h };
+      return generic_call_gidx(gidx, call, Option(HirExprId)::some(recv_arg), sp);
+    },
+    _ => { return Option(HirExprId)::none() },
+  };
 };
 
 let check_resume = func(call: CallExpr, sp: Span, want: Option(TypeId), rt_tid: TypeId) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> HirExprId {
@@ -918,7 +999,8 @@ let check_expr_impl = func(expr_id: ExprId, want: Option(TypeId)) @{ sema_ast, s
   return match expr_at(ast, expr_id) {
     Lit(lk) => check_lit(ast, ctx, lk, sp, want),
     Ident(nsp) => check_ident(nsp, sp, want),
-    Path(r) => if let Some(h) = enum_path_expr(r, sp) { h }
+    Path(r) => if (r.len == 1) and eq(src_slice(ctx, ast.path_segs.get(r.start as u64)), "()") { void_expr(ctx, sp) }
+    else if let Some(h) = enum_path_expr(r, sp) { h }
     else if r.len == 0 { fail(SemaErrKind::Unsupported, sp) }
     else if let Some(ent) = resolve_path_sym(ast, ctx, r) { expr_of_sym(ast, ctx, ent, sp) }
     else { fail(SemaErrKind::UnknownIdent, sp) },
@@ -1369,7 +1451,7 @@ let bind_cr_witnesses = func(gfe: FuncExpr, cwit: IdRange, cr_names: Ref(Vec(Sli
   };
 };
 
-let build_generic_fn = func(gidx: u32, tbase: u64, tcount: u64, atbase: u64, atcount: u64, cargs: IdRange, cwit: IdRange)
+let build_generic_fn = func(gidx: u32, tbase: u64, tcount: u64, atbase: u64, atcount: u64, cargs: IdRange, cwit: IdRange, has_recv: bool)
 @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> HirFnId
 {
   let ast: Ref(AstModule()) = sema_ast;
@@ -1395,6 +1477,18 @@ let build_generic_fn = func(gidx: u32, tbase: u64, tcount: u64, atbase: u64, atc
     if let Some(mi_w) = resolve_module_expr(ast, ctx, fi_w.val, gsp) {
       Scope::define(mut_of(ctx.type_params), wn_w, SymKind::ModuleDef { mi: mi_w }, fi_w.span);
       ctx.active_mods.push(ActiveMod { mi: mi_w, depth: 1 });
+    }
+  };
+  for cwi_x in zl_cw..(cwit.len as u64) {
+    let fi_x: FieldInit = ast.inits.get((cwit.start as u64) + cwi_x);
+    if fi_x.name.end > fi_x.name.start {
+      let wn_x: Slice(u8) = src_slice(ctx, fi_x.name);
+      if let Some(mi_x) = resolve_module_expr(ast, ctx, fi_x.val, gsp) {
+        if Scope::lookup(ref_of(ctx.type_params), wn_x).is_none() {
+          Scope::define(mut_of(ctx.type_params), wn_x, SymKind::ModuleDef { mi: mi_x }, fi_x.span);
+          ctx.active_mods.push(ActiveMod { mi: mi_x, depth: 1 });
+        }
+      }
     }
   };
 
@@ -1439,8 +1533,11 @@ let build_generic_fn = func(gidx: u32, tbase: u64, tcount: u64, atbase: u64, atc
     let pt: Param = ast.params.get((gfe.params.start as u64) + pi_u);
     if is_type_param_expr(ast, ctx.src_text.raw, pt.ty) { continue; };
     let atid: TypeId = ctx.tid_buf.get(atbase + k_u);
-    let aeu: Expr = expr_at(ast, ast.expr_lists.get((cargs.start as u64) + pi_u));
-    if match aeu { Lit(_) => false, _ => true } {
+    let aeu_lit_u: bool = if has_recv and (pi_u == 0) { false } else {
+      let off_u: u64 = if has_recv { 1 as u64 } else { 0 as u64 };
+      match expr_at(ast, ast.expr_lists.get((cargs.start as u64) + pi_u - off_u)) { Lit(_) => true, _ => false }
+    };
+    if !aeu_lit_u {
       unify_type_slot(ast, ctx, pt.ty, atid, ref_of(tp_names), mut_of(tp_tids), mut_of(tp_bound), pt.span);
     };
     if er_names.len() > 0 {
@@ -1457,8 +1554,11 @@ let build_generic_fn = func(gidx: u32, tbase: u64, tcount: u64, atbase: u64, atc
     let pt_lit: Param = ast.params.get((gfe.params.start as u64) + pi_lit);
     if is_type_param_expr(ast, ctx.src_text.raw, pt_lit.ty) { continue; };
     let atid_lit: TypeId = ctx.tid_buf.get(atbase + k_lit);
-    let aeu_lit: Expr = expr_at(ast, ast.expr_lists.get((cargs.start as u64) + pi_lit));
-    if match aeu_lit { Lit(_) => true, _ => false } {
+    let aeu_lit: bool = if has_recv and (pi_lit == 0) { false } else {
+      let off_l: u64 = if has_recv { 1 as u64 } else { 0 as u64 };
+      match expr_at(ast, ast.expr_lists.get((cargs.start as u64) + pi_lit - off_l)) { Lit(_) => true, _ => false }
+    };
+    if aeu_lit {
       unify_type_slot(ast, ctx, pt_lit.ty, atid_lit, ref_of(tp_names), mut_of(tp_tids), mut_of(tp_bound), pt_lit.span);
     };
     k_lit = k_lit + 1;
