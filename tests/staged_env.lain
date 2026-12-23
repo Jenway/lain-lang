@@ -1,0 +1,127 @@
+let time = import("std::time");
+let log = import("std::log");
+let rng_mod = import("std::rng");
+
+use time::{ ClockSig, FakeClock, AsyncWait, Blocking, clock };
+use log::{ LogSinkSig, MemLogSink, FieldSink, DebugLevel, WarnLevel, logger };
+use rng_mod::{ RngSig, SplitMix64, rng };
+
+let run_debug_default = func(eval_cnt: Mut(u64)) @{ logger } -> () {
+  log::debug_lazy("env", func()[val eval_cnt] -> Slice(u8) {
+    deref(eval_cnt) = deref(eval_cnt) + 1;
+    return "should-not-run";
+  });
+};
+
+let run_debug_enabled = func(eval_cnt: Mut(u64)) ?{ log_pol: log::LogPolicy = DebugLevel } @{ logger } -> () {
+  log::debug_lazy("env", func()[val eval_cnt] -> Slice(u8) {
+    deref(eval_cnt) = deref(eval_cnt) + 1;
+    return "debug-ran";
+  });
+};
+
+let run_warn_only = func() ?{ log_pol: log::LogPolicy = WarnLevel } @{ logger } -> () {
+  log::info("env", "filtered-info");
+  log::warn("env", "kept-warn");
+};
+
+let sleep_async = func(ms: u64) ?{ wait: time::WaitPolicy = AsyncWait } @{ clock } -> () {
+  time::sleep_ms(ms);
+};
+
+let main = func() -> i64 {
+  // 1. Layout assertions for 16B dyn Sig carriers
+  if size_of(dyn ClockSig) != 16 { return 1 }
+  if size_of(dyn LogSinkSig) != 16 { return 2 }
+  if size_of(dyn RngSig) != 16 { return 3 }
+
+  // 2. FakeClock zero-wait advancement & AsyncWait Blocking effect
+  let fc: FakeClock::Self = FakeClock::make(1000000000);
+  let hclk: dyn ClockSig = FakeClock::erase(mut_of(fc));
+  let after_ms: u64 = @{ clock: hclk } {
+    if time::current_ms() != 1000 { return 4 }
+    time::sleep_ms(250);
+    FakeClock::advance_ms(mut_of(fc), 50);
+    time::current_ms()
+  };
+  if after_ms != 1300 { return 5 }
+  if fc.sleeps != 1 { return 6 }
+
+  let suspended: u64 = @{ clock: hclk } {
+    handle {
+      sleep_async(42);
+      0
+    } with {
+      return(v) => v,
+      suspend_ms(ms) => ms
+    }
+  };
+  if suspended != 42 { return 7 }
+
+  // 3. MemLogSink + InfoLevel lazy DCE vs DebugLevel + FieldSink scoping
+  let sink: MemLogSink::Self = MemLogSink::make();
+  let hsink: dyn LogSinkSig = MemLogSink::erase(mut_of(sink));
+  let lazy_evals: u64 = 0;
+
+  @{ logger: hsink } {
+    run_debug_default(mut_of(lazy_evals));
+    if lazy_evals != 0 { return 8 }
+    if sink.count != 0 { return 9 }
+
+    log::info("core", "hello");
+    if sink.count != 1 { return 10 }
+    if sink.last_tag_len != 4 { return 11 }
+    if sink.last_msg_len != 5 { return 12 }
+
+    run_debug_enabled(mut_of(lazy_evals));
+    if lazy_evals != 1 { return 13 }
+    if sink.count != 2 { return 14 }
+
+    run_warn_only();
+    if sink.count != 3 { return 15 }
+    if sink.last_rank != (3 as u8) { return 16 }
+
+    let fsink: FieldSink::Self = FieldSink::make(hsink, "req=99");
+    let hfield: dyn LogSinkSig = FieldSink::erase(mut_of(fsink));
+    @{ logger: hfield } {
+      log::info("ignored", "scoped");
+    };
+    if sink.count != 4 { return 17 }
+    if sink.last_tag_len != 6 { return 18 }
+
+    // Restored to original hsink
+    log::info("ab", "ok");
+    if sink.count != 5 { return 19 }
+    if sink.last_tag_len != 2 { return 20 }
+  };
+
+  // 4. Deterministic SplitMix64 RNG via staged context & batch fill_bytes
+  let r1: SplitMix64::Self = SplitMix64::from_seed(123456789);
+  let r2: SplitMix64::Self = SplitMix64::from_seed(123456789);
+  let hr1: dyn RngSig = SplitMix64::erase(mut_of(r1));
+  let hr2: dyn RngSig = SplitMix64::erase(mut_of(r2));
+
+  let b1: Array(u8, 19) = [0; 19];
+  let b2: Array(u8, 19) = [0; 19];
+  let s1: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(b1)), 19);
+  let s2: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(b2)), 19);
+
+  let v1: u64 = @{ rng: hr1 } {
+    rng_mod::fill_bytes(s1);
+    rng_mod::next_u64()
+  };
+  let v2: u64 = @{ rng: hr2 } {
+    rng_mod::fill_bytes(s2);
+    rng_mod::next_u64()
+  };
+  if v1 != v2 { return 21 }
+  let i: u64 = 0;
+  while i < 19 {
+    if b1[i] != b2[i] { return 22 }
+    i = i + 1;
+  };
+  let ranged: u64 = @{ rng: hr1 } { rng_mod::range_u64(100) };
+  if ranged >= 100 { return 23 }
+
+  return 0;
+};

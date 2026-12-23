@@ -397,7 +397,9 @@ let emit_store_typed = func(ctx: Mut(Ctx), dst: ValId, val: ValId, ty: TypeId) !
 
 let lower_args_into = func(ctx: Mut(Ctx), range: HirRange, args: Mut(ValVec)) !{ OomErr, LowerFail } -> bool {
   for i in (0 as u32)..range.len {
-    let out: EmitOut = lower_expr(ctx, ctx.hir.expr_in(range, i));
+    let eid: HirExprId = ctx.hir.expr_in(range, i);
+    if is_unit_tid(ctx.hir, ctx.hir.expr_at(eid).ty) { continue; }
+    let out: EmitOut = lower_expr(ctx, eid);
     if out.diverged { return true }
     args.push(out.val) };
   false };
@@ -425,7 +427,7 @@ let emit_effect_unwind = func(ctx: Mut(Ctx)) !{ OomErr } {
   ctx.pb.end_if(itok);
 };
 
-let lower_call = func(ctx: Mut(Ctx), call: HirCall, rty: Ty, span: Span) !{ OomErr, LowerFail } -> EmitOut {
+let lower_call = func(ctx: Mut(Ctx), call: HirCall, ret_tid: TypeId, rty: Ty, span: Span) !{ OomErr, LowerFail } -> EmitOut {
   match ctx.hir.expr_at(call.callee).kind {
     Fn(fid) => {
       let sret_sz: u64 = agg_bytes(ctx.hir, ctx.hir.fn_at(fid).ret_ty);
@@ -458,13 +460,21 @@ let lower_call = func(ctx: Mut(Ctx), call: HirCall, rty: Ty, span: Span) !{ OomE
       parse_val(rv) },
     _ => match lower_val(ctx, call.callee) {
       Some(fv) => {
+        let sret_sz: u64 = agg_bytes(ctx.hir, ret_tid);
         let args: ValVec = ValVec::new();
+        let sret_buf: ValId = if sret_sz > 0 {
+          let buf: ValId = alloc_buf(ctx, sret_sz);
+          ctx.pb.memzero(buf, sret_sz);
+          args.push(buf);
+          buf } else { none_val() };
         if lower_args_into(ctx, call.args, mut_of(args)) {
           args.drop();
           return diverge()
         }
         mark_moved_args(ctx, call.args);
-        let rv: ValId = ctx.pb.call_indirect(fv, args.as_slice(), rty, false);
+        let rv: ValId = if sret_sz > 0 {
+          let _v: ValId = ctx.pb.call_indirect(fv, args.as_slice(), Ty::Void, false);
+          sret_buf } else { ctx.pb.call_indirect(fv, args.as_slice(), rty, false) };
         args.drop();
         emit_effect_unwind(ctx);
         parse_val(rv) },
@@ -486,7 +496,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
     BoolConst(bb) => parse_val(ctx.pb.const_bits(Ty::Bits { 1 }, if bb { 1 } else { 0 })),
     Local(lid) => parse_val(ctx.pb.load(rty, local_slot(ctx, lid), 8)),
     Fn(fid) => parse_val(ctx.pb.sym_proc(ProcId { id: fid.idx as u64 })),
-    Call(cl) => lower_call(ctx, cl, rty, expr.span),
+    Call(cl) => lower_call(ctx, cl, expr.ty, rty, expr.span),
     If(ie) => lower_if(ctx, ie, rty),
     Block(_) => lower_block(ctx, eid),
     StructLit(sl) => lower_struct_lit(ctx, sl.struct_idx, sl.inits),

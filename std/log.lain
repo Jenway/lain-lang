@@ -1,29 +1,67 @@
 let io = import("std::io");
 use import("std::str")::{ StringView };
 
-pub let LogLevel = enum { Info, Pass, Fail, Warn };
+pub let LogLevel = enum { Trace, Debug, Info, Pass, Warn, Fail };
 
-pub let LoggerHandle = module {
-  pub let CtxEmit = struct {
-    ctx: Mut(u8),
-    emit: Fn((Mut(u8), LogLevel, StringView::Self, StringView::Self) -> ())
+pub let level_rank = func(lvl: LogLevel) -> u8 {
+  return match lvl {
+    Trace => 0 as u8,
+    Debug => 1 as u8,
+    Info => 2 as u8,
+    Pass => 2 as u8,
+    Warn => 3 as u8,
+    Fail => 4 as u8,
+  };
+};
+
+pub let LogSinkSig = sig {
+  pub let Self: Type;
+  pub let emit: Fn((Mut(Self), LogLevel, StringView::Self, StringView::Self) -> ());
+};
+
+pub let LogPolicy = sig {
+  pub let min_rank: Fn(() -> u8);
+};
+
+pub let TraceLevel: LogPolicy = module {
+  pub let min_rank = func() -> u8 { return 0 as u8; };
+};
+
+pub let DebugLevel: LogPolicy = module {
+  pub let min_rank = func() -> u8 { return 1 as u8; };
+};
+
+pub let InfoLevel: LogPolicy = module {
+  pub let min_rank = func() -> u8 { return 2 as u8; };
+};
+
+pub let WarnLevel: LogPolicy = module {
+  pub let min_rank = func() -> u8 { return 3 as u8; };
+};
+
+pub let FailLevel: LogPolicy = module {
+  pub let min_rank = func() -> u8 { return 4 as u8; };
+};
+
+let level_head = func(lvl: LogLevel) -> Slice(u8) {
+  return match lvl {
+    Trace => "[TRACE ",
+    Debug => "[DEBUG ",
+    Info => "[",
+    Pass => "[PASS ",
+    Warn => "[WARN ",
+    Fail => "[FAIL ",
+  };
+};
+
+pub let StdoutSink: LogSinkSig = module {
+  pub let Self = struct { _unused: u8 };
+
+  pub let make = func() -> Self {
+    return Self { _unused: 0 };
   };
 
-  pub let Self = enum {
-    Plain(Fn((LogLevel, StringView::Self, StringView::Self) -> ())),
-    WithCtx(CtxEmit)
-  };
-
-  let level_head = func(lvl: LogLevel) -> Slice(u8) {
-    return match lvl {
-      Info => "[",
-      Pass => "[PASS ",
-      Fail => "[FAIL ",
-      Warn => "[WARN ",
-    };
-  };
-
-  let default_emit = func(lvl: LogLevel, tag: StringView::Self, msg: StringView::Self) {
+  pub let emit = func(_s: Mut(Self), lvl: LogLevel, tag: StringView::Self, msg: StringView::Self) -> () {
     let _a: u64 = io.write_str(level_head(lvl));
     let _b: u64 = io.write_str(tag.raw);
     let _c: u64 = io.write_str("] ");
@@ -31,26 +69,101 @@ pub let LoggerHandle = module {
     let _e: u64 = io.newline();
   };
 
-  pub let stdout = func() -> Self {
-    return Self.Plain(default_emit);
-  };
-
-  pub let from_fn = func(emit_fn: Fn((LogLevel, StringView::Self, StringView::Self) -> ())) -> Self {
-    return Self.Plain(emit_fn);
-  };
-
-  pub let with_ctx = func(ctx: Mut(u8), emit_fn: Fn((Mut(u8), LogLevel, StringView::Self, StringView::Self) -> ())) -> Self {
-    return Self.WithCtx(CtxEmit { ctx: ctx, emit: emit_fn });
+  pub let erase = func(s: Mut(Self)) -> dyn LogSinkSig {
+    return s;
   };
 };
 
-pub context logger: LoggerHandle::Self = LoggerHandle::stdout();
+pub let MemLogSink: LogSinkSig = module {
+  pub let Self = struct {
+    count: u64,
+    last_rank: u8,
+    last_tag_len: u64,
+    last_msg_len: u64,
+    total_msg_bytes: u64,
+    last_first_byte: u8,
+  };
+
+  pub let make = func() -> Self {
+    return Self {
+      count: 0,
+      last_rank: 0 as u8,
+      last_tag_len: 0,
+      last_msg_len: 0,
+      total_msg_bytes: 0,
+      last_first_byte: 0 as u8,
+    };
+  };
+
+  pub let emit = func(s: Mut(Self), lvl: LogLevel, tag: StringView::Self, msg: StringView::Self) -> () {
+    deref(s).count = deref(s).count + 1;
+    deref(s).last_rank = level_rank(lvl);
+    deref(s).last_tag_len = tag.raw.len;
+    deref(s).last_msg_len = msg.raw.len;
+    deref(s).total_msg_bytes = deref(s).total_msg_bytes + msg.raw.len;
+    deref(s).last_first_byte = if msg.raw.len > 0 { msg.raw[0] } else { 0 as u8 };
+  };
+
+  pub let erase = func(s: Mut(Self)) -> dyn LogSinkSig {
+    return s;
+  };
+};
+
+pub let FieldSink: LogSinkSig = module {
+  pub let Self = struct {
+    inner: dyn LogSinkSig,
+    field_tag: StringView::Self,
+  };
+
+  pub let make = func(inner: dyn LogSinkSig, field_tag: Slice(u8)) -> Self {
+    return Self { inner: inner, field_tag: StringView::from_bytes(field_tag) };
+  };
+
+  pub let emit = func(s: Mut(Self), lvl: LogLevel, _tag: StringView::Self, msg: StringView::Self) -> () {
+    deref(s).inner.emit(lvl, deref(s).field_tag, msg);
+  };
+
+  pub let erase = func(s: Mut(Self)) -> dyn LogSinkSig {
+    return s;
+  };
+};
+
+pub let stdout_sink = func() -> dyn LogSinkSig {
+  return StdoutSink::erase(null_ref(Mut(StdoutSink::Self)));
+};
+
+pub context logger: dyn LogSinkSig = stdout_sink()
+  ?{ log_pol: LogPolicy = InfoLevel } !{};
 
 let emit_log = func(lvl: LogLevel, tag: StringView::Self, msg: StringView::Self) @{ logger } -> () {
-  match logger {
-    Plain(f) => f(lvl, tag, msg),
-    WithCtx(c) => (c.emit)(c.ctx, lvl, tag, msg),
-  };
+  if level_rank(lvl) < log_pol.min_rank() {
+    return;
+  }
+  logger.emit(lvl, tag, msg);
+};
+
+pub let trace = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
+  emit_log(LogLevel.Trace { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
+};
+
+pub let debug = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
+  emit_log(LogLevel.Debug { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
+};
+
+pub let trace_lazy = func(tag: Slice(u8), make_msg: Closure(() -> Slice(u8))) @{ logger } -> () {
+  if (0 as u8) < log_pol.min_rank() {
+    return;
+  }
+  let msg: Slice(u8) = make_msg();
+  logger.emit(LogLevel.Trace { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
+};
+
+pub let debug_lazy = func(tag: Slice(u8), make_msg: Closure(() -> Slice(u8))) @{ logger } -> () {
+  if (1 as u8) < log_pol.min_rank() {
+    return;
+  }
+  let msg: Slice(u8) = make_msg();
+  logger.emit(LogLevel.Debug { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
 };
 
 pub let info = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
@@ -61,10 +174,10 @@ pub let pass = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
   emit_log(LogLevel.Pass { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
 };
 
-pub let fail = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
-  emit_log(LogLevel.Fail { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
-};
-
 pub let warn = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
   emit_log(LogLevel.Warn { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
+};
+
+pub let fail = func(tag: Slice(u8), msg: Slice(u8)) @{ logger } -> () {
+  emit_log(LogLevel.Fail { }, StringView::from_bytes(tag), StringView::from_bytes(msg));
 };
