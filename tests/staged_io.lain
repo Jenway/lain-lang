@@ -1,0 +1,102 @@
+let fs_mod = import("std::fs");
+let net_mod = import("std::net");
+let bytes = import("std::bytes");
+use import("std::collections")::{ Vec };
+
+use fs_mod::{ RawFsSig, MemFs, fs };
+use net_mod::{ RawNetSig, LoopbackNet, AsyncIo, IoStep, net };
+
+let async_read = func(fd: u64, dst: MutSlice(u8)) ?{ io_pol: net_mod::IoPolicy = AsyncIo } @{ net } -> u64 {
+  return net_mod::net_read(fd, dst);
+};
+
+let main = func() -> i64 {
+  // 1. 16B dyn Sig layout checks
+  if size_of(dyn RawFsSig) != 16 { return 1 }
+  if size_of(dyn RawNetSig) != 16 { return 2 }
+
+  // 2. MemFs sandbox: write, exists, read, overwrite, remove
+  let mfs: MemFs::Self = MemFs::make();
+  let hfs: dyn RawFsSig = MemFs::erase(mut_of(mfs));
+  let buf: Vec(u8) = Vec(u8)::new();
+
+  let fs_ok: i64 = @{ fs: hfs } {
+    if fs_mod::ctx_exists("/sandbox/a.txt") { return 3 }
+    if !fs_mod::ctx_write_all("/sandbox/a.txt", "hello-lain") { return 4 }
+    if !fs_mod::ctx_exists("/sandbox/a.txt") { return 5 }
+    if !fs_mod::ctx_read_into("/sandbox/a.txt", mut_of(buf)) { return 6 }
+    if !bytes::eq(buf.as_slice(), "hello-lain") { return 7 }
+
+    // overwrite
+    if !fs_mod::ctx_write_all("/sandbox/a.txt", "v2") { return 8 }
+    if !fs_mod::ctx_read_into("/sandbox/a.txt", mut_of(buf)) { return 9 }
+    if !bytes::eq(buf.as_slice(), "v2") { return 10 }
+
+    // remove
+    if !fs_mod::ctx_remove("/sandbox/a.txt") { return 11 }
+    if fs_mod::ctx_exists("/sandbox/a.txt") { return 12 }
+    if fs_mod::ctx_read_into("/sandbox/a.txt", mut_of(buf)) { return 13 }
+    0
+  };
+  buf.drop();
+  MemFs::drop(mut_of(mfs));
+  if fs_ok != 0 { return fs_ok }
+
+  // 3. LoopbackNet: SyncIo Ready + AsyncIo Pending(token) + Err(errno)
+  let lb: LoopbackNet::Self = LoopbackNet::make();
+  let hnet: dyn RawNetSig = LoopbackNet::erase(mut_of(lb));
+  let rx: Array(u8, 16) = [0; 16];
+  let rxs: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(rx)), 16);
+
+  let wrote: u64 = @{ net: hnet } {
+    handle {
+      net_mod::net_write(1, "ping")
+    } with {
+      return(v) => v,
+      fail(_c) => 999
+    }
+  };
+  if wrote != 4 { return 14 }
+
+  let got_n: u64 = @{ net: hnet } {
+    handle {
+      net_mod::net_read(1, rxs)
+    } with {
+      return(v) => v,
+      fail(_c) => 999
+    }
+  };
+  if got_n != 4 { return 15 }
+  if !bytes::eq(make_slice(Slice(u8), ptr_cast(Ref(u8), rxs.ptr), 4), "ping") { return 16 }
+
+  // Pending token caught under AsyncIo
+  LoopbackNet::set_pending(mut_of(lb), 777);
+  let tok_seen: u64 = @{ net: hnet } {
+    handle {
+      async_read(1, rxs)
+    } with {
+      return(v) => v,
+      wait_token(tok) => tok,
+      fail(_c) => 0
+    }
+  };
+  if tok_seen != 777 { return 17 }
+
+  // Closed fd triggers NetErr.fail(-32)
+  @{ net: hnet } {
+    net_mod::net_close(1);
+  };
+  let err_code: i64 = @{ net: hnet } {
+    handle {
+      let _n: u64 = net_mod::net_read(1, rxs);
+      0
+    } with {
+      return(v) => v,
+      fail(code) => code
+    }
+  };
+  LoopbackNet::drop(mut_of(lb));
+  if err_code != -32 { return 18 }
+
+  return 0;
+};

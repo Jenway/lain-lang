@@ -4,7 +4,7 @@ let mem = import("std::mem");
 let os = import("std::os");
 let bytes = import("std::bytes");
 use import("std::collections")::{ Vec };
-use mem::{ OomErr };
+use mem::{ allocator };
 use import("std::path")::{ Path };
 
 let OptSlice = option.Option(MutSlice(u8));
@@ -371,7 +371,7 @@ pub let copy = func(src: Slice(u8), dst: Slice(u8)) !{ IoErr } {
   };
 };
 
-pub let read_all_handle = func(fh: Mut(u8), out: Mut(Vec(u8))) !{ OomErr } {
+pub let read_all_handle = func(fh: Mut(u8), out: Mut(Vec(u8))) {
   let chunk: MutSlice(u8) = mem::alloc_slice(4096);
   loop pump() {
     let got: u64 = read_handle_raw(fh, chunk.ptr, chunk.len);
@@ -381,10 +381,152 @@ pub let read_all_handle = func(fh: Mut(u8), out: Mut(Vec(u8))) !{ OomErr } {
   mem::free_slice(chunk);
 };
 
-pub let read_all_file = func(path: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } -> bool {
+pub let read_all_file = func(path: Slice(u8), out: Mut(Vec(u8))) -> bool {
   let fh: Mut(u8) = open_handle(path, "rb");
   if is_null(fh) { return false; }
   read_all_handle(fh, out);
   close_handle(fh);
   return true;
+};
+
+pub let RawFsSig = sig {
+  pub let Self: Type;
+  pub let exists: Fn((Ref(Self), Slice(u8)) -> bool);
+  pub let read_into: Fn((Ref(Self), Slice(u8), Mut(Vec(u8))) -> bool);
+  pub let write_all: Fn((Mut(Self), Slice(u8), Slice(u8)) -> bool);
+  pub let remove_file: Fn((Mut(Self), Slice(u8)) -> bool);
+};
+
+pub let OsFs: RawFsSig = module {
+  pub let Self = struct { _unused: u8 };
+
+  pub let make = func() -> Self {
+    return Self { _unused: 0 };
+  };
+
+  pub let exists = func(_f: Ref(Self), path: Slice(u8)) -> bool {
+    let fh: Mut(u8) = open_handle(path, "rb");
+    if is_null(fh) { return false; }
+    close_handle(fh);
+    return true;
+  };
+
+  pub let read_into = func(_f: Ref(Self), path: Slice(u8), out: Mut(Vec(u8))) -> bool {
+    out.clear();
+    return read_all_file(path, out);
+  };
+
+  pub let write_all = func(_f: Mut(Self), path: Slice(u8), data: Slice(u8)) -> bool {
+    return write_bytes(path, data);
+  };
+
+  pub let remove_file = func(_f: Mut(Self), path: Slice(u8)) -> bool {
+    return remove(Path::new(path));
+  };
+
+  pub let erase = func(f: Mut(Self)) -> dyn RawFsSig {
+    return f;
+  };
+};
+
+pub let MemFsEntry = struct {
+  path: Vec(u8),
+  data: Vec(u8),
+  alive: bool,
+};
+
+pub let MemFs: RawFsSig = module {
+  pub let Self = struct {
+    entries: Vec(MemFsEntry),
+  };
+
+  pub let make = func() @{ allocator } -> Self {
+    return Self { entries: Vec(MemFsEntry)::new() };
+  };
+
+  pub let drop = func(f: Mut(Self)) {
+    let n: u64 = deref(f).entries.len();
+    for i in 0..n {
+      let e: Mut(MemFsEntry) = deref(f).entries.get_mut(i);
+      e.path.drop();
+      e.data.drop();
+    };
+    deref(f).entries.drop();
+  };
+
+  let find_idx = func(f: Ref(Self), path: Slice(u8)) -> i64 {
+    let n: u64 = deref(f).entries.len();
+    for i in 0..n {
+      let e: Ref(MemFsEntry) = deref(f).entries.get_ref(i);
+      if e.alive and bytes::eq(e.path.as_slice(), path) {
+        return i as i64;
+      }
+    };
+    return -1;
+  };
+
+  pub let exists = func(f: Ref(Self), path: Slice(u8)) -> bool {
+    return find_idx(f, path) >= 0;
+  };
+
+  pub let read_into = func(f: Ref(Self), path: Slice(u8), out: Mut(Vec(u8))) -> bool {
+    let idx: i64 = find_idx(f, path);
+    if idx < 0 { return false; }
+    out.clear();
+    let e: Ref(MemFsEntry) = deref(f).entries.get_ref(idx as u64);
+    out.extend_slice(e.data.as_slice());
+    return true;
+  };
+
+  pub let write_all = func(f: Mut(Self), path: Slice(u8), data: Slice(u8)) -> bool {
+    let idx: i64 = find_idx(ref_of(deref(f)), path);
+    if idx >= 0 {
+      let e: Mut(MemFsEntry) = deref(f).entries.get_mut(idx as u64);
+      e.data.clear();
+      e.data.extend_slice(data);
+      return true;
+    }
+    let a: dyn mem::RawAllocSig = deref(f).entries.allocator_of();
+    let pv: Vec(u8) = Vec(u8)::with_alloc(a);
+    pv.extend_slice(path);
+    let dv: Vec(u8) = Vec(u8)::with_alloc(a);
+    dv.extend_slice(data);
+    deref(f).entries.push(MemFsEntry { path: reloc(pv), data: reloc(dv), alive: true });
+    return true;
+  };
+
+  pub let remove_file = func(f: Mut(Self), path: Slice(u8)) -> bool {
+    let idx: i64 = find_idx(ref_of(deref(f)), path);
+    if idx < 0 { return false; }
+    let e: Mut(MemFsEntry) = deref(f).entries.get_mut(idx as u64);
+    e.alive = false;
+    e.data.clear();
+    return true;
+  };
+
+  pub let erase = func(f: Mut(Self)) -> dyn RawFsSig {
+    return f;
+  };
+};
+
+pub let os_fs = func() -> dyn RawFsSig {
+  return OsFs::erase(null_ref(Mut(OsFs::Self)));
+};
+
+pub context fs: dyn RawFsSig = os_fs();
+
+pub let ctx_exists = func(path: Slice(u8)) @{ fs } -> bool {
+  return fs.exists(path);
+};
+
+pub let ctx_read_into = func(path: Slice(u8), out: Mut(Vec(u8))) @{ fs } -> bool {
+  return fs.read_into(path, out);
+};
+
+pub let ctx_write_all = func(path: Slice(u8), data: Slice(u8)) @{ fs } -> bool {
+  return fs.write_all(path, data);
+};
+
+pub let ctx_remove = func(path: Slice(u8)) @{ fs } -> bool {
+  return fs.remove_file(path);
 };

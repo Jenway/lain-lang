@@ -201,7 +201,7 @@
 - [x] **Phase A（Stage 2.0）**：前端对象安全边界加固 + `tests/fail/21..24` + `tests/staged_context.lain`（`1359bb0`）
 - [x] **Phase B（Stage 2.1 + 2.2）**：`std/mem` + `thin_vec`/`vec`/`map` + `x64.lain` 去 `OomErr` + `tests/staged_mem.lain` + `bootstrap/lainc.lir`（`942c53c`, `2803c33`）
 - [x] **Phase C.1**：`std/time`（`ClockSig`/`FakeClock`）+ `std/log`（`LogSinkSig`/DCE）+ `std/rng`（`RngSig`）+ `tests/staged_env.lain`（另修 `witness.lain` `Path` 首段 `Self` 误判与 `emit.lain` `call_indirect` sret 支持，`runner` 47/47 通过）
-- [ ] **Phase C.2**：`std/fs`（`RawFsSig`/`MemFs`）+ `std/net`（`IoStep`/`RawNetSig`）+ 清理 `std/{fs,bytes,os}` 残余 `OomErr`
+- [x] **Phase C.2**：`std/fs`（`RawFsSig`/`OsFs`/`MemFs`）+ `std/net`（`IoStep`/`RawNetSig`/`IoPolicy`/`LoopbackNet`）+ 清理 `std/{fs,bytes,os}` 残余 `OomErr` + `tests/staged_io.lain`（`runner` 49/49 通过）
 - [ ] **Phase E.1**：`#[ctx(param)]` / `#[ctx(tls)]` 隐藏参数 ABI + `Fn(...)` 边界校验 + `tests/ctx_param_abi.lain`
 - [ ] **Phase D**：`std/async/execution.lain` 三通道并发原语 + 全栈 DST（`tests/staged_dst.lain`）+ 刷新 `bootstrap/lainc.lir`
 - [ ] **Phase E.2**：`extern "C"` / `#[export]` 跨 ABI 自动桥接 + 最终全量回归与自举收口

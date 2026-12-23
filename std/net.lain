@@ -1,2 +1,165 @@
 pub use import("std::net::proactor")::{ NetErr, IoKind, IoOp, Completion, Proactor };
 pub use import("std::net::tcp")::{ TcpListener, TcpStream, AcceptWorker };
+
+use import("std::collections")::{ Vec };
+let mem = import("std::mem");
+use mem::{ allocator };
+
+pub let IoStep = enum {
+  Ready(u64)
+  Pending(u64)
+  Err(i64)
+};
+
+pub let NetBlocking = effect {
+  op wait_token(token: u64) -> ();
+};
+
+pub let RawNetSig = sig {
+  pub let Self: Type;
+  pub let poll_read: Fn((Mut(Self), u64, MutSlice(u8)) -> IoStep);
+  pub let poll_write: Fn((Mut(Self), u64, Slice(u8)) -> IoStep);
+  pub let close_fd: Fn((Mut(Self), u64) -> ());
+};
+
+pub let IoPolicy = sig {
+  pub let Effects: EffectRow;
+  pub let handle_step: Fn((IoStep) -> u64 !{ Effects });
+};
+
+pub let SyncIo: IoPolicy = module {
+  pub let Effects = !{ NetErr };
+
+  pub let handle_step = func(step: IoStep) !{ NetErr } -> u64 {
+    return match step {
+      Ready(n) => n,
+      Pending(_tok) => {
+        perform NetErr.fail(-11);
+        0
+      },
+      Err(code) => {
+        perform NetErr.fail(code);
+        0
+      },
+    };
+  };
+};
+
+pub let AsyncIo: IoPolicy = module {
+  pub let Effects = !{ NetErr, NetBlocking };
+
+  pub let handle_step = func(step: IoStep) !{ NetErr, NetBlocking } -> u64 {
+    return match step {
+      Ready(n) => n,
+      Pending(tok) => {
+        perform NetBlocking.wait_token(tok);
+        0
+      },
+      Err(code) => {
+        perform NetErr.fail(code);
+        0
+      },
+    };
+  };
+};
+
+pub let NullNet: RawNetSig = module {
+  pub let Self = struct { _unused: u8 };
+
+  pub let make = func() -> Self {
+    return Self { _unused: 0 };
+  };
+
+  pub let poll_read = func(_n: Mut(Self), _fd: u64, _dst: MutSlice(u8)) -> IoStep {
+    return IoStep::Err(-9);
+  };
+
+  pub let poll_write = func(_n: Mut(Self), _fd: u64, _src: Slice(u8)) -> IoStep {
+    return IoStep::Err(-9);
+  };
+
+  pub let close_fd = func(_n: Mut(Self), _fd: u64) -> () {};
+
+  pub let erase = func(n: Mut(Self)) -> dyn RawNetSig {
+    return n;
+  };
+};
+
+pub let LoopbackNet: RawNetSig = module {
+  pub let Self = struct {
+    buf: Vec(u8),
+    read_pos: u64,
+    closed: bool,
+    pending_token: u64,
+  };
+
+  pub let make = func() @{ allocator } -> Self {
+    return Self {
+      buf: Vec(u8)::new(),
+      read_pos: 0,
+      closed: false,
+      pending_token: 0,
+    };
+  };
+
+  pub let drop = func(n: Mut(Self)) {
+    deref(n).buf.drop();
+  };
+
+  pub let set_pending = func(n: Mut(Self), tok: u64) {
+    deref(n).pending_token = tok;
+  };
+
+  pub let poll_read = func(n: Mut(Self), _fd: u64, dst: MutSlice(u8)) -> IoStep {
+    if deref(n).closed {
+      return IoStep::Err(-32);
+    }
+    if deref(n).pending_token != 0 {
+      let t: u64 = deref(n).pending_token;
+      deref(n).pending_token = 0;
+      return IoStep::Pending(t);
+    }
+    let avail: u64 = deref(n).buf.len() - deref(n).read_pos;
+    let take: u64 = if avail < dst.len { avail } else { dst.len };
+    for i in 0..take {
+      dst[i] = deref(n).buf.get(deref(n).read_pos + i);
+    };
+    deref(n).read_pos = deref(n).read_pos + take;
+    return IoStep::Ready(take);
+  };
+
+  pub let poll_write = func(n: Mut(Self), _fd: u64, src: Slice(u8)) -> IoStep {
+    if deref(n).closed {
+      return IoStep::Err(-32);
+    }
+    deref(n).buf.extend_slice(src);
+    return IoStep::Ready(src.len);
+  };
+
+  pub let close_fd = func(n: Mut(Self), _fd: u64) -> () {
+    deref(n).closed = true;
+  };
+
+  pub let erase = func(n: Mut(Self)) -> dyn RawNetSig {
+    return n;
+  };
+};
+
+pub let null_net = func() -> dyn RawNetSig {
+  return NullNet::erase(null_ref(Mut(NullNet::Self)));
+};
+
+pub context net: dyn RawNetSig = null_net()
+  ?{ io_pol: IoPolicy = SyncIo } !{ io_pol::Effects };
+
+pub let net_read = func(fd: u64, dst: MutSlice(u8)) @{ net } -> u64 {
+  return io_pol.handle_step(net.poll_read(fd, dst));
+};
+
+pub let net_write = func(fd: u64, src: Slice(u8)) @{ net } -> u64 {
+  return io_pol.handle_step(net.poll_write(fd, src));
+};
+
+pub let net_close = func(fd: u64) @{ net } -> () {
+  net.close_fd(fd);
+};
