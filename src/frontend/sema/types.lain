@@ -8,7 +8,7 @@ use import("std::lookup")::{ Lookup };
 let en = import("std::enum");
 use import("frontend::syntax::span")::{ Span, SourceId };
 use import("frontend::ast::model")::{ AstModule, DeclId, IdRange, Expr, ExprId, StmtId, LetDecl, FuncExpr, StructExpr, FieldDef, FieldInit, Param, EnumExpr, VariantDef, CallExpr, WitnessParam, UseDecl, ExternDecl, ContextBind, ContextDecl, decl_at, decl_span_at, expr_at, expr_span_at, stmt_at };
-use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirRange, SemaErrKind, SemaFail, ArrayInfo, SimdInfo, HirType, FieldInfo, StructInfo, HirParam, HirLocal, HirCall, HirBlock, HirCast, HirFieldInit, HirStructLit, HirExprKind, HirExpr, HirFn, HirDropFn, VariantInfo, EnumInfo, HirEnumLit, HirGlobal };
+use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirRange, SemaErrKind, SemaFail, ArrayInfo, SimdInfo, HirType, FieldInfo, StructInfo, HirParam, HirLocal, HirCall, HirBlock, HirCast, HirFieldInit, HirStructLit, HirExprKind, HirExpr, HirFn, HirDropFn, VariantInfo, EnumInfo, HirEnumLit, HirGlobal, HirCtxDef };
 use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
 use import("frontend::sema::comptime_cond")::{ eval_comptime_cond };
 use import("kernel::target")::{ Os };
@@ -275,6 +275,44 @@ pub {
     };
     temp.drop();
     ctx.fn_eff_ranges.push(HirRange { start: start, len: (ctx.fn_effs.len() as u32) - start })
+  };
+
+  let push_param_ctx_range_from = func(
+    ctx: Mut(Ctx),
+    src: Ref(Vec(u32)),
+    start: u32,
+    len: u32,
+  ) !{ OomErr } -> HirRange {
+    let tmp: Vec(u32) = Vec(u32)::new();
+    for i in (0 as u32)..len {
+      let cid: u32 = src.get((start + i) as u64);
+      if ((cid as u64) < ctx.contexts.len()) and (ctx.contexts.get(cid as u64).abi_mode == (1 as u8)) {
+        let seen: bool = false;
+        for j in 0..tmp.len() {
+          if tmp.get(j) == cid { seen = true; }
+        };
+        if !seen { tmp.push(cid); }
+      }
+    };
+    let n: u64 = tmp.len();
+    for a in 0..n {
+      let b: u64 = a + 1;
+      while b < n {
+        if tmp.get(b) < tmp.get(a) {
+          let va: u32 = tmp.get(a);
+          let vb: u32 = tmp.get(b);
+          tmp.set(a, vb);
+          tmp.set(b, va);
+        }
+        b = b + 1;
+      };
+    };
+    let pstart: u32 = ctx.hir.ctx_param_ids.len() as u32;
+    for k in 0..n {
+      ctx.hir.ctx_param_ids.push(tmp.get(k));
+    };
+    tmp.drop();
+    return HirRange { start: pstart, len: n as u32 };
   };
 
   let record_fn_contexts_items = func(
@@ -1777,8 +1815,9 @@ let predeclare_item = func(
       ctx.contexts.push(ContextDefInfo {
         name: cname, ty: void_t(), default_expr: HirExprId { idx: 0 },
         val_global: 0 as u32, init_global: 0 as u32, def_mod: midx,
-        staged_wits: cd.staged_wits, staged_effs: cd.staged_effs
+        staged_wits: cd.staged_wits, staged_effs: cd.staged_effs, abi_mode: cd.abi_mode
       });
+      ctx.hir.ctx_defs.push(HirCtxDef { ty: void_t(), default_expr: HirExprId { idx: 0 }, abi_mode: cd.abi_mode });
       mod_define(ctx, midx, cname, SymKind::ContextDef { cidx });
       return
     },
@@ -2181,7 +2220,7 @@ let emit_hir_fn = func(
     HirModule::add_param(mut_of(ctx.hir), HirParam { name: src_slice(ctx, param2.name), ty: ctx.tid_buf.get(tbase + param_j), local: HirLocalId { idx: 0 }, noalias: param2.noalias })
   };
   ctx.tid_buf.truncate(tbase);
-  let fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn { name: name, is_pub: is_pub, is_extern: is_extern, is_gen_inst: false, link_name: link_name, params: HirRange { start: pstart, len: (ctx.hir.params.len() as u32) - pstart }, locals: HirRange { start: 0, len: 0 }, ret_ty: ret, body: HirExprId { idx: 0 }, span: sp });
+  let fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn { name: name, is_pub: is_pub, is_extern: is_extern, is_gen_inst: false, link_name: link_name, params: HirRange { start: pstart, len: (ctx.hir.params.len() as u32) - pstart }, ctx_params: HirRange { start: 0, len: 0 }, locals: HirRange { start: 0, len: 0 }, ret_ty: ret, body: HirExprId { idx: 0 }, span: sp });
   record_fn_effects(ast, ctx, effects);
   ctx.fn_ctx_ranges.push(HirRange { start: ctx.fn_ctxs.len() as u32, len: 0 });
   return fid
@@ -2218,9 +2257,12 @@ let emit_hir_fn_staged = func(
     HirModule::add_param(mut_of(ctx.hir), HirParam { name: src_slice(ctx, param2.name), ty: ctx.tid_buf.get(tbase + param_j), local: HirLocalId { idx: 0 }, noalias: param2.noalias })
   };
   ctx.tid_buf.truncate(tbase);
-  let fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn { name: name, is_pub: is_pub, is_extern: is_extern, is_gen_inst: false, link_name: link_name, params: HirRange { start: pstart, len: (ctx.hir.params.len() as u32) - pstart }, locals: HirRange { start: 0, len: 0 }, ret_ty: ret, body: HirExprId { idx: 0 }, span: sp });
+  let fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn { name: name, is_pub: is_pub, is_extern: is_extern, is_gen_inst: false, link_name: link_name, params: HirRange { start: pstart, len: (ctx.hir.params.len() as u32) - pstart }, ctx_params: HirRange { start: 0, len: 0 }, locals: HirRange { start: 0, len: 0 }, ret_ty: ret, body: HirExprId { idx: 0 }, span: sp });
   record_fn_effects_items(ast, ctx, ref_of(ctx.sig_effs), stat.eff_start, stat.eff_len);
   record_fn_contexts_items(ast, ctx, ref_of(ctx.sig_ctxs), stat.ctx_start, stat.ctx_len);
+  let fcr_s: HirRange = ctx.fn_ctx_ranges.get(fid.idx as u64);
+  let cpr_s: HirRange = push_param_ctx_range_from(ctx, ref_of(ctx.fn_ctxs), fcr_s.start, fcr_s.len);
+  HirModule::set_fn_ctx_params(mut_of(ctx.hir), fid, cpr_s);
   return fid
 };
 
@@ -2280,10 +2322,14 @@ let declare_context_common = func(
   Scope::deinit(mut_of(spent));
   require(ctx, assign_compat(ctx, expr_ty(ctx, def_h), ty), SemaErrKind::TypeMismatch, sp);
   let sz_raw: u32 = type_size(ctx, ty);
-  let val_g: u32 = ctx.hir.globals.len() as u32;
-  ctx.hir.globals.push(HirGlobal { name: "_tls_ctx_v", size: if sz_raw == 0 { 8 } else { sz_raw }, init: HirExprId { idx: 0 }, has_init: false });
-  let init_g: u32 = ctx.hir.globals.len() as u32;
-  ctx.hir.globals.push(HirGlobal { name: "_tls_ctx_i", size: 8, init: HirExprId { idx: 0 }, has_init: false });
+  let val_g: u32 = 0 as u32;
+  let init_g: u32 = 0 as u32;
+  if cd.abi_mode != (1 as u8) {
+    val_g = ctx.hir.globals.len() as u32;
+    ctx.hir.globals.push(HirGlobal { name: "_tls_ctx_v", size: if sz_raw == 0 { 8 } else { sz_raw }, init: HirExprId { idx: 0 }, has_init: false });
+    init_g = ctx.hir.globals.len() as u32;
+    ctx.hir.globals.push(HirGlobal { name: "_tls_ctx_i", size: 8, init: HirExprId { idx: 0 }, has_init: false });
+  }
   let Some(ent_c) = mod_lookup(ctx, midx, cname) else { return fail_with(SemaErrKind::Unsupported, "MissingContextSlot", sp) };
   let ContextDef(cidx) = ent_c.kind else { return fail_with(SemaErrKind::DuplicateSym, "ContextNameConflict", sp) };
   let slot: Mut(ContextDefInfo) = ctx.contexts.get_mut(cidx as u64);
@@ -2291,6 +2337,8 @@ let declare_context_common = func(
   slot.default_expr = def_h;
   slot.val_global = val_g;
   slot.init_global = init_g;
+  slot.abi_mode = cd.abi_mode;
+  ctx.hir.ctx_defs.set(cidx as u64, HirCtxDef { ty: ty, default_expr: def_h, abi_mode: cd.abi_mode });
 };
 
 let declare_extern_common = func(
@@ -2973,9 +3021,9 @@ let build_dyn_vtable = func(
     let arange: HirRange = flush_arg_buf(ctx, abase);
     let cal_ty: TypeId = intern(ctx, HirType::Fn { cfid.idx });
     let callee: HirExprId = mk(ctx, HirExprKind::Fn { cfid }, cal_ty, sp);
-    let call_expr: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: callee, args: arange } }, m.ret, sp);
+    let call_expr: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: callee, args: arange, ctx_params: HirRange { start: 0, len: 0 } } }, m.ret, sp);
     let body_blk: HirExprId = mk(ctx, HirExprKind::Block { HirBlock { stmts: HirRange { start: 0, len: 0 }, tail: Option(HirExprId)::some(call_expr) } }, m.ret, sp);
-    let thunk_fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn { name: m.name, is_pub: false, is_extern: false, is_gen_inst: false, link_name: "", params: HirRange { start: pstart, len: 1 + m.params_len }, locals: HirRange { start: lstart, len: 1 + m.params_len }, ret_ty: m.ret, body: body_blk, span: sp });
+    let thunk_fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn { name: m.name, is_pub: false, is_extern: false, is_gen_inst: false, link_name: "", params: HirRange { start: pstart, len: 1 + m.params_len }, ctx_params: HirRange { start: 0, len: 0 }, locals: HirRange { start: lstart, len: 1 + m.params_len }, ret_ty: m.ret, body: body_blk, span: sp });
     ctx.fn_metas.push(FnMeta { decl_id: DeclId { idx: 0 }, mod_idx: concrete_mi, inst_idx: -1, checked: true });
     ctx.fn_eff_ranges.push(HirRange { start: ctx.fn_effs.len() as u32, len: 0 });
     ctx.fn_ctx_ranges.push(HirRange { start: ctx.fn_ctxs.len() as u32, len: 0 });

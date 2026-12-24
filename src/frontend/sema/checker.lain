@@ -17,7 +17,7 @@ use import("frontend::sema::type_caps")::{ ty_is_copy, ty_is_reloc };
 use import("frontend::sema::symbols")::{ lookup_type_sym, lookup_value_sym, mod_lookup, resolve_path_sym, seed_builtins };
 use import("frontend::sema::hir_builders")::{ make_field_ptr, require, ptr_elem_type, is_add_op, finish_index_expr };
 use import("frontend::sema::effects_res")::{ eff_allowed, absorb_inferred_effs, is_effect_row_expr, is_context_row_expr, bind_effect_row_const, bind_context_row_const };
-use import("frontend::sema::types")::{ resolve_effect_list_into, resolve_effect_single_into, resolve_context_list_into, resolve_context_items_into, expand_context_group, record_fn_effects_items, record_fn_contexts_items, push_cur_effs_items, ensure_staged_static, define_staged_aliases, extend_staged_for_contexts, push_unique_u32, callee_type_sym, resolve_type, bind_witness_param, bind_type_params_and_witnesses, bind_fn_contexts, populate_module, bind_mod_body_lets, resolve_module_expr, collect_effects, fn_uses_meta_cap, is_pure_const_hir, sym_bound, call_arg, enum_of_path, path_tail_name, enum_lit_expr, find_variant_or_fail, mod_field_or_fail, sym_of_expr, dyn_sig_index_for_struct, box_dyn_value, resolve_witness_param_module };
+use import("frontend::sema::types")::{ resolve_effect_list_into, resolve_effect_single_into, resolve_context_list_into, resolve_context_items_into, expand_context_group, record_fn_effects_items, record_fn_contexts_items, push_param_ctx_range_from, push_cur_effs_items, ensure_staged_static, define_staged_aliases, extend_staged_for_contexts, push_unique_u32, callee_type_sym, resolve_type, bind_witness_param, bind_type_params_and_witnesses, bind_fn_contexts, populate_module, bind_mod_body_lets, resolve_module_expr, collect_effects, fn_uses_meta_cap, is_pure_const_hir, sym_bound, call_arg, enum_of_path, path_tail_name, enum_lit_expr, find_variant_or_fail, mod_field_or_fail, sym_of_expr, dyn_sig_index_for_struct, box_dyn_value, resolve_witness_param_module };
 use import("frontend::sema::ct_reflect")::{ ct_lookup, ct_var_bind, ct_str_of, ct_field_value };
 use import("frontend::sema::intrinsics")::{ intrinsic_expr };
 use import("frontend::sema::match_check")::{ check_match };
@@ -92,7 +92,7 @@ let bind_context_one = func(binds: IdRange, bind_i: u64) @{ sema_ast, sema_ctx }
   let val_h: HirExprId = check_expr_as(val_expr, Option(TypeId)::some(cinfo.ty));
   if !assign_compat(ctx, expr_ty(ctx, val_h), cinfo.ty) { fail(SemaErrKind::TypeMismatch, cb.span) }
   if cb.is_const { ctx.const_ctxs.push(ConstCtxEntry { ctx_idx: cidx, val_expr: val_h }) }
-  HirModule::add_ctx_bind(mut_of(ctx.hir), HirContextBind { val_global: cinfo.val_global, init_global: cinfo.init_global, val_expr: val_h });
+  HirModule::add_ctx_bind(mut_of(ctx.hir), HirContextBind { val_global: cinfo.val_global, init_global: cinfo.init_global, val_expr: val_h, ctx_idx: cidx, is_param: cinfo.abi_mode == (1 as u8) });
 };
 
 let check_context_block = func(binds: IdRange, body_expr: ExprId, sp: Span, want: Option(TypeId)) @{ sema_ctx } !{ OomErr, SemaFail } -> HirExprId {
@@ -346,7 +346,7 @@ let generic_call_gidx = func(gidx: u32, call: CallExpr, recv: Option(HirExprId),
   let fn_info: HirFn = HirModule::fn_at(ref_of(ctx.hir), fid);
   let hstart: u32 = finalize_generic_call_args(fid, pbase, ebase, rcount, has_recv)!;
   let cal_ex: HirExprId = mk(ctx, HirExprKind::Fn { fid }, intern(ctx, HirType::Fn { fid.idx }), sp);
-  let hc: HirCall = HirCall { callee: cal_ex, args: HirRange { start: hstart, len: rcount as u32 } };
+  let hc: HirCall = HirCall { callee: cal_ex, args: HirRange { start: hstart, len: rcount as u32 }, ctx_params: fn_info.ctx_params };
   return Option(HirExprId)::some(mk(ctx, HirExprKind::Call { hc }, fn_info.ret_ty, sp)) };
 
 let generic_call_expr = func(call: CallExpr, sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> Option(HirExprId) {
@@ -442,7 +442,7 @@ let finish_fn_call = func(fidx: u32, cal: HirExprId, first_arg: Option(HirExprId
     ctx.arg_buf.push(ah);
   };
 
-  let call_hid: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: cal, args: flush_arg_buf(ctx, abase) } }, fn_info.ret_ty, sp);
+  let call_hid: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: cal, args: flush_arg_buf(ctx, abase), ctx_params: fn_info.ctx_params } }, fn_info.ret_ty, sp);
   let fid: HirFnId = HirFnId { idx: fidx };
   if fn_uses_meta_cap(ref_of(ctx.hir), fid) and is_pure_const_hir(ref_of(ctx.hir), call_hid) {
     if same_type(ctx, fn_info.ret_ty, ctx.bool_tid) {
@@ -462,7 +462,9 @@ let check_call_non_ufcs = func(call: CallExpr, sp: Span) @{ sema_ctx } !{ OomErr
     let Some(res) = check_fn_ptr_call_args(fp_idx, call, sp, Option(HirExprId)::none()) else {
       return HirExprId { idx: 0 };
     };
-    return mk(ctx, HirExprKind::Call { HirCall { callee: cal, args: res.0 } }, res.1, sp);
+    let fp_i: FnPtrInfo = ctx.fn_ptrs.get(fp_idx as u64);
+    let cpr_fp: HirRange = push_param_ctx_range_from(ctx, ref_of(ctx.fn_ptr_ctxs), fp_i.ctxs.start, fp_i.ctxs.len);
+    return mk(ctx, HirExprKind::Call { HirCall { callee: cal, args: res.0, ctx_params: cpr_fp } }, res.1, sp);
   }
   if let Some(ci) = closure_ty_index(ctx, ct) {
     let cinfo: ClosureTyInfo = ctx.closure_tys.get(ci as u64);
@@ -479,7 +481,9 @@ let check_call_non_ufcs = func(call: CallExpr, sp: Span) @{ sema_ctx } !{ OomErr
     let Some(res) = check_fn_ptr_call_args(cinfo.user_fp_idx, call, sp, Option(HirExprId)::some(env_ex)) else {
       return HirExprId { idx: 0 };
     };
-    let call_ex: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: fn_ptr_ex, args: res.0 } }, res.1, sp);
+    let fp_cl: FnPtrInfo = ctx.fn_ptrs.get(cinfo.user_fp_idx as u64);
+    let cpr_cl: HirRange = push_param_ctx_range_from(ctx, ref_of(ctx.fn_ptr_ctxs), fp_cl.ctxs.start, fp_cl.ctxs.len);
+    let call_ex: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: fn_ptr_ex, args: res.0, ctx_params: cpr_cl } }, res.1, sp);
     return mk(ctx, HirExprKind::Block { HirBlock { stmts: HirRange { start: st_start, len: 1 }, tail: Option(HirExprId)::some(call_ex) } }, res.1, sp);
   }
   let Some(fidx) = fn_index(ctx, ct) else {
@@ -617,7 +621,7 @@ let dyn_method_call = func(dyn_i: u32, recv_h: HirExprId, rty: TypeId, fname: Sl
     ctx.arg_buf.push(ah);
   };
   let arange: HirRange = flush_arg_buf(ctx, abase);
-  let call_h: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: fn_expr, args: arange } }, m.ret, sp);
+  let call_h: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: fn_expr, args: arange, ctx_params: HirRange { start: 0, len: 0 } } }, m.ret, sp);
   return mk(ctx, HirExprKind::Block { HirBlock { stmts: HirRange { start: st_start, len: 1 }, tail: Option(HirExprId)::some(call_h) } }, m.ret, sp);
 };
 
@@ -1719,12 +1723,15 @@ let build_generic_fn = func(gidx: u32, tbase: u64, tcount: u64, atbase: u64, atc
   let pused: u32 = (ctx.hir.params.len() as u32) - pstart;
   let fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn {
       name: src_slice(ctx, gld.name), is_pub: false, is_extern: false, is_gen_inst: true, link_name: "",
-      params: HirRange { start: pstart, len: pused }, locals: HirRange { start: 0, len: 0 },
+      params: HirRange { start: pstart, len: pused }, ctx_params: HirRange { start: 0, len: 0 }, locals: HirRange { start: 0, len: 0 },
       ret_ty: ret, body: HirExprId { idx: 0 }, span: gsp
   });
   ctx.fn_metas.push(FnMeta { decl_id: gf.decl_id, mod_idx: gf.def_mod, inst_idx: -1, checked: true });
   record_fn_effects_items(ast, ctx, ref_of(ctx.sig_effs), inst_stat.eff_start, inst_stat.eff_len);
   record_fn_contexts_items(ast, ctx, ref_of(ctx.sig_ctxs), inst_stat.ctx_start, inst_stat.ctx_len);
+  let fcr_g: HirRange = ctx.fn_ctx_ranges.get(fid.idx as u64);
+  let cpr_g: HirRange = push_param_ctx_range_from(ctx, ref_of(ctx.fn_ctxs), fcr_g.start, fcr_g.len);
+  HirModule::set_fn_ctx_params(mut_of(ctx.hir), fid, cpr_g);
   record_inst(ctx, InstKind::Fn, gidx, gfn_args, gfn_h, fid.idx, no_ctx);
   ctx.tid_buf.truncate(kbase_g);
   check_fn_body_into_staged(fid, gfe, gsp, false, inst_stat);
