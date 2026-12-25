@@ -13,6 +13,18 @@ comptime if target::is_vm() {
   let c_abort = func() -> ();
 }
 
+let min2 = func(a: u64, b: u64) -> u64 {
+  return if a < b { a } else { b };
+};
+
+let min3 = func(a: u64, b: u64, c: u64) -> u64 {
+  return min2(min2(a, b), c);
+};
+
+let min4 = func(a: u64, b: u64, c: u64, d: u64) -> u64 {
+  return min2(min2(a, b), min2(c, d));
+};
+
 pub {
   let OverlapErr = effect {
     op overlap(dst_addr: u64, src_addr: u64, bytes: u64) -> Never;
@@ -38,9 +50,7 @@ pub {
     pub let Effects = !{};
 
     pub let assert_disjoint = func(dst_addr: u64, src_addr: u64, byte_len: u64) -> () {
-      if has_partial_overlap(dst_addr, src_addr, byte_len) {
-        c_abort();
-      }
+      if has_partial_overlap(dst_addr, src_addr, byte_len) { c_abort(); }
     };
 
     pub let needs_scalar_fallback = func(_dst_addr: u64, _src_addr: u64, _byte_len: u64) -> bool {
@@ -111,13 +121,19 @@ pub {
   // Parameterized vector algorithm module for element type T and SIMD vector type V = Simd(T, W).
   let VecAlgo = func(T: Type, V: Type) -> Module {
     return module {
-      let lanes_count = func() -> u64 {
-        return size_of(V) / size_of(T);
+      let lanes = func() -> u64 { return size_of(V) / size_of(T); };
+
+      let vload_at = func(s: Slice(T), idx: u64) -> V {
+        return vload(V, ptr_cast(Ref(T), (s.ptr as u64) + (idx * size_of(T))));
+      };
+
+      let vstore_at = func(d: MutSlice(T), idx: u64, v: V) -> () {
+        vstore(ptr_cast(Mut(T), (d.ptr as u64) + (idx * size_of(T))), v);
       };
 
       // Stack-buffered tail loader: copies `rem` (< W) items into an aligned stack
       // buffer pre-filled with `pad` (lane 0 or identity) to prevent div-by-zero/NaN.
-      let load_tail_vec = func(src: Slice(T), start: u64, rem: u64, pad: T) -> V {
+      let load_tail = func(src: Slice(T), start: u64, rem: u64, pad: T) -> V {
         let mut buf: Array(u64, 8) = [0; 8];
         let baddr: u64 = mut_of(buf) as u64;
         let esz: u64 = size_of(T);
@@ -132,7 +148,7 @@ pub {
       };
 
       // Stack-buffered tail storer: stores vector `v` into stack buffer and writes back `rem` items.
-      let store_tail_vec = func(dst: MutSlice(T), start: u64, rem: u64, v: V) -> () {
+      let store_tail = func(dst: MutSlice(T), start: u64, rem: u64, v: V) -> () {
         let mut buf: Array(u64, 8) = [0; 8];
         let baddr: u64 = mut_of(buf) as u64;
         let esz: u64 = size_of(T);
@@ -155,11 +171,10 @@ pub {
         let map_chunks = func(dst: MutSlice(T), src: Slice(T))
           ?{ K: VecKernel, P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n: u64 = if dst.len < src.len { dst.len } else { src.len };
+          let n: u64 = min2(dst.len, src.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
           let d_addr: u64 = dst.ptr as u64;
           let s_addr: u64 = src.ptr as u64;
           P::assert_disjoint(d_addr, s_addr, bytes);
@@ -186,88 +201,62 @@ pub {
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), s_addr + (i * esz)));
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), K::apply(va));
+            vstore_at(dst, i, K::apply(vload_at(src, i)));
             i := i + w;
           };
-
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = K::apply(load_tail_vec(src, i, rem, src[i]));
-            store_tail_vec(dst, i, rem, vt);
+            store_tail(dst, i, rem, K::apply(load_tail(src, i, rem, src[i])));
           }
         };
 
         let zip2_chunks = func(dst: MutSlice(T), a: Slice(T), b: Slice(T))
           ?{ K: Zip2Kernel, P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n0: u64 = if dst.len < a.len { dst.len } else { a.len };
-          let n: u64 = if n0 < b.len { n0 } else { b.len };
+          let n: u64 = min3(dst.len, a.len, b.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
           let d_addr: u64 = dst.ptr as u64;
-          let a_addr: u64 = a.ptr as u64;
-          let b_addr: u64 = b.ptr as u64;
-          P::assert_disjoint(d_addr, a_addr, bytes);
-          P::assert_disjoint(d_addr, b_addr, bytes);
+          P::assert_disjoint(d_addr, a.ptr as u64, bytes);
+          P::assert_disjoint(d_addr, b.ptr as u64, bytes);
 
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), a_addr + (i * esz)));
-            let vb: V = vload(V, ptr_cast(Ref(T), b_addr + (i * esz)));
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), K::apply(va, vb));
+            vstore_at(dst, i, K::apply(vload_at(a, i), vload_at(b, i)));
             i := i + w;
           };
-
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = K::apply(
-              load_tail_vec(a, i, rem, a[i]),
-              load_tail_vec(b, i, rem, b[i]),
-            );
-            store_tail_vec(dst, i, rem, vt);
+            store_tail(dst, i, rem, K::apply(load_tail(a, i, rem, a[i]), load_tail(b, i, rem, b[i])));
           }
         };
 
         let zip3_chunks = func(dst: MutSlice(T), a: Slice(T), b: Slice(T), c: Slice(T))
           ?{ K: Zip3Kernel, P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n0: u64 = if dst.len < a.len { dst.len } else { a.len };
-          let n1: u64 = if n0 < b.len { n0 } else { b.len };
-          let n: u64 = if n1 < c.len { n1 } else { c.len };
+          let n: u64 = min4(dst.len, a.len, b.len, c.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
           let d_addr: u64 = dst.ptr as u64;
-          let a_addr: u64 = a.ptr as u64;
-          let b_addr: u64 = b.ptr as u64;
-          let c_addr: u64 = c.ptr as u64;
-          P::assert_disjoint(d_addr, a_addr, bytes);
-          P::assert_disjoint(d_addr, b_addr, bytes);
-          P::assert_disjoint(d_addr, c_addr, bytes);
+          P::assert_disjoint(d_addr, a.ptr as u64, bytes);
+          P::assert_disjoint(d_addr, b.ptr as u64, bytes);
+          P::assert_disjoint(d_addr, c.ptr as u64, bytes);
 
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), a_addr + (i * esz)));
-            let vb: V = vload(V, ptr_cast(Ref(T), b_addr + (i * esz)));
-            let vc: V = vload(V, ptr_cast(Ref(T), c_addr + (i * esz)));
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), K::apply(va, vb, vc));
+            vstore_at(dst, i, K::apply(vload_at(a, i), vload_at(b, i), vload_at(c, i)));
             i := i + w;
           };
-
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = K::apply(
-              load_tail_vec(a, i, rem, a[i]),
-              load_tail_vec(b, i, rem, b[i]),
-              load_tail_vec(c, i, rem, c[i]),
+            store_tail(
+              dst, i, rem,
+              K::apply(load_tail(a, i, rem, a[i]), load_tail(b, i, rem, b[i]), load_tail(c, i, rem, c[i])),
             );
-            store_tail_vec(dst, i, rem, vt);
           }
         };
 
@@ -275,21 +264,16 @@ pub {
           let id: T = K::identity();
           let n: u64 = src.len;
           if n == 0 { return id; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let s_addr: u64 = src.ptr as u64;
+          let w: u64 = lanes();
           let mut acc: V = vsplat(V, id);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), s_addr + (i * esz)));
-            acc := K::combine(acc, va);
+            acc := K::combine(acc, vload_at(src, i));
             i := i + w;
           };
           let rem: u64 = n - i;
-          if rem > 0 {
-            acc := K::combine(acc, load_tail_vec(src, i, rem, id));
-          }
+          if rem > 0 { acc := K::combine(acc, load_tail(src, i, rem, id)); }
           return K::finalize(acc);
         };
 
@@ -297,25 +281,18 @@ pub {
 
         let dot = func(a: Slice(T), b: Slice(T)) -> T {
           let zero: T = 0 as T;
-          let n: u64 = if a.len < b.len { a.len } else { b.len };
+          let n: u64 = min2(a.len, b.len);
           if n == 0 { return zero; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let a_addr: u64 = a.ptr as u64;
-          let b_addr: u64 = b.ptr as u64;
+          let w: u64 = lanes();
           let mut acc: V = vsplat(V, zero);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), a_addr + (i * esz)));
-            let vb: V = vload(V, ptr_cast(Ref(T), b_addr + (i * esz)));
-            acc := vfma(va, vb, acc);
+            acc := vfma(vload_at(a, i), vload_at(b, i), acc);
             i := i + w;
           };
           let rem: u64 = n - i;
-          if rem > 0 {
-            acc := vfma(load_tail_vec(a, i, rem, zero), load_tail_vec(b, i, rem, zero), acc);
-          }
+          if rem > 0 { acc := vfma(load_tail(a, i, rem, zero), load_tail(b, i, rem, zero), acc); }
           return vreduce_add(acc);
         };
 
@@ -323,20 +300,18 @@ pub {
           let zero: T = 0 as T;
           let n: u64 = a.len;
           if n == 0 { return zero; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let a_addr: u64 = a.ptr as u64;
+          let w: u64 = lanes();
           let mut acc: V = vsplat(V, zero);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), a_addr + (i * esz)));
+            let va: V = vload_at(a, i);
             acc := vfma(va, va, acc);
             i := i + w;
           };
           let rem: u64 = n - i;
           if rem > 0 {
-            let va: V = load_tail_vec(a, i, rem, zero);
+            let va: V = load_tail(a, i, rem, zero);
             acc := vfma(va, va, acc);
           }
           return vreduce_add(acc);
@@ -345,11 +320,10 @@ pub {
         let scale = func(dst: MutSlice(T), src: Slice(T), k_val: T)
           ?{ P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n: u64 = if dst.len < src.len { dst.len } else { src.len };
+          let n: u64 = min2(dst.len, src.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
           let d_addr: u64 = dst.ptr as u64;
           let s_addr: u64 = src.ptr as u64;
           P::assert_disjoint(d_addr, s_addr, bytes);
@@ -377,140 +351,107 @@ pub {
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), s_addr + (i * esz)));
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), vmul(va, vk));
+            vstore_at(dst, i, vmul(vload_at(src, i), vk));
             i := i + w;
           };
           let rem: u64 = n - i;
-          if rem > 0 {
-            let vt: V = vmul(load_tail_vec(src, i, rem, src[i]), vk);
-            store_tail_vec(dst, i, rem, vt);
-          }
+          if rem > 0 { store_tail(dst, i, rem, vmul(load_tail(src, i, rem, src[i]), vk)); }
         };
 
         let axpy = func(dst: MutSlice(T), a_val: T, x: Slice(T), y: Slice(T))
           ?{ P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n0: u64 = if dst.len < x.len { dst.len } else { x.len };
-          let n: u64 = if n0 < y.len { n0 } else { y.len };
+          let n: u64 = min3(dst.len, x.len, y.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
           let d_addr: u64 = dst.ptr as u64;
-          let x_addr: u64 = x.ptr as u64;
-          let y_addr: u64 = y.ptr as u64;
-          P::assert_disjoint(d_addr, x_addr, bytes);
-          P::assert_disjoint(d_addr, y_addr, bytes);
+          P::assert_disjoint(d_addr, x.ptr as u64, bytes);
+          P::assert_disjoint(d_addr, y.ptr as u64, bytes);
 
           let va_s: V = vsplat(V, a_val);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let vx: V = vload(V, ptr_cast(Ref(T), x_addr + (i * esz)));
-            let vy: V = vload(V, ptr_cast(Ref(T), y_addr + (i * esz)));
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), vfma(va_s, vx, vy));
+            vstore_at(dst, i, vfma(va_s, vload_at(x, i), vload_at(y, i)));
             i := i + w;
           };
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = vfma(
-              va_s,
-              load_tail_vec(x, i, rem, x[i]),
-              load_tail_vec(y, i, rem, y[i]),
-            );
-            store_tail_vec(dst, i, rem, vt);
+            store_tail(dst, i, rem, vfma(va_s, load_tail(x, i, rem, x[i]), load_tail(y, i, rem, y[i])));
           }
         };
 
         let fma_slice = func(dst: MutSlice(T), a: Slice(T), b: Slice(T), c: Slice(T))
           ?{ P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n0: u64 = if dst.len < a.len { dst.len } else { a.len };
-          let n1: u64 = if n0 < b.len { n0 } else { b.len };
-          let n: u64 = if n1 < c.len { n1 } else { c.len };
+          let n: u64 = min4(dst.len, a.len, b.len, c.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
           let d_addr: u64 = dst.ptr as u64;
-          let a_addr: u64 = a.ptr as u64;
-          let b_addr: u64 = b.ptr as u64;
-          let c_addr: u64 = c.ptr as u64;
-          P::assert_disjoint(d_addr, a_addr, bytes);
-          P::assert_disjoint(d_addr, b_addr, bytes);
-          P::assert_disjoint(d_addr, c_addr, bytes);
+          P::assert_disjoint(d_addr, a.ptr as u64, bytes);
+          P::assert_disjoint(d_addr, b.ptr as u64, bytes);
+          P::assert_disjoint(d_addr, c.ptr as u64, bytes);
 
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), a_addr + (i * esz)));
-            let vb: V = vload(V, ptr_cast(Ref(T), b_addr + (i * esz)));
-            let vc: V = vload(V, ptr_cast(Ref(T), c_addr + (i * esz)));
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), vfma(va, vb, vc));
+            vstore_at(dst, i, vfma(vload_at(a, i), vload_at(b, i), vload_at(c, i)));
             i := i + w;
           };
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = vfma(
-              load_tail_vec(a, i, rem, a[i]),
-              load_tail_vec(b, i, rem, b[i]),
-              load_tail_vec(c, i, rem, c[i]),
+            store_tail(
+              dst, i, rem,
+              vfma(load_tail(a, i, rem, a[i]), load_tail(b, i, rem, b[i]), load_tail(c, i, rem, c[i])),
             );
-            store_tail_vec(dst, i, rem, vt);
           }
         };
 
         let clamp = func(dst: MutSlice(T), src: Slice(T), lo: T, hi: T)
           ?{ P: OverlapPolicy = DebugAssert } !{ P::Effects } -> ()
         {
-          let n: u64 = if dst.len < src.len { dst.len } else { src.len };
+          let n: u64 = min2(dst.len, src.len);
           if n == 0 { return; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let bytes: u64 = n * esz;
-          let d_addr: u64 = dst.ptr as u64;
-          let s_addr: u64 = src.ptr as u64;
-          P::assert_disjoint(d_addr, s_addr, bytes);
+          let w: u64 = lanes();
+          let bytes: u64 = n * size_of(T);
+          P::assert_disjoint(dst.ptr as u64, src.ptr as u64, bytes);
 
           let vlo: V = vsplat(V, lo);
           let vhi: V = vsplat(V, hi);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), s_addr + (i * esz)));
+            let va: V = vload_at(src, i);
             let c1: V = vselect(vcmp_lt(va, vlo), vlo, va);
-            let c2: V = vselect(vcmp_gt(c1, vhi), vhi, c1);
-            vstore(ptr_cast(Mut(T), d_addr + (i * esz)), c2);
+            vstore_at(dst, i, vselect(vcmp_gt(c1, vhi), vhi, c1));
             i := i + w;
           };
           let rem: u64 = n - i;
           if rem > 0 {
-            let va: V = load_tail_vec(src, i, rem, src[i]);
+            let va: V = load_tail(src, i, rem, src[i]);
             let c1: V = vselect(vcmp_lt(va, vlo), vlo, va);
-            let c2: V = vselect(vcmp_gt(c1, vhi), vhi, c1);
-            store_tail_vec(dst, i, rem, c2);
+            store_tail(dst, i, rem, vselect(vcmp_gt(c1, vhi), vhi, c1));
           }
         };
 
         let min_val = func(src: Slice(T)) -> T {
           let n: u64 = src.len;
           if n == 0 { return 0 as T; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let s_addr: u64 = src.ptr as u64;
+          let w: u64 = lanes();
           let first: T = src[0];
           let mut acc: V = vsplat(V, first);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), s_addr + (i * esz)));
+            let va: V = vload_at(src, i);
             acc := vselect(vcmp_lt(va, acc), va, acc);
             i := i + w;
           };
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = load_tail_vec(src, i, rem, first);
+            let vt: V = load_tail(src, i, rem, first);
             acc := vselect(vcmp_lt(vt, acc), vt, acc);
           }
           return vreduce_min(acc);
@@ -519,21 +460,19 @@ pub {
         let max_val = func(src: Slice(T)) -> T {
           let n: u64 = src.len;
           if n == 0 { return 0 as T; }
-          let esz: u64 = size_of(T);
-          let w: u64 = lanes_count();
-          let s_addr: u64 = src.ptr as u64;
+          let w: u64 = lanes();
           let first: T = src[0];
           let mut acc: V = vsplat(V, first);
           let mut i: u64 = 0;
           loop {
             if (i + w) > n { break; }
-            let va: V = vload(V, ptr_cast(Ref(T), s_addr + (i * esz)));
+            let va: V = vload_at(src, i);
             acc := vselect(vcmp_gt(va, acc), va, acc);
             i := i + w;
           };
           let rem: u64 = n - i;
           if rem > 0 {
-            let vt: V = load_tail_vec(src, i, rem, first);
+            let vt: V = load_tail(src, i, rem, first);
             acc := vselect(vcmp_gt(vt, acc), vt, acc);
           }
           return vreduce_max(acc);
