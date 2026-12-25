@@ -205,7 +205,8 @@ pub {
   let assign_compat = func(dst: TypeId, src: TypeId) @{ fe } -> bool {
     if (dst.idx == src.idx) or (src.idx == fe.t_never.idx) { return true; }
     return match ty_at(dst) {
-      Ref(d) => match ty_at(src) { Mut(s) => d.idx == s.idx, _ => false },
+      Ref(d) => match ty_at(src) { Mut(s) | Ref(s) => (d.idx == s.idx) or (d.idx == fe.t_u8.idx), _ => false },
+      Mut(d) => match ty_at(src) { Mut(s) => (d.idx == s.idx) or (d.idx == fe.t_u8.idx), _ => false },
       FnPtr(_) => match ty_at(src) { Fn(_) | FnPtr(_) => true, _ => false },
       RawPtr => is_ptr_ty(src),
       _ => false,
@@ -246,6 +247,21 @@ pub {
   };
 
   let mk_tuple_ty = func(elems: Slice(TypeId)) @{ fe } !{ OomErr } -> TypeId {
+    let n_st: u64 = fe.structs.len();
+    loop (si: u64 = 0) {
+      if si >= n_st { break; }
+      let s: StructInfo = fe.structs.get(si);
+      if s.is_tuple and ((s.fields.len as u64) == elems.len) {
+        let mut same: bool = true;
+        loop (fi: u64 = 0) {
+          if fi >= elems.len { break; }
+          if fe.fields.get((s.fields.start as u64) + fi).ty.idx != elems[fi].idx { same := false; break; }
+          continue (fi + 1);
+        };
+        if same { return intern_ty(TyKind::Struct(si as u32))!; }
+      }
+      continue (si + 1);
+    };
     let fstart: u32 = fe.fields.len() as u32;
     let mut off: u32 = 0;
     let mut max_a: u32 = 1;
@@ -381,6 +397,27 @@ pub {
             },
             _ => Option(u32)::none(),
           },
+          Field(fx2) => match Ast::expr_at(fe.ast, fx2.base) {
+            Ident(msp) => match Scope::lookup(ref_of(fe.scope), span_str(msp)) {
+              Some(ms) => match ms.kind {
+                Mod(m0) => {
+                  let m = fe.mods.get(m0 as u64);
+                  let fn2: Slice(u8) = span_str(fx2.field);
+                  let mut sub: Option(u32) = Option(u32)::none();
+                  loop (si: u32 = 0) {
+                    if si >= m.syms_len { break; }
+                    let e = fe.mod_syms.get((m.syms_start + si) as u64);
+                    if eq(e.name, fn2) { if let Mod(m1) = e.kind { sub := Option(u32)::some(m1); } break; }
+                    continue (si + 1);
+                  };
+                  sub
+                },
+                _ => Option(u32)::none(),
+              },
+              None => Option(u32)::none(),
+            },
+            _ => Option(u32)::none(),
+          },
           _ => Option(u32)::none(),
         };
         let Some(midx) = midx_opt else { fail(FeErrKind::UnknownType, sp)!; };
@@ -443,7 +480,18 @@ pub {
     };
   };
 
-  let build_struct_ty = func(name: Slice(u8), se: StructExpr) @{ fe } !{ OomErr, FeFail } -> TypeId {
+  let reserve_struct_ty = func(name: Slice(u8)) @{ fe } !{ OomErr } -> TypeId {
+    let sidx: u32 = fe.structs.len() as u32;
+    fe.structs.push(StructInfo {
+      name: name, fields: no_rng(), size: 0, align: 1,
+      is_tuple: false, is_slice: false, is_mut_slice: false, no_reloc: false,
+      drop_fn: Option(FnId)::none(), def_mod: fe.cur_mod,
+    })!;
+    return intern_ty(TyKind::Struct(sidx))!;
+  };
+
+  let fill_struct_ty = func(tid: TypeId, name: Slice(u8), se: StructExpr) @{ fe } !{ OomErr, FeFail } {
+    let Struct(sidx) = ty_at(tid) else { return; };
     let mut fts: Vec(FieldInfo) = Vec(FieldInfo)::with_alloc(fe.alloc);
     let mut off: u32 = 0;
     let mut max_a: u32 = 1;
@@ -466,17 +514,32 @@ pub {
       fe.fields.push(fts.get(i))!;
       continue (i + 1);
     };
-    let sidx: u32 = fe.structs.len() as u32;
-    fe.structs.push(StructInfo {
+    fe.structs.set(sidx as u64, StructInfo {
       name: name, fields: Range { start: fstart, len: fts.len() as u32 },
       size: align_up(off, max_a), align: max_a,
       is_tuple: false, is_slice: false, is_mut_slice: false, no_reloc: se.no_reloc,
       drop_fn: Option(FnId)::none(), def_mod: fe.cur_mod,
-    })!;
-    return intern_ty(TyKind::Struct(sidx))!;
+    });
   };
 
-  let build_enum_ty = func(name: Slice(u8), ee: EnumExpr) @{ fe } !{ OomErr, FeFail } -> TypeId {
+  let build_struct_ty = func(name: Slice(u8), se: StructExpr) @{ fe } !{ OomErr, FeFail } -> TypeId {
+    let tid: TypeId = reserve_struct_ty(name)!;
+    fill_struct_ty(tid, name, se)!;
+    return tid;
+  };
+
+  let reserve_enum_ty = func(name: Slice(u8)) @{ fe } !{ OomErr } -> TypeId {
+    let eidx: u32 = fe.enums.len() as u32;
+    fe.enums.push(EnumInfo {
+      name: name, tag_ty: fe.t_u32, variants: no_rng(),
+      size: 4, align: 4, payload_off: 0, no_reloc: false,
+      is_niche: false, niche_none_idx: 0 as u8, def_mod: fe.cur_mod,
+    })!;
+    return intern_ty(TyKind::Enum(eidx))!;
+  };
+
+  let fill_enum_ty = func(tid: TypeId, name: Slice(u8), ee: EnumExpr) @{ fe } !{ OomErr, FeFail } {
+    let Enum(eidx) = ty_at(tid) else { return; };
     let tag_t: TypeId = match ee.tag_ty { Some(te) => resolve_type(te)!, None => fe.t_u32 };
     let mut vs: Vec(VariantInfo) = Vec(VariantInfo)::with_alloc(fe.alloc);
     let mut max_ps: u32 = 0;
@@ -525,14 +588,18 @@ pub {
     let al: u32 = if is_niche { 8 } else if max_pa > ta { max_pa } else { ta };
     let poff: u32 = if is_niche { 0 } else if max_ps > 0 { align_up(ts, max_pa) } else { 0 };
     let sz: u32 = if is_niche { 8 } else if max_ps > 0 { align_up(poff + max_ps, al) } else { ts };
-    let eidx: u32 = fe.enums.len() as u32;
-    fe.enums.push(EnumInfo {
+    fe.enums.set(eidx as u64, EnumInfo {
       name: name, tag_ty: if is_niche { fe.t_u64 } else { tag_t },
       variants: Range { start: vstart, len: vs.len() as u32 },
       size: sz, align: al, payload_off: poff, no_reloc: ee.no_reloc,
       is_niche: is_niche, niche_none_idx: niche_none_idx, def_mod: fe.cur_mod,
-    })!;
-    return intern_ty(TyKind::Enum(eidx))!;
+    });
+  };
+
+  let build_enum_ty = func(name: Slice(u8), ee: EnumExpr) @{ fe } !{ OomErr, FeFail } -> TypeId {
+    let tid: TypeId = reserve_enum_ty(name)!;
+    fill_enum_ty(tid, name, ee)!;
+    return tid;
   };
 
   let parse_u64_lit = func(sp: Span) @{ fe } -> u64 {
