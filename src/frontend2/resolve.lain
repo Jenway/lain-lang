@@ -1,0 +1,288 @@
+// Frontend2 L3c: Builtins, module population, symbol resolution & LAINIR Proc declaration.
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{
+  Ast, Decl, DeclId, Expr, ExprId, IdRange, LetDecl, ExternDecl, FuncExpr, Param,
+};
+use import("kernel::ir::model")::{ Ty };
+use import("kernel::ir::builder")::{ ProcId, DataId, IrBuilder };
+use import("frontend2::state")::{
+  TypeId, FnId, Range, FeErrKind, FeFail, TyKind, FnParamInfo, FnInfo,
+  GlobalInfo, ModInfo, SymKind, SymEntry, Scope, fe, fail, span_str, no_rng,
+};
+use import("frontend2::types")::{
+  seed_prim_types, resolve_type, build_struct_ty, build_enum_ty,
+  ty_size, ty_align, is_agg, ir_ty, parse_u64_lit, intern_ty,
+};
+
+pub {
+  let BI_REF_OF: u32 = 1;
+  let BI_MUT_OF: u32 = 2;
+  let BI_DEREF: u32 = 3;
+  let BI_NULL_REF: u32 = 4;
+  let BI_IS_NULL: u32 = 5;
+  let BI_PTR_CAST: u32 = 6;
+  let BI_PTR_ADD: u32 = 7;
+  let BI_PTR_SUB: u32 = 8;
+  let BI_MAKE_SLICE: u32 = 9;
+  let BI_SIZE_OF: u32 = 10;
+  let BI_ALIGN_OF: u32 = 11;
+  let BI_ENUM_NAME: u32 = 12;
+  let BI_INIT_ZERO: u32 = 13;
+  let BI_READ_UNINIT: u32 = 14;
+  let BI_WRITE_UNINIT: u32 = 15;
+  let BI_TRAP: u32 = 16;
+  let BI_ASSUME: u32 = 17;
+  let BI_CTZ: u32 = 18;
+  let BI_BITCAST: u32 = 19;
+
+  let seed_builtins = func() @{ fe } !{ OomErr } {
+    seed_prim_types()!;
+    let sc: Mut(Scope::Self) = mut_of(fe.scope);
+    Scope::define(sc, "void", SymKind::Type(fe.t_void), true)!;
+    Scope::define(sc, "bool", SymKind::Type(fe.t_bool), true)!;
+    Scope::define(sc, "Never", SymKind::Type(fe.t_never), true)!;
+    Scope::define(sc, "Type", SymKind::Type(fe.t_meta), true)!;
+    Scope::define(sc, "RawPtr", SymKind::Type(fe.t_raw), true)!;
+    Scope::define(sc, "i8", SymKind::Type(fe.t_i8), true)!;
+    Scope::define(sc, "i16", SymKind::Type(fe.t_i16), true)!;
+    Scope::define(sc, "i32", SymKind::Type(fe.t_i32), true)!;
+    Scope::define(sc, "i64", SymKind::Type(fe.t_i64), true)!;
+    Scope::define(sc, "u8", SymKind::Type(fe.t_u8), true)!;
+    Scope::define(sc, "u16", SymKind::Type(fe.t_u16), true)!;
+    Scope::define(sc, "u32", SymKind::Type(fe.t_u32), true)!;
+    Scope::define(sc, "u64", SymKind::Type(fe.t_u64), true)!;
+    Scope::define(sc, "f32", SymKind::Type(fe.t_f32), true)!;
+    Scope::define(sc, "f64", SymKind::Type(fe.t_f64), true)!;
+
+    Scope::define(sc, "ref_of", SymKind::Builtin(BI_REF_OF), true)!;
+    Scope::define(sc, "mut_of", SymKind::Builtin(BI_MUT_OF), true)!;
+    Scope::define(sc, "deref", SymKind::Builtin(BI_DEREF), true)!;
+    Scope::define(sc, "null_ref", SymKind::Builtin(BI_NULL_REF), true)!;
+    Scope::define(sc, "is_null", SymKind::Builtin(BI_IS_NULL), true)!;
+    Scope::define(sc, "ptr_cast", SymKind::Builtin(BI_PTR_CAST), true)!;
+    Scope::define(sc, "ptr_add", SymKind::Builtin(BI_PTR_ADD), true)!;
+    Scope::define(sc, "ptr_sub", SymKind::Builtin(BI_PTR_SUB), true)!;
+    Scope::define(sc, "make_slice", SymKind::Builtin(BI_MAKE_SLICE), true)!;
+    Scope::define(sc, "size_of", SymKind::Builtin(BI_SIZE_OF), true)!;
+    Scope::define(sc, "align_of", SymKind::Builtin(BI_ALIGN_OF), true)!;
+    Scope::define(sc, "enum_name", SymKind::Builtin(BI_ENUM_NAME), true)!;
+    Scope::define(sc, "init_zero", SymKind::Builtin(BI_INIT_ZERO), true)!;
+    Scope::define(sc, "read_uninit", SymKind::Builtin(BI_READ_UNINIT), true)!;
+    Scope::define(sc, "write_uninit", SymKind::Builtin(BI_WRITE_UNINIT), true)!;
+    Scope::define(sc, "trap", SymKind::Builtin(BI_TRAP), true)!;
+    Scope::define(sc, "assume", SymKind::Builtin(BI_ASSUME), true)!;
+    Scope::define(sc, "ctz", SymKind::Builtin(BI_CTZ), true)!;
+    Scope::define(sc, "bitcast", SymKind::Builtin(BI_BITCAST), true)!;
+  };
+
+  let mod_lookup = func(midx: u32, name: Slice(u8)) @{ fe } -> Option(SymEntry) {
+    let m: ModInfo = fe.mods.get(midx as u64);
+    loop (i: u32 = 0) {
+      if i >= m.syms_len { break; }
+      let e: SymEntry = fe.mod_syms.get((m.syms_start + i) as u64);
+      if eq(e.name, name) { return Option(SymEntry)::some(e); }
+      continue (i + 1);
+    };
+    return Option(SymEntry)::none();
+  };
+
+  let resolve_path = func(r: IdRange, sp: Span) @{ fe } !{ FeFail } -> Option(SymEntry) {
+    if r.len == 0 { return Option(SymEntry)::none(); }
+    let first: Slice(u8) = span_str(fe.ast.path_segs.get(r.start as u64));
+    let Some(cur0) = Scope::lookup(ref_of(fe.scope), first) else {
+      return Option(SymEntry)::none();
+    };
+    let mut cur: SymEntry = cur0;
+    loop (i: u32 = 1) {
+      if i >= r.len { break; }
+      let seg: Slice(u8) = span_str(fe.ast.path_segs.get((r.start + i) as u64));
+      let Mod(midx) = cur.kind else { return Option(SymEntry)::none(); };
+      let Some(nxt) = mod_lookup(midx, seg) else { return Option(SymEntry)::none(); };
+      cur := nxt;
+      continue (i + 1);
+    };
+    return Option(SymEntry)::some(cur);
+  };
+
+  let declare_proc_for_fn = func(fid: FnId) @{ fe } !{ OomErr } {
+    let fi: FnInfo = fe.fns.get(fid.idx as u64);
+    let mut ptys: Vec(Ty) = Vec(Ty)::new();
+    let agg_ret: bool = is_agg(fi.ret);
+    if agg_ret { ptys.push(Ty::Addr)!; }
+    loop (i: u32 = 0) {
+      if i >= fi.params.len { break; }
+      let p: FnParamInfo = fe.fn_params.get((fi.params.start + i) as u64);
+      let it: Ty = ir_ty(p.ty);
+      if it != Ty::Void { ptys.push(it)!; }
+      continue (i + 1);
+    };
+    let rty: Ty = if agg_ret { Ty::Void } else { ir_ty(fi.ret) };
+    let pid: ProcId = IrBuilder::declare_extern(mut_of(fe.ib), fi.name, fi.link_name, reloc(ptys), rty)!;
+    let mut fmut: Mut(FnInfo) = fe.fns.get_mut(fid.idx as u64);
+    fmut.proc_id := pid;
+    fmut.sret_bytes := if agg_ret { ty_size(fi.ret) as u64 } else { 0 };
+    if !fi.is_extern {
+      let mut pr = fe.ib.ir.procs.get_mut(pid.id);
+      pr.is_extern := false;
+    }
+  };
+
+  let populate_root = func() @{ fe } !{ OomErr, FeFail } {
+    let root_m: u32 = fe.mods.len() as u32;
+    fe.mods.push(ModInfo { name: "", parent: (0 as i32) - (1 as i32), decls: fe.ast.top_decls, syms_start: 0, syms_len: 0 })!;
+    fe.cur_mod := root_m;
+    collect_decls_pass1(fe.ast.top_decls, false)!;
+    collect_decls_pass2(fe.ast.top_decls, false)!;
+  };
+};
+
+let collect_decls_pass1 = func(decls: IdRange, pub_ctx: bool) @{ fe } !{ OomErr, FeFail } {
+  loop (i: u32 = 0) {
+    if i >= decls.len { break; }
+    let did: DeclId = fe.ast.decl_lists.get((decls.start + i) as u64);
+    match Ast::decl_at(fe.ast, did) {
+      PubBlock(inner) => collect_decls_pass1(inner, true)!,
+      Let(ld) => {
+        let nm: Slice(u8) = span_str(ld.name);
+        let is_p: bool = ld.is_pub or pub_ctx;
+        match Ast::expr_at(fe.ast, ld.init) {
+          Struct(se) => {
+            let tid: TypeId = build_struct_ty(nm, se)!;
+            Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), is_p)!;
+          },
+          Enum(ee) => {
+            let tid: TypeId = build_enum_ty(nm, ee)!;
+            Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), is_p)!;
+          },
+          ModuleLit(mdecls) => {
+            let midx: u32 = fe.mods.len() as u32;
+            fe.mods.push(ModInfo { name: nm, parent: fe.cur_mod as i32, decls: mdecls, syms_start: 0, syms_len: 0 })!;
+            Scope::define(mut_of(fe.scope), nm, SymKind::Mod(midx), is_p)!;
+          },
+          _ => {},
+        }
+      },
+      _ => {},
+    }
+    continue (i + 1);
+  };
+};
+
+let collect_decls_pass2 = func(decls: IdRange, pub_ctx: bool) @{ fe } !{ OomErr, FeFail } {
+  loop (i: u32 = 0) {
+    if i >= decls.len { break; }
+    let did: DeclId = fe.ast.decl_lists.get((decls.start + i) as u64);
+    match Ast::decl_at(fe.ast, did) {
+      PubBlock(inner) => collect_decls_pass2(inner, true)!,
+      Let(ld) => register_let_decl(did, ld, ld.is_pub or pub_ctx)!,
+      Extern(ed) => register_extern_decl(did, ed, ed.is_pub or pub_ctx)!,
+      _ => {},
+    }
+    continue (i + 1);
+  };
+};
+
+let register_let_decl = func(did: DeclId, ld: LetDecl, is_pub: bool) @{ fe } !{ OomErr, FeFail } {
+  let nm: Slice(u8) = span_str(ld.name);
+  match Ast::expr_at(fe.ast, ld.init) {
+    Func(fne) => {
+      let pstart: u32 = fe.fn_params.len() as u32;
+      loop (pi: u32 = 0) {
+        if pi >= fne.params.len { break; }
+        let p: Param = fe.ast.params.get((fne.params.start + pi) as u64);
+        let pt: TypeId = resolve_type(p.ty)!;
+        fe.fn_params.push(FnParamInfo { name: span_str(p.name), ty: pt, noalias: p.noalias })!;
+        continue (pi + 1);
+      };
+      let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
+      let fid: FnId = FnId { idx: fe.fns.len() as u32 };
+      fe.fns.push(FnInfo {
+        name: nm, link_name: nm,
+        params: Range { start: pstart, len: fne.params.len }, ret: rt,
+        is_extern: false, is_export: ld.is_export, is_generic: false, compiled: false,
+        decl_id: did, body_expr: fne.body, mod_idx: fe.cur_mod,
+        proc_id: ProcId { id: 0 }, sret_bytes: 0,
+      })!;
+      declare_proc_for_fn(fid)!;
+      Scope::define(mut_of(fe.scope), nm, SymKind::Fn(fid), is_pub)!;
+    },
+    Struct(_) | Enum(_) => {},
+    ModuleLit(mdecls) => {
+      if let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) {
+        if let Mod(midx) = sym.kind {
+          let prev_mod: u32 = fe.cur_mod;
+          fe.cur_mod := midx;
+          Scope::push_scope(mut_of(fe.scope))!;
+          let s0: u64 = fe.scope.entries.len();
+          collect_decls_pass1(mdecls, false)!;
+          collect_decls_pass2(mdecls, false)!;
+          let mstart: u32 = fe.mod_syms.len() as u32;
+          loop (si: u64 = s0) {
+            if si >= fe.scope.entries.len() { break; }
+            fe.mod_syms.push(fe.scope.entries.get(si))!;
+            continue (si + 1);
+          };
+          let mut mm: Mut(ModInfo) = fe.mods.get_mut(midx as u64);
+          mm.syms_start := mstart;
+          mm.syms_len := (fe.mod_syms.len() as u32) - mstart;
+          Scope::pop_scope(mut_of(fe.scope));
+          fe.cur_mod := prev_mod;
+        }
+      }
+    },
+    _ => {
+      // Constant or type alias
+      let mut is_ty_alias: bool = false;
+      if ld.ty.is_none() {
+        if let Ident(isp) = Ast::expr_at(fe.ast, ld.init) {
+          if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+            if let Type(tid) = sym.kind {
+              Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), is_pub)!;
+              is_ty_alias := true;
+            }
+          }
+        }
+      }
+      if !is_ty_alias {
+        let ty: TypeId = match ld.ty { Some(te) => resolve_type(te)!, None => fe.t_u64 };
+        let has_v: bool = match Ast::expr_at(fe.ast, ld.init) { Lit(Int) => true, _ => false };
+        let cv: u64 = if has_v { parse_u64_lit(Ast::expr_span(fe.ast, ld.init)) } else { 0 };
+        let gidx: u32 = fe.globals.len() as u32;
+        fe.globals.push(GlobalInfo {
+          name: nm, ty: ty, data_id: DataId { id: 0 }, size: ty_size(ty),
+          has_val: has_v, const_val: cv, decl_id: did, mod_idx: fe.cur_mod,
+        })!;
+        Scope::define(mut_of(fe.scope), nm, SymKind::Const(gidx), is_pub)!;
+      }
+    },
+  }
+};
+
+let register_extern_decl = func(did: DeclId, ed: ExternDecl, is_pub: bool) @{ fe } !{ OomErr, FeFail } {
+  let nm: Slice(u8) = span_str(ed.name);
+  let lnk: Slice(u8) = span_str(ed.link);
+  let pstart: u32 = fe.fn_params.len() as u32;
+  loop (pi: u32 = 0) {
+    if pi >= ed.params.len { break; }
+    let p: Param = fe.ast.params.get((ed.params.start + pi) as u64);
+    let pt: TypeId = resolve_type(p.ty)!;
+    fe.fn_params.push(FnParamInfo { name: span_str(p.name), ty: pt, noalias: p.noalias })!;
+    continue (pi + 1);
+  };
+  let rt: TypeId = match ed.ret { Some(re) => resolve_type(re)!, None => fe.t_void };
+  let fid: FnId = FnId { idx: fe.fns.len() as u32 };
+  fe.fns.push(FnInfo {
+    name: nm, link_name: lnk,
+    params: Range { start: pstart, len: ed.params.len }, ret: rt,
+    is_extern: true, is_export: false, is_generic: false, compiled: true,
+    decl_id: did, body_expr: ExprId { idx: 0 }, mod_idx: fe.cur_mod,
+    proc_id: ProcId { id: 0 }, sret_bytes: 0,
+  })!;
+  declare_proc_for_fn(fid)!;
+  Scope::define(mut_of(fe.scope), nm, SymKind::Fn(fid), is_pub)!;
+};

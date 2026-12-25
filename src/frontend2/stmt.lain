@@ -1,0 +1,324 @@
+// Frontend2 L4c: Statements, blocks, function body lowering & compile_to_ir entry.
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ RawAllocSig, OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{
+  Ast, Expr, ExprId, Stmt, StmtId, BlockExpr, LetStmt, TupleLetStmt,
+  AssignStmt, ParAssignStmt, BreakStmt, ContinueStmt, IdRange,
+};
+use import("kernel::target")::{ Os };
+use import("kernel::ir::model")::{ Ty, IrModule, Proc, IrMeta };
+use import("kernel::ir::builder")::{ ValId, ProcBuilder };
+use import("frontend2::state")::{
+  TypeId, FnId, LocalId, FeErrKind, FeFail, Val, TyKind, StructInfo,
+  FieldInfo, FnInfo, FnParamInfo, LocalInfo, LoopFrame, SymKind, Scope,
+  FeCtx, fe, new_fe_ctx, fail, span_str, val_of, val_void, val_div,
+  none_vid, no_ty, some_ty,
+};
+use import("frontend2::types")::{
+  ty_at, ty_size, is_agg, ir_ty, assign_compat, load_val, store_val,
+  alloc_local_slot, resolve_type,
+};
+use import("frontend2::resolve")::{ seed_builtins, populate_root };
+use import("frontend2::expr")::{ check_expr };
+use import("frontend2::call")::{ check_call };
+
+let check_assign_target = func(target: ExprId, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
+  match Ast::expr_at(fe.ast, target) {
+    Ident(isp) => {
+      let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) else { fail(FeErrKind::UnknownIdent, isp)!; };
+      let Local(lid) = sym.kind else { fail(FeErrKind::ImmutableAssign, isp)!; };
+      let li: LocalInfo = fe.locals.get(lid.idx as u64);
+      if !li.is_mut { fail(FeErrKind::ImmutableAssign, isp)!; }
+    },
+    Field(fx) => {
+      let bv: Val = check_expr(fx.base, no_ty())!;
+      if let Ref(_) = ty_at(bv.ty) { fail(FeErrKind::ImmutableAssign, sp)!; }
+    },
+    Index(ix) => {
+      let bv: Val = check_expr(ix.base, no_ty())!;
+      if let Ref(_) = ty_at(bv.ty) { fail(FeErrKind::ImmutableAssign, sp)!; }
+      if let Struct(sidx) = ty_at(bv.ty) {
+        if fe.structs.get(sidx as u64).is_slice { fail(FeErrKind::ImmutableAssign, sp)!; }
+      }
+    },
+    _ => {},
+  }
+  let tv: Val = check_expr(target, no_ty())!;
+  if !tv.is_place { fail(FeErrKind::ImmutableAssign, sp)!; }
+  return tv;
+};
+
+let find_loop_frame = func(lbl: Option(Span), sp: Span) @{ fe } !{ FeFail } -> u64 {
+  if fe.loops.len() == 0 { fail(FeErrKind::Unsupported, sp)!; }
+  let Some(lsp) = lbl else { return fe.loops.len() - 1; };
+  let want_l: Slice(u8) = span_str(lsp);
+  let mut i: u64 = fe.loops.len();
+  loop {
+    if i == 0 { break; }
+    i := i - 1;
+    if eq(fe.loops.get(i).label, want_l) { return i; }
+  };
+  fail(FeErrKind::UnknownIdent, lsp)!;
+};
+
+let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
+  let sp: Span = Ast::stmt_span(fe.ast, sid);
+  return match Ast::stmt_at(fe.ast, sid) {
+    Let(ls) => {
+      let want: Option(TypeId) = match ls.ty { Some(te) => some_ty(resolve_type(te)!), None => no_ty() };
+      let iv: Val = check_expr(ls.init, want)!;
+      if iv.diverged { return true; }
+      let ty: TypeId = match want {
+        Some(wt) => { if !assign_compat(wt, iv.ty) { fail(FeErrKind::TypeMismatch, sp)!; } wt },
+        None => iv.ty,
+      };
+      let slot: ValId = alloc_local_slot(ty)!;
+      store_val(slot, iv)!;
+      let nm: Slice(u8) = span_str(ls.name);
+      let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
+      fe.locals.push(LocalInfo {
+        name: nm, ty: ty, slot: slot, is_mut: ls.is_mut, is_param: false, depth: fe.scope.depth, slot_state: 0,
+      })!;
+      Scope::define(mut_of(fe.scope), nm, SymKind::Local(lid), false)!;
+      false
+    },
+    TupleLet(tl) => {
+      let iv: Val = check_expr(tl.init, no_ty())!;
+      if iv.diverged { return true; }
+      let Struct(sidx) = ty_at(iv.ty) else { fail(FeErrKind::TypeMismatch, sp)!; };
+      let si: StructInfo = fe.structs.get(sidx as u64);
+      if tl.names.len != si.fields.len { fail(FeErrKind::ArityMismatch, sp)!; }
+      let base: ValId = if iv.is_place { iv.addr } else { iv.id };
+      loop (i: u32 = 0) {
+        if i >= tl.names.len { break; }
+        let fi: FieldInfo = fe.fields.get((si.fields.start + i) as u64);
+        let fptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), base, fi.offset as u64)!;
+        let slot: ValId = alloc_local_slot(fi.ty)!;
+        store_val(slot, Val { id: none_vid(), ty: fi.ty, addr: fptr, is_place: true, diverged: false })!;
+        let nm: Slice(u8) = span_str(fe.ast.path_segs.get((tl.names.start + i) as u64));
+        let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
+        fe.locals.push(LocalInfo {
+          name: nm, ty: fi.ty, slot: slot, is_mut: false, is_param: false, depth: fe.scope.depth, slot_state: 0,
+        })!;
+        Scope::define(mut_of(fe.scope), nm, SymKind::Local(lid), false)!;
+        continue (i + 1);
+      };
+      false
+    },
+    Assign(asgn) => {
+      let tv: Val = check_assign_target(asgn.target, sp)!;
+      let vv: Val = check_expr(asgn.val, some_ty(tv.ty))!;
+      if vv.diverged { return true; }
+      if !assign_compat(tv.ty, vv.ty) { fail(FeErrKind::TypeMismatch, sp)!; }
+      store_val(tv.addr, vv)!;
+      false
+    },
+    ParAssign(pa) => {
+      if pa.targets.len != pa.vals.len { fail(FeErrKind::ArityMismatch, sp)!; }
+      let mut tvs: Vec(Val) = Vec(Val)::with_alloc(fe.alloc);
+      let mut vvs: Vec(Val) = Vec(Val)::with_alloc(fe.alloc);
+      loop (i: u32 = 0) {
+        if i >= pa.targets.len { break; }
+        let tv: Val = check_assign_target(fe.ast.expr_lists.get((pa.targets.start + i) as u64), sp)!;
+        let vv: Val = check_expr(fe.ast.expr_lists.get((pa.vals.start + i) as u64), some_ty(tv.ty))!;
+        let tmp: ValId = alloc_local_slot(tv.ty)!;
+        store_val(tmp, vv)!;
+        tvs.push(tv)!;
+        vvs.push(Val { id: none_vid(), ty: tv.ty, addr: tmp, is_place: true, diverged: false })!;
+        continue (i + 1);
+      };
+      loop (i: u64 = 0) {
+        if i >= tvs.len() { break; }
+        store_val(tvs.get(i).addr, vvs.get(i))!;
+        continue (i + 1);
+      };
+      false
+    },
+    Expr(e) => {
+      let v: Val = check_expr(e, no_ty())!;
+      v.diverged
+    },
+    Return(opt_e) => {
+      match opt_e {
+        Some(re) => {
+          let rv: Val = check_expr(re, some_ty(fe.cur_ret))!;
+          if !rv.diverged {
+            if let Some(sret) = fe.cur_sret {
+              store_val(sret, rv)!;
+              ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
+            } else {
+              ProcBuilder::emit_ret(mut_of(fe.pb), load_val(rv)!)!;
+            }
+          }
+        },
+        None => { ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!; },
+      }
+      true
+    },
+    Break(bs) => {
+      let fidx: u64 = find_loop_frame(bs.label, sp)!;
+      let lf: LoopFrame = fe.loops.get(fidx);
+      match bs.val {
+        Some(ve) => {
+          let vv: Val = check_expr(ve, some_ty(lf.res_ty))!;
+          if !vv.diverged {
+            if is_agg(lf.res_ty) {
+              store_val(lf.res_slot, vv)!;
+              ProcBuilder::emit_break(mut_of(fe.pb), lf.tok, none_vid())!;
+            } else {
+              ProcBuilder::emit_break(mut_of(fe.pb), lf.tok, load_val(vv)!)!;
+            }
+          }
+        },
+        None => { ProcBuilder::emit_break(mut_of(fe.pb), lf.tok, none_vid())!; },
+      }
+      true
+    },
+    Continue(cs) => {
+      let fidx: u64 = find_loop_frame(cs.label, sp)!;
+      let lf: LoopFrame = fe.loops.get(fidx);
+      if cs.args.len != lf.param_len { fail(FeErrKind::ArityMismatch, sp)!; }
+      let mut tmps: Vec(Val) = Vec(Val)::with_alloc(fe.alloc);
+      loop (i: u32 = 0) {
+        if i >= cs.args.len { break; }
+        let li: LocalInfo = fe.locals.get((lf.param_start + i) as u64);
+        let av: Val = check_expr(fe.ast.expr_lists.get((cs.args.start + i) as u64), some_ty(li.ty))!;
+        let tmp: ValId = alloc_local_slot(li.ty)!;
+        store_val(tmp, av)!;
+        tmps.push(Val { id: none_vid(), ty: li.ty, addr: tmp, is_place: true, diverged: false })!;
+        continue (i + 1);
+      };
+      loop (i: u32 = 0) {
+        if i >= cs.args.len { break; }
+        let li: LocalInfo = fe.locals.get((lf.param_start + i) as u64);
+        store_val(li.slot, tmps.get(i as u64))!;
+        continue (i + 1);
+      };
+      ProcBuilder::emit_continue(mut_of(fe.pb), lf.tok)!;
+      true
+    },
+    _ => false,
+  };
+};
+
+let check_block = func(eid: ExprId, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
+  let Block(blk) = Ast::expr_at(fe.ast, eid) else { return val_void(); };
+  Scope::push_scope(mut_of(fe.scope))!;
+  let mut diverged: bool = false;
+  loop (i: u32 = 0) {
+    if i >= blk.stmts.len { break; }
+    let did_div: bool = check_stmt(fe.ast.stmt_lists.get((blk.stmts.start + i) as u64))!;
+    if did_div { diverged := true; break; }
+    continue (i + 1);
+  };
+  let res: Val = if diverged {
+    val_div()
+  } else {
+    match blk.tail { Some(te) => check_expr(te, want)!, None => val_void() }
+  };
+  Scope::pop_scope(mut_of(fe.scope));
+  return res;
+};
+
+let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
+  let fi: FnInfo = fe.fns.get(fid.idx as u64);
+  if fi.is_extern or fi.compiled { return; }
+  let agg_ret: bool = is_agg(fi.ret);
+  let mut ptys: Vec(Ty) = Vec(Ty)::new();
+  if agg_ret { ptys.push(Ty::Addr)!; }
+  loop (i: u32 = 0) {
+    if i >= fi.params.len { break; }
+    let p: FnParamInfo = fe.fn_params.get((fi.params.start + i) as u64);
+    let it: Ty = ir_ty(p.ty);
+    if it != Ty::Void { ptys.push(it)!; }
+    continue (i + 1);
+  };
+  let rty: Ty = if agg_ret { Ty::Void } else { ir_ty(fi.ret) };
+  fe.pb := ProcBuilder::new(fi.name, reloc(ptys), rty);
+  fe.pb.proc.link_name := fi.link_name;
+  if fi.is_export { ProcBuilder::add_meta(mut_of(fe.pb), IrMeta::Export(fi.link_name))!; }
+  fe.in_proc := true;
+  fe.locals.truncate(0);
+  fe.loops.truncate(0);
+  fe.cur_ret := fi.ret;
+  fe.cur_sret := if agg_ret { Option(ValId)::some(ProcBuilder::param(ref_of(fe.pb), 0)) } else { Option(ValId)::none() };
+  fe.cur_sret_bytes := fi.sret_bytes;
+
+  Scope::push_scope(mut_of(fe.scope))!;
+  let mut pidx: u64 = if agg_ret { 1 } else { 0 };
+  loop (i: u32 = 0) {
+    if i >= fi.params.len { break; }
+    let p: FnParamInfo = fe.fn_params.get((fi.params.start + i) as u64);
+    let it: Ty = ir_ty(p.ty);
+    let slot: ValId = alloc_local_slot(p.ty)!;
+    if it != Ty::Void {
+      let pv: ValId = ProcBuilder::param(ref_of(fe.pb), pidx);
+      pidx := pidx + 1;
+      if is_agg(p.ty) {
+        let sz: u64 = ty_size(p.ty) as u64;
+        if sz > 0 { ProcBuilder::memcpy(mut_of(fe.pb), slot, pv, sz)!; }
+      } else {
+        ProcBuilder::store(mut_of(fe.pb), it, pv, slot, ty_size(p.ty) as u64)!;
+      }
+    }
+    let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
+    fe.locals.push(LocalInfo {
+      name: p.name, ty: p.ty, slot: slot, is_mut: false, is_param: true, depth: fe.scope.depth, slot_state: 0,
+    })!;
+    Scope::define(mut_of(fe.scope), p.name, SymKind::Local(lid), false)!;
+    continue (i + 1);
+  };
+
+  let bv: Val = check_expr(fi.body_expr, some_ty(fi.ret))!;
+  if !bv.diverged {
+    if let Some(sret) = fe.cur_sret {
+      store_val(sret, bv)!;
+      ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
+    } else if rty == Ty::Void {
+      ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
+    } else {
+      ProcBuilder::emit_ret(mut_of(fe.pb), load_val(bv)!)!;
+    }
+  }
+  Scope::pop_scope(mut_of(fe.scope));
+  fe.in_proc := false;
+
+  let finished: Proc = Proc {
+    name: fe.pb.proc.name, link_name: fe.pb.proc.link_name,
+    is_extern: fe.pb.proc.is_extern, is_pure: fe.pb.proc.is_pure,
+    ret_ty: fe.pb.proc.ret_ty, params: fe.pb.proc.params.take(),
+    insts: fe.pb.proc.insts.take(), call_args: fe.pb.proc.call_args.take(),
+    axioms: fe.pb.proc.axioms.take(), meta: fe.pb.proc.meta.take(),
+    val_count: fe.pb.proc.val_count,
+  };
+  fe.ib.ir.procs.set(fi.proc_id.id, reloc(finished));
+  let mut fmut: Mut(FnInfo) = fe.fns.get_mut(fid.idx as u64);
+  fmut.compiled := true;
+};
+
+pub {
+  let compile_to_ir = func(ast: Ref(Ast::Self), text: Slice(u8), target_os: Os, alloc: dyn RawAllocSig)
+    !{ OomErr, FeFail } -> IrModule
+  {
+    let mut st: FeCtx = new_fe_ctx(ast, text, target_os, alloc, check_expr, check_call, check_stmt, check_block);
+    @{ fe: mut_of(st) } {
+      seed_builtins()!;
+      populate_root()!;
+      let n: u64 = fe.fns.len();
+      loop (i: u64 = 0) {
+        if i >= n { break; }
+        compile_fn_body(FnId { idx: i as u32 })!;
+        continue (i + 1);
+      };
+    };
+    return IrModule::Self {
+      datas: st.ib.ir.datas.take(),
+      procs: st.ib.ir.procs.take(),
+      link_libs: st.ib.ir.link_libs.take(),
+    };
+  };
+};
