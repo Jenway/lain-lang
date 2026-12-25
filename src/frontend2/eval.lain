@@ -8,10 +8,10 @@ use import("frontend2::ast")::{
   Ast, Expr, ExprId, UnOp, BinOp, LitKind, CallExpr,
 };
 use import("frontend2::state")::{
-  TypeId, FeErrKind, FeFail, CtVal, CtVarEntry, SymKind, Scope, fe, fail, span_str,
+  TypeId, FeErrKind, FeFail, CtVal, CtVarEntry, SymKind, SymEntry, Scope, fe, fail, span_str,
 };
 use import("frontend2::types")::{
-  ty_at, ty_size, ty_align, is_int_ty, is_float_ty, resolve_type, parse_u64_lit,
+  ty_at, ty_size, ty_align, is_int_ty, is_signed_ty, is_float_ty, strip_refs, resolve_type, parse_u64_lit,
 };
 
 pub {
@@ -57,6 +57,37 @@ pub {
           Sig(sidx) => CtVal::Sig(sidx),
           Eff(eidx) => CtVal::Eff(eidx),
           _ => fail(FeErrKind::Unsupported, isp)!,
+        }
+      },
+      Path(r) => {
+        if r.len == 0 { fail(FeErrKind::UnknownIdent, sp)!; }
+        let first: Slice(u8) = span_str(fe.ast.path_segs.get(r.start as u64));
+        if (r.len == 1) and eq(first, "()") { return CtVal::Type(fe.t_void); }
+        let Some(c0) = Scope::lookup(ref_of(fe.scope), first) else { fail(FeErrKind::UnknownIdent, sp)!; };
+        let mut cur = c0;
+        loop (i: u32 = 1) {
+          if i >= r.len { break; }
+          let seg: Slice(u8) = span_str(fe.ast.path_segs.get((r.start + i) as u64));
+          let Mod(midx) = cur.kind else { fail(FeErrKind::UnknownIdent, sp)!; };
+          let m = fe.mods.get(midx as u64);
+          let mut found = Option(SymEntry)::none();
+          loop (si: u32 = 0) {
+            if si >= m.syms_len { break; }
+            let e = fe.mod_syms.get((m.syms_start + si) as u64);
+            if eq(e.name, seg) { found := Option(SymEntry)::some(e); break; }
+            continue (si + 1);
+          };
+          let Some(nxt) = found else { fail(FeErrKind::UnknownIdent, sp)!; };
+          cur := nxt;
+          continue (i + 1);
+        };
+        match cur.kind {
+          Const(gidx) => CtVal::Int(fe.globals.get(gidx as u64).const_val),
+          Type(tid) => CtVal::Type(tid),
+          Mod(midx) => CtVal::Mod(midx),
+          Sig(sidx) => CtVal::Sig(sidx),
+          Eff(eidx) => CtVal::Eff(eidx),
+          _ => fail(FeErrKind::Unsupported, sp)!,
         }
       },
       Unary(u) => {
@@ -107,8 +138,14 @@ pub {
 let eval_ct_call = func(eid: ExprId, cl: CallExpr, sp: Span) @{ fe } !{ OomErr, FeFail } -> CtVal {
   let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) {
     Ident(isp) => span_str(isp),
+    Field(fx) => span_str(fx.field),
+    Path(r) => if r.len > 0 { span_str(fe.ast.path_segs.get((r.start + r.len - 1) as u64)) } else { "" },
     _ => "",
   };
+  if eq(cname, "vec_lanes") and (cl.args.len == 1) {
+    let sz: u32 = ty_size(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!);
+    return CtVal::Int(if sz == 0 { 1 } else { 16 / (sz as u64) });
+  }
   if eq(cname, "size_of") and (cl.args.len == 1) {
     return CtVal::Int(ty_size(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!) as u64);
   }
@@ -132,10 +169,51 @@ let eval_ct_call = func(eid: ExprId, cl: CallExpr, sp: Span) @{ fe } !{ OomErr, 
   if eq(cname, "type_id") and (cl.args.len == 1) {
     return CtVal::Int(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!.idx as u64);
   }
+  if eq(cname, "type_eq") and (cl.args.len == 2) {
+    let a: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+    let b: TypeId = resolve_type(fe.ast.expr_lists.get((cl.args.start + 1) as u64))!;
+    return CtVal::Bool(a.idx == b.idx);
+  }
+  if eq(cname, "type_bits") and (cl.args.len == 1) {
+    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+    let b: u64 = match ty_at(t) { Int(i) => i.bits as u64, Float(w) => w as u64, Bool => 1, _ => (ty_size(t) as u64) * 8 };
+    return CtVal::Int(b);
+  }
+  if eq(cname, "type_signed") and (cl.args.len == 1) {
+    return CtVal::Bool(is_signed_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!));
+  }
+  if eq(cname, "type_is_bytes") and (cl.args.len == 1) {
+    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+    let ok: bool = (t.idx == fe.t_str.idx) or match ty_at(t) {
+      Struct(si) => { let s = fe.structs.get(si as u64); (s.is_slice or s.is_mut_slice) and (strip_refs(fe.fields.get(s.fields.start as u64).ty).idx == fe.t_u8.idx) },
+      _ => false,
+    };
+    return CtVal::Bool(ok);
+  }
+  if eq(cname, "type_kind") and (cl.args.len == 1) {
+    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+    let k: u64 = match ty_at(t) {
+      Int(_) => 1, Bool => 2, Float(_) => 3,
+      Struct(si) => { let s = fe.structs.get(si as u64); if s.is_slice or s.is_mut_slice { 6 } else { 4 } },
+      Enum(_) => 5,
+      Ref(_) | Mut(_) | Uninit(_) | Opaque(_) | RawPtr => 7,
+      Array(_) => 8,
+      _ => 0,
+    };
+    return CtVal::Int(k);
+  }
   if eq(cname, "is_vm") { return CtVal::Bool(match fe.target_os { LainVm => true, _ => false }); }
   if eq(cname, "is_windows") { return CtVal::Bool(match fe.target_os { Windows => true, _ => false }); }
   if eq(cname, "is_linux") { return CtVal::Bool(match fe.target_os { Linux => true, _ => false }); }
   if eq(cname, "is_macos") { return CtVal::Bool(match fe.target_os { Macos => true, _ => false }); }
   if eq(cname, "is_wasm") or eq(cname, "is_wasm32") { return CtVal::Bool(match fe.target_os { Wasm => true, _ => false }); }
+  if let Ident(isp) = Ast::expr_at(fe.ast, cl.callee) {
+    if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+      if let GenericFn(gidx) = sym.kind {
+        let icb = fe.inst_cb;
+        return icb(gidx, cl.args, sp)!;
+      }
+    }
+  }
   return CtVal::Type(resolve_type(eid)!);
 };

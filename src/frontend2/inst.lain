@@ -9,9 +9,9 @@ use import("frontend2::ast")::{ Ast, DeclId, Expr, ExprId, Stmt, FuncExpr, Param
 use import("kernel::ir::builder")::{ ProcId };
 use import("frontend2::state")::{
   TypeId, FnId, Range, FeErrKind, FeFail, CtVal, ModInfo, FnInfo, FnParamInfo,
-  GenericDef, GenericInst, SymKind, SymEntry, HashIndex, Scope, fe, fail, span_str, no_rng,
+  GenericDef, GenericInst, SymKind, SymEntry, HashIndex, Scope, fe, fail, span_str, no_rng, void_tid,
 };
-use import("frontend2::types")::{ resolve_type };
+use import("frontend2::types")::{ resolve_type, ty_at, strip_refs };
 use import("frontend2::eval")::{ eval_ct, ct_bind };
 use import("frontend2::row")::{ register_effect, resolve_eff_list };
 
@@ -72,6 +72,23 @@ let push_mod_parents = func(midx: u32) @{ fe } !{ OomErr } {
 pub {
   let is_generic_func = func(fne: FuncExpr) @{ fe } -> bool {
     if fne.witnesses.len > 0 { return true; }
+    // Check if any context in @{ ... } carries staged witnesses (e.g. clock -> wait, allocator -> oom)
+    loop (ci: u32 = 0) {
+      if ci >= fne.contexts.len { break; }
+      let cb = fe.ast.ctx_binds.get((fne.contexts.start + ci) as u64);
+      if let Some(csym) = Scope::lookup(ref_of(fe.scope), span_str(cb.name)) {
+        if let Ctx(cidx) = csym.kind {
+          if fe.ctxs.get(cidx as u64).staged_wits.len > 0 { return true; }
+        } else if let CtxRow(cr) = csym.kind {
+          loop (ri: u32 = 0) {
+            if ri >= cr.len { break; }
+            if fe.ctxs.get(fe.fn_ctxs.get((cr.start + ri) as u64) as u64).staged_wits.len > 0 { return true; }
+            continue (ri + 1);
+          };
+        }
+      }
+      continue (ci + 1);
+    };
     if let Some(re) = fne.ret_ty {
       if let Ident(isp) = Ast::expr_at(fe.ast, re) {
         if is_meta_ty_name(span_str(isp)) { return true; }
@@ -98,7 +115,8 @@ pub {
   };
 
   let hash_inst = func(gidx: u32, args: Slice(CtVal)) -> u64 {
-    let mut h: u64 = 14695981039346656037 ^ ((gidx as u64) + 1);
+    let mut h: u64 = (14695981039346656037 ^ ((gidx as u64) + 1)) * 1099511628211;
+    h := (h ^ args.len) * 1099511628211;
     loop (i: u64 = 0) {
       if i >= args.len { break; }
       h := (h ^ ct_key(args[i])) * 1099511628211;
@@ -141,6 +159,26 @@ pub {
       }
       continue (i + 1);
     };
+    // Execute prelude `let` statements before `return module { ... };` (e.g., ThinVec's `let Buf = HeaderBuffer(...)`)
+    if let Block(fblk) = Ast::expr_at(fe.ast, fne.body) {
+      let mut si: u32 = 0;
+      loop {
+        if si >= fblk.stmts.len { break; }
+        let sid = fe.ast.stmt_lists.get((fblk.stmts.start + si) as u64);
+        if let Let(ls) = Ast::stmt_at(fe.ast, sid) {
+          let lv: CtVal = eval_ct(ls.init)!;
+          let lnm: Slice(u8) = span_str(ls.name);
+          match lv {
+            Type(tid) => Scope::define(mut_of(fe.scope), lnm, SymKind::Type(tid), false)!,
+            Mod(midx) => Scope::define(mut_of(fe.scope), lnm, SymKind::Mod(midx), false)!,
+            Sig(sidx) => Scope::define(mut_of(fe.scope), lnm, SymKind::Sig(sidx), false)!,
+            Eff(eidx) => Scope::define(mut_of(fe.scope), lnm, SymKind::Eff(eidx), false)!,
+            _ => ct_bind(lnm, lv)!,
+          }
+        }
+        si := si + 1;
+      };
+    }
     let gp_end: u64 = fe.scope.entries.len();
 
     let ret_e: ExprId = extract_ret_expr(fne.body);
@@ -237,7 +275,54 @@ pub {
     };
   };
 
-  let instantiate_generic_fn = func(gidx: u32, arg_exprs: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> FnId {
+let infer_ty_from_param = func(wnm: Slice(u8), pty: ExprId, arg_ty: TypeId) @{ fe } -> Option(TypeId) {
+  return match Ast::expr_at(fe.ast, pty) {
+    Ident(isp) => if eq(span_str(isp), wnm) { Option(TypeId)::some(arg_ty) } else { Option(TypeId)::none() },
+    Call(cl) => {
+      if cl.args.len != 1 { return Option(TypeId)::none(); }
+      let a0: ExprId = fe.ast.expr_lists.get(cl.args.start as u64);
+      let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) { Ident(isp) => span_str(isp), _ => "" };
+      if eq(cname, "Ref") or eq(cname, "Mut") or eq(cname, "Uninit") {
+        let inner: TypeId = strip_refs(arg_ty);
+        infer_ty_from_param(wnm, a0, inner)
+      } else if eq(cname, "Slice") or eq(cname, "MutSlice") {
+        if let Struct(si) = ty_at(strip_refs(arg_ty)) {
+          let sinfo = fe.structs.get(si as u64);
+          if sinfo.is_slice or sinfo.is_mut_slice {
+            let elem: TypeId = strip_refs(fe.fields.get(sinfo.fields.start as u64).ty);
+            return infer_ty_from_param(wnm, a0, elem);
+          }
+        }
+        Option(TypeId)::none()
+      } else { Option(TypeId)::none() }
+    },
+    _ => Option(TypeId)::none(),
+  };
+};
+
+let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
+  let mut mi: u64 = fe.mods.len();
+  loop {
+    if mi == 0 { break; }
+    mi := mi - 1;
+    let m = fe.mods.get(mi);
+    loop (si: u32 = 0) {
+      if si >= m.syms_len { break; }
+      let e = fe.mod_syms.get((m.syms_start + si) as u64);
+      if eq(e.name, "Self") {
+        if let Type(t) = e.kind {
+          if t.idx == want_self.idx { return Option(u32)::some(mi as u32); }
+        }
+      }
+      continue (si + 1);
+    };
+  };
+  return Option(u32)::none();
+};
+
+  let instantiate_generic_fn = func(
+    gidx: u32, arg_exprs: IdRange, call_wits: IdRange, arg_tys: Slice(TypeId), sp: Span
+  ) @{ fe } !{ OomErr, FeFail } -> FnId {
     let gd: GenericDef = fe.generics.get(gidx as u64);
     let Func(fne) = Ast::expr_at(fe.ast, gd.func_expr) else { fail(FeErrKind::Unsupported, sp)!; };
     let mut ct_args: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
@@ -248,6 +333,143 @@ pub {
         ct_args.push(eval_ct(fe.ast.expr_lists.get((arg_exprs.start + i) as u64))!)!;
       }
       continue (i + 1);
+    };
+    let n_meta: u64 = ct_args.len();
+    // Resolve witnesses in caller scope (for explicit ?{ W: Impl }) or via arg_tys inference
+    let mut first_inferred_ty: Option(TypeId) = Option(TypeId)::none();
+    loop (wi: u32 = 0) {
+      if wi >= fne.witnesses.len { break; }
+      let wp = fe.ast.witnesses.get((fne.witnesses.start + wi) as u64);
+      let wnm: Slice(u8) = span_str(wp.name);
+      let mut resolved: Option(CtVal) = Option(CtVal)::none();
+      // 1. Explicit witness argument ?{ wnm: expr }
+      loop (ci: u32 = 0) {
+        if ci >= call_wits.len { break; }
+        let fi = fe.ast.inits.get((call_wits.start + ci) as u64);
+        if eq(span_str(fi.name), wnm) {
+          resolved := Option(CtVal)::some(eval_ct(fi.val)!);
+          break;
+        }
+        continue (ci + 1);
+      };
+      // 2. Infer Type witness from runtime argument types
+      if resolved.is_none() {
+        let is_ty_w: bool = match Ast::expr_at(fe.ast, wp.sig_expr) {
+          Ident(isp) => eq(span_str(isp), "Type"),
+          _ => false,
+        };
+        if is_ty_w {
+          let mut rpi: u64 = 0;
+          loop (pi: u32 = 0) {
+            if (pi >= fne.params.len) or (rpi >= arg_tys.len) { break; }
+            let p: Param = fe.ast.params.get((fne.params.start + pi) as u64);
+            if !is_meta_param(p) {
+              if let Some(inferred) = infer_ty_from_param(wnm, p.ty, arg_tys[rpi]) {
+                resolved := Option(CtVal)::some(CtVal::Type(inferred));
+                if first_inferred_ty.is_none() { first_inferred_ty := Option(TypeId)::some(inferred); }
+                break;
+              }
+              rpi := rpi + 1;
+            }
+            continue (pi + 1);
+          };
+          if resolved.is_none() { resolved := Option(CtVal)::some(CtVal::Type(fe.t_raw)); }
+        } else {
+          // Inherit active witness override from caller scope if present
+          if let Some(csym) = Scope::lookup(ref_of(fe.scope), wnm) {
+            if let Mod(cm) = csym.kind { resolved := Option(CtVal)::some(CtVal::Mod(cm)); }
+          }
+          if resolved.is_none() {
+            if let Some(def_e) = wp.default_expr {
+              Scope::push_scope(mut_of(fe.scope))!;
+              push_mod_parents(gd.mod_idx)!;
+              resolved := Option(CtVal)::some(eval_ct(def_e)!);
+              Scope::pop_scope(mut_of(fe.scope));
+            } else if let Some(ft) = first_inferred_ty {
+              if let Some(im) = find_impl_mod_for_ty(ft) {
+                resolved := Option(CtVal)::some(CtVal::Mod(im));
+              }
+            }
+          }
+        }
+      }
+      ct_args.push(match resolved { Some(v) => v, None => CtVal::Void })!;
+      continue (wi + 1);
+    };
+    // Also collect staged context witnesses (from @{ ctx } where ctx has ?{ w: Sig = Def })
+    let n_wits: u64 = ct_args.len() - n_meta;
+    let mut staged_names: Vec(Slice(u8)) = Vec(Slice(u8))::with_alloc(fe.alloc);
+    let mut ctx_ids: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
+    Scope::push_scope(mut_of(fe.scope))!;
+    push_mod_parents(gd.mod_idx)!;
+    loop (ci: u32 = 0) {
+      if ci >= fne.contexts.len { break; }
+      let cb = fe.ast.ctx_binds.get((fne.contexts.start + ci) as u64);
+      if let Some(csym) = Scope::lookup(ref_of(fe.scope), span_str(cb.name)) {
+        if let Ctx(cidx) = csym.kind { ctx_ids.push(cidx)!; }
+        else if let CtxRow(cr) = csym.kind {
+          loop (ri: u32 = 0) {
+            if ri >= cr.len { break; }
+            ctx_ids.push(fe.fn_ctxs.get((cr.start + ri) as u64))!;
+            continue (ri + 1);
+          };
+        }
+      }
+      continue (ci + 1);
+    };
+    Scope::pop_scope(mut_of(fe.scope));
+    loop (ci: u64 = 0) {
+      if ci >= ctx_ids.len() { break; }
+      let cd = fe.ctxs.get(ctx_ids.get(ci) as u64);
+      loop (wi: u32 = 0) {
+        if wi >= cd.staged_wits.len { break; }
+        let wp = fe.ast.witnesses.get((cd.staged_wits.start + wi) as u64);
+        let wnm: Slice(u8) = span_str(wp.name);
+        if wnm.len > 0 {
+          let mut sw_val: Option(CtVal) = Option(CtVal)::none();
+          // 1. Explicit call witness
+          loop (ki: u32 = 0) {
+            if ki >= call_wits.len { break; }
+            let fi = fe.ast.inits.get((call_wits.start + ki) as u64);
+            if eq(span_str(fi.name), wnm) { sw_val := Option(CtVal)::some(eval_ct(fi.val)!); break; }
+            continue (ki + 1);
+          };
+          // 1b. Same-signature explicit witness on fne.witnesses (e.g. ?{ pol: Policy = CustomP } @{ carrier })
+          if sw_val.is_none() {
+            let w_sig: Slice(u8) = span_str(Ast::expr_span(fe.ast, wp.sig_expr));
+            loop (fw: u32 = 0) {
+              if fw >= fne.witnesses.len { break; }
+              let fwp = fe.ast.witnesses.get((fne.witnesses.start + fw) as u64);
+              if eq(span_str(Ast::expr_span(fe.ast, fwp.sig_expr)), w_sig) {
+                sw_val := Option(CtVal)::some(ct_args.get(n_meta + (fw as u64)));
+                break;
+              }
+              continue (fw + 1);
+            };
+          }
+          // 2. Caller scope active witness override
+          if sw_val.is_none() {
+            if let Some(csym) = Scope::lookup(ref_of(fe.scope), wnm) {
+              if let Mod(cm) = csym.kind { sw_val := Option(CtVal)::some(CtVal::Mod(cm)); }
+            }
+          }
+          // 3. Staged witness default
+          if sw_val.is_none() {
+            if let Some(def_e) = wp.default_expr {
+              Scope::push_scope(mut_of(fe.scope))!;
+              push_mod_parents(cd.def_mod)!;
+              sw_val := Option(CtVal)::some(eval_ct(def_e)!);
+              Scope::pop_scope(mut_of(fe.scope));
+            }
+          }
+          if let Some(v) = sw_val {
+            staged_names.push(wnm)!;
+            ct_args.push(v)!;
+          }
+        }
+        continue (wi + 1);
+      };
+      continue (ci + 1);
     };
     let key: u64 = hash_inst(gidx, ct_args.as_slice()) ^ 0x5a5a5a5a;
     if let Some(iidx) = HashIndex::get(ref_of(fe.inst_idx), key) {
@@ -263,7 +485,7 @@ pub {
     loop (i: u32 = 0) {
       if i >= fne.params.len { break; }
       let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
-      if is_meta_param(p) and (ci < ct_args.len()) {
+      if is_meta_param(p) and (ci < n_meta) {
         let pnm: Slice(u8) = span_str(p.name);
         let av: CtVal = ct_args.get(ci);
         ci := ci + 1;
@@ -277,26 +499,31 @@ pub {
       }
       continue (i + 1);
     };
-
-    // Bind witnesses (?{ P: Type } inferred from arg or ?{ W: Sig = Default })
+    // Bind staged context witnesses (unless already bound by explicit witness param)
+    loop (si: u64 = 0) {
+      if si >= staged_names.len() { break; }
+      let snm: Slice(u8) = staged_names.get(si);
+      let sv: CtVal = ct_args.get(n_meta + n_wits + si);
+      match sv {
+        Mod(midx) => Scope::define(mut_of(fe.scope), snm, SymKind::Mod(midx), false)!,
+        Type(tid) => Scope::define(mut_of(fe.scope), snm, SymKind::Type(tid), false)!,
+        _ => {},
+      }
+      continue (si + 1);
+    };
+    // Bind resolved witnesses into scope (explicit witnesses override staged defaults)
     loop (wi: u32 = 0) {
       if wi >= fne.witnesses.len { break; }
       let wp = fe.ast.witnesses.get((fne.witnesses.start + wi) as u64);
       let wnm: Slice(u8) = span_str(wp.name);
       if wnm.len > 0 {
-        let is_ty_w: bool = match Ast::expr_at(fe.ast, wp.sig_expr) {
-          Ident(isp) => eq(span_str(isp), "Type"),
-          _ => false,
-        };
-        if is_ty_w {
-          Scope::define(mut_of(fe.scope), wnm, SymKind::Type(fe.t_raw), false)!;
-        } else if let Some(def_e) = wp.default_expr {
-          let dv: CtVal = eval_ct(def_e)!;
-          match dv {
-            Mod(m) => Scope::define(mut_of(fe.scope), wnm, SymKind::Mod(m), false)!,
-            Type(t) => Scope::define(mut_of(fe.scope), wnm, SymKind::Type(t), false)!,
-            _ => {},
-          }
+        let wv: CtVal = ct_args.get(n_meta + (wi as u64));
+        match wv {
+          Type(tid) => Scope::define(mut_of(fe.scope), wnm, SymKind::Type(tid), false)!,
+          Mod(midx) => Scope::define(mut_of(fe.scope), wnm, SymKind::Mod(midx), false)!,
+          Sig(sidx) => Scope::define(mut_of(fe.scope), wnm, SymKind::Sig(sidx), false)!,
+          Eff(eidx) => Scope::define(mut_of(fe.scope), wnm, SymKind::Eff(eidx), false)!,
+          _ => {},
         }
       }
       continue (wi + 1);
@@ -323,27 +550,39 @@ pub {
       syms_start: mstart, syms_len: (fe.mod_syms.len() as u32) - mstart,
     })!;
 
-    let pstart: u32 = fe.fn_params.len() as u32;
+    let mut ptmp: Vec(FnParamInfo) = Vec(FnParamInfo)::with_alloc(fe.alloc);
     loop (i: u32 = 0) {
       if i >= fne.params.len { break; }
       let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
       if !is_meta_param(p) {
-        fe.fn_params.push(FnParamInfo { name: span_str(p.name), ty: resolve_type(p.ty)!, noalias: p.noalias })!;
+        ptmp.push(FnParamInfo { name: span_str(p.name), ty: resolve_type(p.ty)!, noalias: p.noalias })!;
       }
       continue (i + 1);
     };
     let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
+    let pstart: u32 = fe.fn_params.len() as u32;
+    loop (i: u64 = 0) {
+      if i >= ptmp.len() { break; }
+      fe.fn_params.push(ptmp.get(i))!;
+      continue (i + 1);
+    };
     let eff_r: Range = resolve_eff_list(fne.effects)!;
     let fid: FnId = FnId { idx: fe.fns.len() as u32 };
+    let cstart: u32 = fe.fn_ctxs.len() as u32;
+    loop (ci: u64 = 0) {
+      if ci >= ctx_ids.len() { break; }
+      fe.fn_ctxs.push(ctx_ids.get(ci))!;
+      continue (ci + 1);
+    };
     fe.fn_eff_ranges.push(eff_r)!;
-    fe.fn_ctx_ranges.push(no_rng())!;
+    fe.fn_ctx_ranges.push(Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart })!;
     fe.fns.push(FnInfo {
       name: gd.name, link_name: gd.name,
       params: Range { start: pstart, len: (fe.fn_params.len() as u32) - pstart }, ret: rt,
       is_extern: false, is_export: false, is_generic: false, compiled: false,
       open_effs: (fne.effects.len == 0) and (!fne.effects_closed),
       decl_id: gd.decl_id, body_expr: fne.body, mod_idx: env_m,
-      proc_id: ProcId { id: 0 }, sret_bytes: 0,
+      proc_id: ProcId { id: 0 }, sret_bytes: 0, closure_env_ty: void_tid(),
     })!;
     let dcb = fe.decl_proc_cb;
     dcb(fid)!;

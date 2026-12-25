@@ -1,0 +1,195 @@
+// Frontend2 L4e: SIMD vector intrinsics (direct LAINIR Vec* emission) + memory helpers.
+
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{ Ast, ExprId, IdRange };
+use import("kernel::ir::model")::{ Ty, Op };
+use import("kernel::ir::builder")::{ ValId, ProcBuilder };
+use import("frontend2::state")::{
+  TypeId, FeErrKind, FeFail, Val, TyKind, fe, fail, val_of, val_void, val_div, no_ty, some_ty,
+};
+use import("frontend2::types")::{
+  ty_at, ty_size, ir_ty, load_val, resolve_type, is_int_ty, is_signed_ty, is_float_ty,
+  strip_refs, alloc_local_slot, mk_slice_ty,
+};
+
+let eval_e = func(eid: ExprId, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
+  let cb = fe.expr_cb;
+  return cb(eid, want)!;
+};
+
+let arg_at = func(args: IdRange, i: u32) @{ fe } -> ExprId {
+  return fe.ast.expr_lists.get((args.start + i) as u64);
+};
+
+let vec_elem_tag = func(et: TypeId, sp: Span) @{ fe } !{ FeFail } -> u8 {
+  return match ty_at(et) {
+    Int(ii) => if (ii.bits == 8) and (!ii.signed) { 0 as u8 }
+      else if (ii.bits == 32) and ii.signed { 1 as u8 }
+      else if (ii.bits == 32) and (!ii.signed) { 2 as u8 }
+      else if (ii.bits == 64) and ii.signed { 3 as u8 }
+      else if (ii.bits == 64) and (!ii.signed) { 4 as u8 }
+      else { fail(FeErrKind::Unsupported, sp)! },
+    Float(nb) => if nb == 32 { 5 as u8 } else if nb == 64 { 6 as u8 } else { fail(FeErrKind::Unsupported, sp)! },
+    _ => fail(FeErrKind::Unsupported, sp)!,
+  };
+};
+
+let simd_desc = func(vt: TypeId, sp: Span) @{ fe } !{ FeFail } -> (TypeId, u64) {
+  let Simd(si) = ty_at(vt) else { fail(FeErrKind::TypeMismatch, sp)!; };
+  let etag: u8 = vec_elem_tag(si.elem, sp)!;
+  return (si.elem, ((etag as u64) << 8) | (si.lanes as u64));
+};
+
+pub {
+  let try_emit_simd = func(nm: Slice(u8), args: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> Option(Val) {
+    if eq(nm, "builtin_unreachable") {
+      ProcBuilder::emit_unreachable(mut_of(fe.pb))!;
+      return Option(Val)::some(val_div());
+    }
+    if eq(nm, "type_eq") and (args.len == 2) {
+      let a: TypeId = resolve_type(arg_at(args, 0))!;
+      let b: TypeId = resolve_type(arg_at(args, 1))!;
+      let r: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(1), if a.idx == b.idx { 1 } else { 0 })!;
+      return Option(Val)::some(val_of(r, fe.t_bool));
+    }
+    if eq(nm, "type_bits") and (args.len == 1) {
+      let t: TypeId = resolve_type(arg_at(args, 0))!;
+      let b: u64 = match ty_at(t) { Int(i) => i.bits as u64, Float(w) => w as u64, Bool => 1, _ => (ty_size(t) as u64) * 8 };
+      return Option(Val)::some(val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), b)!, fe.t_u64));
+    }
+    if eq(nm, "type_signed") and (args.len == 1) {
+      let t: TypeId = resolve_type(arg_at(args, 0))!;
+      let s: u64 = if is_signed_ty(t) { 1 } else { 0 };
+      return Option(Val)::some(val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(1), s)!, fe.t_bool));
+    }
+    if eq(nm, "type_is_bytes") and (args.len == 1) {
+      let t: TypeId = resolve_type(arg_at(args, 0))!;
+      let ok: bool = (t.idx == fe.t_str.idx) or match ty_at(t) {
+        Struct(si) => { let s = fe.structs.get(si as u64); (s.is_slice or s.is_mut_slice) and (strip_refs(fe.fields.get(s.fields.start as u64).ty).idx == fe.t_u8.idx) },
+        _ => false,
+      };
+      return Option(Val)::some(val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(1), if ok { 1 } else { 0 })!, fe.t_bool));
+    }
+    if eq(nm, "type_kind") and (args.len == 1) {
+      let t: TypeId = resolve_type(arg_at(args, 0))!;
+      let k: u64 = match ty_at(t) {
+        Int(_) => 1, Bool => 2, Float(_) => 3,
+        Struct(si) => { let s = fe.structs.get(si as u64); if s.is_slice or s.is_mut_slice { 6 } else { 4 } },
+        Enum(_) => 5,
+        Ref(_) | Mut(_) | Uninit(_) | Opaque(_) | RawPtr => 7,
+        Array(_) => 8,
+        _ => 0,
+      };
+      return Option(Val)::some(val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), k)!, fe.t_u64));
+    }
+    if eq(nm, "slice_of") and (args.len == 1) {
+      let av: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let inner: TypeId = strip_refs(av.ty);
+      if let Array(ai) = ty_at(inner) {
+        let ptr: ValId = match ty_at(av.ty) { Ref(_) | Mut(_) => load_val(av)!, _ => if av.is_place { av.addr } else { av.id } };
+        let st: TypeId = mk_slice_ty(ai.elem, false)!;
+        let slot: ValId = alloc_local_slot(st)!;
+        ProcBuilder::store(mut_of(fe.pb), Ty::Addr, ptr, slot, 8)!;
+        let lv: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), ai.len)!;
+        ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), lv, ProcBuilder::ptr_off(mut_of(fe.pb), slot, 8)!, 8)!;
+        return Option(Val)::some(val_of(slot, st));
+      }
+    }
+    if eq(nm, "vec_lanes") and (args.len == 1) {
+      let sz: u32 = ty_size(resolve_type(arg_at(args, 0))!);
+      let n: u64 = if sz == 0 { 1 } else { 16 / (sz as u64) };
+      return Option(Val)::some(val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), n)!, fe.t_u64));
+    }
+    if eq(nm, "vsplat") and (args.len == 2) {
+      let vt: TypeId = resolve_type(arg_at(args, 0))!;
+      let (et, vd) = simd_desc(vt, sp)!;
+      let sv: Val = eval_e(arg_at(args, 1), some_ty(et))!;
+      let r: ValId = ProcBuilder::emit_vec_splat(mut_of(fe.pb), ir_ty(vt), load_val(sv)!, vd)!;
+      return Option(Val)::some(val_of(r, vt));
+    }
+    if eq(nm, "vload") and (args.len == 2) {
+      let vt: TypeId = resolve_type(arg_at(args, 0))!;
+      let (et, vd) = simd_desc(vt, sp)!;
+      let pv: Val = eval_e(arg_at(args, 1), no_ty())!;
+      let r: ValId = ProcBuilder::emit_vec_load(mut_of(fe.pb), ir_ty(vt), load_val(pv)!, vd, ty_size(et) as u64)!;
+      return Option(Val)::some(val_of(r, vt));
+    }
+    if eq(nm, "vstore") and (args.len == 2) {
+      let pv: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let vv: Val = eval_e(arg_at(args, 1), no_ty())!;
+      let (et, vd) = simd_desc(vv.ty, sp)!;
+      ProcBuilder::emit_vec_store(mut_of(fe.pb), ir_ty(vv.ty), load_val(pv)!, load_val(vv)!, vd, ty_size(et) as u64)!;
+      return Option(Val)::some(val_void());
+    }
+    if eq(nm, "vextract") and (args.len == 2) {
+      let vv: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let lv: Val = eval_e(arg_at(args, 1), some_ty(fe.t_u64))!;
+      let (et, vd) = simd_desc(vv.ty, sp)!;
+      let r: ValId = ProcBuilder::emit_vec_extract(mut_of(fe.pb), ir_ty(et), load_val(vv)!, load_val(lv)!, vd)!;
+      return Option(Val)::some(val_of(r, et));
+    }
+    if eq(nm, "vinsert") and (args.len == 3) {
+      let vv: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let (et, vd) = simd_desc(vv.ty, sp)!;
+      let lv: Val = eval_e(arg_at(args, 1), some_ty(fe.t_u64))!;
+      let sv: Val = eval_e(arg_at(args, 2), some_ty(et))!;
+      let r: ValId = ProcBuilder::emit_vec_insert(mut_of(fe.pb), ir_ty(vv.ty), load_val(vv)!, load_val(sv)!, load_val(lv)!, vd)!;
+      return Option(Val)::some(val_of(r, vv.ty));
+    }
+    if eq(nm, "vfma") and (args.len == 3) {
+      let av: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let bv: Val = eval_e(arg_at(args, 1), some_ty(av.ty))!;
+      let cv: Val = eval_e(arg_at(args, 2), some_ty(av.ty))!;
+      let (_, vd) = simd_desc(av.ty, sp)!;
+      let r: ValId = ProcBuilder::emit_vec_tern(mut_of(fe.pb), Op::VecFma, ir_ty(av.ty), load_val(av)!, load_val(bv)!, load_val(cv)!, vd)!;
+      return Option(Val)::some(val_of(r, av.ty));
+    }
+    if eq(nm, "vselect") and (args.len == 3) {
+      let mv: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let tv: Val = eval_e(arg_at(args, 1), no_ty())!;
+      let fv: Val = eval_e(arg_at(args, 2), some_ty(tv.ty))!;
+      let (_, vd) = simd_desc(tv.ty, sp)!;
+      let r: ValId = ProcBuilder::emit_vec_tern(mut_of(fe.pb), Op::VecSelect, ir_ty(tv.ty), load_val(mv)!, load_val(tv)!, load_val(fv)!, vd)!;
+      return Option(Val)::some(val_of(r, tv.ty));
+    }
+    if (eq(nm, "vreduce_add") or eq(nm, "vreduce_min") or eq(nm, "vreduce_max")) and (args.len == 1) {
+      let vv: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let (et, vd) = simd_desc(vv.ty, sp)!;
+      let rk: u64 = if eq(nm, "vreduce_add") { 0 } else if eq(nm, "vreduce_min") { 1 } else { 2 };
+      let r: ValId = ProcBuilder::emit_vec_reduce(mut_of(fe.pb), ir_ty(et), load_val(vv)!, vd, rk)!;
+      return Option(Val)::some(val_of(r, et));
+    }
+    if eq(nm, "veq_mask") and (args.len == 2) {
+      let av: Val = eval_e(arg_at(args, 0), no_ty())!;
+      let bv: Val = eval_e(arg_at(args, 1), some_ty(av.ty))!;
+      let (_, vd) = simd_desc(av.ty, sp)!;
+      let r: ValId = ProcBuilder::emit_vec_bin(mut_of(fe.pb), Op::VecCmp, Ty::Bits(32), load_val(av)!, load_val(bv)!, vd, 6)!;
+      return Option(Val)::some(val_of(r, fe.t_u32));
+    }
+    if args.len == 2 {
+      let is_bin: bool = eq(nm, "vadd") or eq(nm, "vsub") or eq(nm, "vmul") or eq(nm, "vdiv")
+        or eq(nm, "vbit_and") or eq(nm, "vbit_or") or eq(nm, "vbit_xor")
+        or eq(nm, "vcmp_eq") or eq(nm, "vcmp_ne") or eq(nm, "vcmp_lt")
+        or eq(nm, "vcmp_le") or eq(nm, "vcmp_gt") or eq(nm, "vcmp_ge");
+      if is_bin {
+        let av: Val = eval_e(arg_at(args, 0), no_ty())!;
+        let bv: Val = eval_e(arg_at(args, 1), some_ty(av.ty))!;
+        let (_, vd) = simd_desc(av.ty, sp)!;
+        let op: Op = if eq(nm, "vadd") { Op::VecAdd } else if eq(nm, "vsub") { Op::VecSub }
+          else if eq(nm, "vmul") { Op::VecMul } else if eq(nm, "vdiv") { Op::VecDiv }
+          else if eq(nm, "vbit_and") or eq(nm, "vbit_or") or eq(nm, "vbit_xor") { Op::VecBit }
+          else { Op::VecCmp };
+        let aux: u64 = if eq(nm, "vbit_or") { 1 } else if eq(nm, "vbit_xor") { 2 }
+          else if eq(nm, "vcmp_ne") { 1 } else if eq(nm, "vcmp_lt") { 2 }
+          else if eq(nm, "vcmp_le") { 3 } else if eq(nm, "vcmp_gt") { 4 }
+          else if eq(nm, "vcmp_ge") { 5 } else { 0 };
+        let r: ValId = ProcBuilder::emit_vec_bin(mut_of(fe.pb), op, ir_ty(av.ty), load_val(av)!, load_val(bv)!, vd, aux)!;
+        return Option(Val)::some(val_of(r, av.ty));
+      }
+    }
+    return Option(Val)::none();
+  };
+};
