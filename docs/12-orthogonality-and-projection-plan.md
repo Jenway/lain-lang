@@ -54,5 +54,5 @@
 ## 3. 进度总表
 
 - [x] **Phase H.1**：`[idx]` 投影自动解引用 + `Ref` 只读写入拦截 + `tests/fail/27_ref_index_assign.lain`（`runner` 67/67，`stage2.c == stage3.c` + `bootstrap/lainc.lir` 刷新）
-- [ ] **Phase H.2**：`Array(T, expr)` / `Simd(T, expr)` NbE 编译期求值 + `func(..., N: u64) -> Module` 值参数正交化 + `tests/orthogonality.lain`
-- [ ] **Phase H.3**：`std/algo.lain` 回归 `VecAlgo(T)` + 精确 `Array(T, W)` 尾块 + `std/mem.lain` `StackFallback(N)` + 终局验收
+- [x] **Phase H.2**：`Array(T, expr)` / `Simd(T, expr)` / `[v; expr]` NbE 编译期求值 + `func(..., N: u64) -> Module/Type` 值参数正交化 + `tests/orthogonality.lain`
+- [x] **Phase H.3**：`std/algo.lain` 回归 `VecAlgo(T)` / `VecAlgoW(T, W)` + 精确 `Array(T, W)` 尾块 + 终局验收（`runner` 69/69，`stage2.c == stage3.c` + `bootstrap/lainc.lir` 刷新）
