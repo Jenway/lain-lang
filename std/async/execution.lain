@@ -1,6 +1,11 @@
 let pool = import("std::async::pool");
 let sync = import("std::sync");
 let thread = import("std::thread");
+let mem = import("std::mem");
+let time = import("std::time");
+use import("std::collections")::{ Vec };
+use mem::{ allocator };
+use time::{ clock };
 
 // 调度器契约：声明调度器状态类型、效果行与提交工作项接口
 pub let Scheduler = sig {
@@ -557,4 +562,545 @@ pub let WhenAll2 = func(Sched: Module, A: Module, B: Module, TA: Type, TB: Type)
       }
     };
   };
+};
+
+// ============================================================================
+// Phase D.1: First-Class Execution Domains & Direct-Style Concurrency
+// ============================================================================
+
+pub let Stopped = effect {
+  op stopped() -> Never;
+};
+
+pub let TaskErr = effect {
+  op task_fail(code: u64) -> Never;
+};
+
+pub let ExecSig = sig {
+  pub let Self: Type;
+  pub let spawn: Fn((Mut(Self), Mut(u8), Fn((Mut(u8)) -> ())) -> bool);
+  pub let is_stopped: Fn((Ref(Self)) -> bool);
+};
+
+pub let StopPolicy = sig {
+  pub let Effects: EffectRow;
+  pub let check_stop: Fn((dyn ExecSig) -> () !{ Effects });
+};
+
+pub let Unstoppable: StopPolicy = module {
+  pub let Effects = !{};
+  pub let check_stop = func(_e: dyn ExecSig) -> () {};
+};
+
+pub let Cancellable: StopPolicy = module {
+  pub let Effects = !{ Stopped };
+  pub let check_stop = func(e: dyn ExecSig) !{ Stopped } -> () {
+    if e.is_stopped() {
+      perform Stopped::stopped();
+    }
+  };
+};
+
+pub let InlineExec: ExecSig = module {
+  pub {
+    let Self = struct { _unused: u8 };
+    let make = func() -> Self { return Self { _unused: 0 }; };
+    let spawn = func(_e: Mut(Self), arg: Mut(u8), f: Fn((Mut(u8)) -> ())) -> bool {
+      f(arg);
+      return true;
+    };
+    let is_stopped = func(_e: Ref(Self)) -> bool { return false; };
+    let erase = func(e: Mut(Self)) -> dyn ExecSig { return e; };
+  };
+};
+
+pub let PoolExec: ExecSig = module {
+  pub {
+    let Self = struct {
+      pool: Mut(pool::ThreadPool),
+      stop_flag: Mut(sync::AtomicU64),
+    };
+
+    let make = func(p: Mut(pool::ThreadPool)) -> Self {
+      return Self { pool: p, stop_flag: null_ref(Mut(sync::AtomicU64)) };
+    };
+
+    let with_stop = func(p: Mut(pool::ThreadPool), stop_flag: Mut(sync::AtomicU64)) -> Self {
+      return Self { pool: p, stop_flag: stop_flag };
+    };
+
+    let spawn = func(e: Mut(Self), arg: Mut(u8), f: Fn((Mut(u8)) -> ())) -> bool {
+      return pool::pool_submit_void(e.pool, f, arg);
+    };
+
+    let is_stopped = func(e: Ref(Self)) -> bool {
+      if is_null(e.stop_flag) { return false; }
+      return sync::atomic_u64_load(e.stop_flag, sync::MemOrder::Acquire as u64) != 0;
+    };
+
+    let erase = func(e: Mut(Self)) -> dyn ExecSig { return e; };
+  };
+};
+
+pub let RoutedExec: ExecSig = module {
+  pub {
+    let Self = struct {
+      target: dyn ExecSig,
+      cancel_src: dyn ExecSig,
+    };
+
+    let make = func(target: dyn ExecSig, cancel_src: dyn ExecSig) -> Self {
+      return Self { target: target, cancel_src: cancel_src };
+    };
+
+    let spawn = func(e: Mut(Self), arg: Mut(u8), f: Fn((Mut(u8)) -> ())) -> bool {
+      return e.target.spawn(arg, f);
+    };
+
+    let is_stopped = func(e: Ref(Self)) -> bool {
+      return e.cancel_src.is_stopped() or e.target.is_stopped();
+    };
+
+    let erase = func(e: Mut(Self)) -> dyn ExecSig { return e; };
+  };
+};
+
+pub let ChildExec: ExecSig = module {
+  pub {
+    let Self = struct {
+      parent: dyn ExecSig,
+      local_stop: Mut(sync::AtomicU64),
+    };
+
+    let make = func(parent: dyn ExecSig, local_stop: Mut(sync::AtomicU64)) -> Self {
+      return Self { parent: parent, local_stop: local_stop };
+    };
+
+    let spawn = func(e: Mut(Self), arg: Mut(u8), f: Fn((Mut(u8)) -> ())) -> bool {
+      return e.parent.spawn(arg, f);
+    };
+
+    let is_stopped = func(e: Ref(Self)) -> bool {
+      if sync::atomic_u64_load(e.local_stop, sync::MemOrder::Acquire as u64) != 0 {
+        return true;
+      }
+      return e.parent.is_stopped();
+    };
+
+    let erase = func(e: Mut(Self)) -> dyn ExecSig { return e; };
+  };
+};
+
+pub let DeadlineExec: ExecSig = module {
+  pub {
+    let Self = struct {
+      parent: dyn ExecSig,
+      clk: dyn time::ClockSig,
+      deadline_ns: u64,
+    };
+
+    let make = func(parent: dyn ExecSig, clk: dyn time::ClockSig, deadline_ns: u64) -> Self {
+      return Self { parent: parent, clk: clk, deadline_ns: deadline_ns };
+    };
+
+    let spawn = func(e: Mut(Self), arg: Mut(u8), f: Fn((Mut(u8)) -> ())) -> bool {
+      return e.parent.spawn(arg, f);
+    };
+
+    let is_stopped = func(e: Ref(Self)) -> bool {
+      if e.parent.is_stopped() { return true; }
+      return e.clk.now_ns() >= e.deadline_ns;
+    };
+
+    let erase = func(e: Mut(Self)) -> dyn ExecSig { return e; };
+  };
+};
+
+pub let DetTask = struct {
+  arg: Mut(u8),
+  work: Fn((Mut(u8)) -> ()),
+};
+
+// DeterministicExec: single-threaded replayable executor for DST
+pub let DeterministicExec: ExecSig = module {
+  pub {
+    let Self = struct {
+      queue: Vec(DetTask),
+      stopped: bool,
+      deferred: bool,
+      reverse: bool,
+      dispatched: u64,
+      executed: u64,
+    };
+
+    let make = func() @{ allocator } -> Self {
+      return Self {
+        queue: Vec(DetTask)::new(),
+        stopped: false,
+        deferred: false,
+        reverse: false,
+        dispatched: 0,
+        executed: 0,
+      };
+    };
+
+    let set_deferred = func(e: Mut(Self), deferred: bool) { e.deferred = deferred; };
+    let set_reverse = func(e: Mut(Self), reverse: bool) { e.reverse = reverse; };
+    let set_stopped = func(e: Mut(Self), stopped: bool) { e.stopped = stopped; };
+    let pending = func(e: Ref(Self)) -> u64 { return e.queue.len(); };
+    let dispatched_count = func(e: Ref(Self)) -> u64 { return e.dispatched; };
+    let executed_count = func(e: Ref(Self)) -> u64 { return e.executed; };
+
+    let spawn = func(e: Mut(Self), arg: Mut(u8), f: Fn((Mut(u8)) -> ())) -> bool {
+      e.dispatched = e.dispatched + 1;
+      if e.deferred {
+        e.queue.push(DetTask { arg: arg, work: f });
+        return true;
+      }
+      e.executed = e.executed + 1;
+      f(arg);
+      return true;
+    };
+
+    let run_one = func(e: Mut(Self)) -> bool {
+      let n: u64 = e.queue.len();
+      if n == 0 { return false; }
+      let t: DetTask = if e.reverse {
+        match e.queue.pop() {
+          Some(v) => v,
+          None => { return false },
+        }
+      } else {
+        let first: DetTask = e.queue.get(0);
+        for i in 1..n {
+          e.queue.set(i - 1, e.queue.get(i));
+        };
+        let _last = e.queue.pop();
+        first
+      };
+      e.executed = e.executed + 1;
+      (t.work)(t.arg);
+      return true;
+    };
+
+    let run_until_idle = func(e: Mut(Self)) -> u64 {
+      let ran: u64 = 0;
+      while run_one(e) {
+        ran = ran + 1;
+      };
+      return ran;
+    };
+
+    let is_stopped = func(e: Ref(Self)) -> bool { return e.stopped; };
+
+    let drop = func(e: Mut(Self)) {
+      e.queue.drop();
+    };
+
+    let erase = func(e: Mut(Self)) -> dyn ExecSig { return e; };
+  };
+};
+
+pub let inline_exec = func() -> dyn ExecSig {
+  return InlineExec::erase(null_ref(Mut(InlineExec::Self)));
+};
+
+#[ctx(param)]
+pub context exec: dyn ExecSig = inline_exec()
+  ?{ stop_pol: StopPolicy = Unstoppable } !{ stop_pol::Effects };
+
+#[ctx(tls)]
+pub context io_exec: dyn ExecSig = inline_exec();
+
+#[ctx(tls)]
+pub context cpu_exec: dyn ExecSig = inline_exec();
+
+pub let check_stopped = func() ?{ stop_pol: StopPolicy = Unstoppable } @{ exec } !{ stop_pol::Effects } -> () {
+  stop_pol::check_stop(exec);
+};
+
+pub let on_cpu = func(T: Type, body: Closure(() -> T @{ exec })) @{ exec, cpu_exec } -> T {
+  let routed: RoutedExec::Self = RoutedExec::make(cpu_exec, exec);
+  return @{ exec: RoutedExec::erase(mut_of(routed)) } { body() };
+};
+
+pub let on_io = func(T: Type, body: Closure(() -> T @{ exec })) @{ exec, io_exec } -> T {
+  let routed: RoutedExec::Self = RoutedExec::make(io_exec, exec);
+  return @{ exec: RoutedExec::erase(mut_of(routed)) } { body() };
+};
+
+pub let with_timeout = func(T: Type, ms: u64, body: Closure(() -> T @{ exec })) @{ exec, clock } -> T {
+  let deadline: u64 = clock.now_ns() + (ms * 1000000);
+  let de: DeadlineExec::Self = DeadlineExec::make(exec, clock, deadline);
+  return @{ exec: DeadlineExec::erase(mut_of(de)) } { body() };
+};
+
+let BulkExecItem = struct {
+  idx: u64,
+  work: Closure((u64) -> ()),
+  rem: Mut(sync::AtomicU64),
+};
+
+let bulk_exec_trampoline = func(raw: Mut(u8)) -> () {
+  let item: Mut(BulkExecItem) = ptr_cast(Mut(BulkExecItem), raw);
+  (item.work)(item.idx);
+  let prev: u64 = sync::atomic_u64_add(item.rem, 0 - 1, sync::MemOrder::AcqRel as u64);
+  if prev == 1 {
+    sync::atomic_u64_wake_all(item.rem);
+  }
+};
+
+// bulk_exec: fan out 0..n tasks over the active @{ exec } context (zero heap allocation)
+pub let bulk_exec = func(n: u64, work: Closure((u64) -> ())) @{ exec } -> () {
+  if n == 0 { return; }
+  let rem: sync::AtomicU64 = sync::atomic_u64_new(0);
+  let items: Array(BulkExecItem, 64) = [
+    BulkExecItem { idx: 0, work: work, rem: mut_of(rem) };
+    64
+  ];
+  let base: u64 = 0;
+  while base < n {
+    let batch: u64 = n - base;
+    if batch > 64 { batch = 64; }
+    sync::atomic_u64_store(mut_of(rem), batch, sync::MemOrder::Release as u64);
+    for i in 0..(batch - 1) {
+      items[i].idx = base + i;
+      items[i].work = work;
+      items[i].rem = mut_of(rem);
+      let ok: bool = exec.spawn(ptr_cast(Mut(u8), mut_of(items[i])), bulk_exec_trampoline);
+      if ok == false {
+        work(base + i);
+        let _: u64 = sync::atomic_u64_add(mut_of(rem), 0 - 1, sync::MemOrder::AcqRel as u64);
+      }
+    };
+    work(base + (batch - 1));
+    let _: u64 = sync::atomic_u64_add(mut_of(rem), 0 - 1, sync::MemOrder::AcqRel as u64);
+    let spins: u64 = 0;
+    let cur: u64 = sync::atomic_u64_load(mut_of(rem), sync::MemOrder::Acquire as u64);
+    while cur > 0 {
+      if spins < 32 {
+        spins = spins + 1;
+      } else {
+        sync::atomic_u64_wait(mut_of(rem), cur);
+      }
+      cur = sync::atomic_u64_load(mut_of(rem), sync::MemOrder::Acquire as u64);
+    };
+    base = base + batch;
+  };
+};
+
+// when_all2: structured two-way concurrent join with zero-leak linear cleanup
+pub let WhenAll2Scope = func(TA: Type, TB: Type) -> Module {
+  return module {
+    pub let Out = struct {
+      a: TA,
+      b: TB,
+    };
+
+    let Frame = struct {
+      va_buf: Array(u64, 16),
+      vb_buf: Array(u64, 16),
+      has_va: sync::AtomicU64,
+      has_vb: sync::AtomicU64,
+      done_a: sync::AtomicU64,
+      local_stop: sync::AtomicU64,
+      has_err: sync::AtomicU64,
+      err_code: u64,
+      has_stopped: sync::AtomicU64,
+      child_exec: dyn ExecSig,
+      fa: Closure(() -> TA @{ exec } !{ Stopped, TaskErr }),
+    };
+
+    let run_a = func(raw: Mut(u8)) -> () {
+      let f: Mut(Frame) = ptr_cast(Mut(Frame), raw);
+      @{ exec: f.child_exec } {
+        handle {
+          let res_a: TA = (f.fa)();
+          let slot_a: Uninit(TA) = ptr_cast(Uninit(TA), mut_of(f.va_buf));
+          let _pa: Mut(TA) = init_at(slot_a, reloc(res_a));
+          sync::atomic_u64_store(mut_of(f.has_va), 1, sync::MemOrder::Release as u64);
+        } with {
+          return(_) => {},
+          stopped() => {
+            sync::atomic_u64_store(mut_of(f.has_stopped), 1, sync::MemOrder::Release as u64);
+            sync::atomic_u64_store(mut_of(f.local_stop), 1, sync::MemOrder::Release as u64);
+          },
+          task_fail(code) => {
+            f.err_code = code;
+            sync::atomic_u64_store(mut_of(f.has_err), 1, sync::MemOrder::Release as u64);
+            sync::atomic_u64_store(mut_of(f.local_stop), 1, sync::MemOrder::Release as u64);
+          },
+        };
+      };
+      sync::atomic_u64_store(mut_of(f.done_a), 1, sync::MemOrder::Release as u64);
+      sync::atomic_u64_wake_all(mut_of(f.done_a));
+    };
+
+    pub let run = func(
+      fa: Closure(() -> TA @{ exec } !{ Stopped, TaskErr }),
+      fb: Closure(() -> TB @{ exec } !{ Stopped, TaskErr })
+    ) @{ exec } !{ Stopped, TaskErr } -> Out {
+      let frame: Frame = Frame {
+        va_buf: [0; 16],
+        vb_buf: [0; 16],
+        has_va: sync::atomic_u64_new(0),
+        has_vb: sync::atomic_u64_new(0),
+        done_a: sync::atomic_u64_new(0),
+        local_stop: sync::atomic_u64_new(0),
+        has_err: sync::atomic_u64_new(0),
+        err_code: 0,
+        has_stopped: sync::atomic_u64_new(0),
+        child_exec: exec,
+        fa: fa,
+      };
+      let child_inst: ChildExec::Self = ChildExec::make(exec, mut_of(frame.local_stop));
+      frame.child_exec = ChildExec::erase(mut_of(child_inst));
+
+      let fraw: Mut(u8) = ptr_cast(Mut(u8), mut_of(frame));
+      let spawned: bool = frame.child_exec.spawn(fraw, run_a);
+      if spawned == false {
+        run_a(fraw);
+      }
+
+      @{ exec: frame.child_exec } {
+        handle {
+          let res_b: TB = fb();
+          let slot_b: Uninit(TB) = ptr_cast(Uninit(TB), mut_of(frame.vb_buf));
+          let _pb: Mut(TB) = init_at(slot_b, reloc(res_b));
+          sync::atomic_u64_store(mut_of(frame.has_vb), 1, sync::MemOrder::Release as u64);
+        } with {
+          return(_) => {},
+          stopped() => {
+            sync::atomic_u64_store(mut_of(frame.has_stopped), 1, sync::MemOrder::Release as u64);
+            sync::atomic_u64_store(mut_of(frame.local_stop), 1, sync::MemOrder::Release as u64);
+          },
+          task_fail(code) => {
+            frame.err_code = code;
+            sync::atomic_u64_store(mut_of(frame.has_err), 1, sync::MemOrder::Release as u64);
+            sync::atomic_u64_store(mut_of(frame.local_stop), 1, sync::MemOrder::Release as u64);
+          },
+        };
+      };
+
+      // Join Task A before inspecting/dropping any produced linear values
+      let spins: u64 = 0;
+      while sync::atomic_u64_load(mut_of(frame.done_a), sync::MemOrder::Acquire as u64) == 0 {
+        if spins < 32 {
+          spins = spins + 1;
+        } else {
+          sync::atomic_u64_wait(mut_of(frame.done_a), 0);
+        }
+      };
+
+      let had_err: bool = sync::atomic_u64_load(mut_of(frame.has_err), sync::MemOrder::Acquire as u64) != 0;
+      let had_stop: bool = sync::atomic_u64_load(mut_of(frame.has_stopped), sync::MemOrder::Acquire as u64) != 0;
+      if had_err or had_stop {
+        if sync::atomic_u64_load(mut_of(frame.has_va), sync::MemOrder::Acquire as u64) != 0 {
+          let _ga: Uninit(TA) = drop_at(ptr_cast(Mut(TA), mut_of(frame.va_buf)));
+        }
+        if sync::atomic_u64_load(mut_of(frame.has_vb), sync::MemOrder::Acquire as u64) != 0 {
+          let _gb: Uninit(TB) = drop_at(ptr_cast(Mut(TB), mut_of(frame.vb_buf)));
+        }
+        if had_err {
+          perform TaskErr::task_fail(frame.err_code);
+        }
+        perform Stopped::stopped();
+      }
+
+      let pa: Mut(TA) = ptr_cast(Mut(TA), mut_of(frame.va_buf));
+      let pb: Mut(TB) = ptr_cast(Mut(TB), mut_of(frame.vb_buf));
+      return Out { a: reloc(deref(pa)), b: reloc(deref(pb)) };
+    };
+  };
+};
+
+pub let when_all2 = func(
+  TA: Type,
+  TB: Type,
+  fa: Closure(() -> TA @{ exec } !{ Stopped, TaskErr }),
+  fb: Closure(() -> TB @{ exec } !{ Stopped, TaskErr })
+) @{ exec } !{ Stopped, TaskErr } -> WhenAll2Scope(TA, TB)::Out {
+  return WhenAll2Scope(TA, TB)::run(fa, fb);
+};
+
+// with_task_group: dynamic fan-out backed by @{ allocator } with structured join
+let GroupNode = struct {
+  work: Closure(() -> () @{ exec }),
+  child_exec: dyn ExecSig,
+  rem: Mut(sync::AtomicU64),
+};
+
+let group_trampoline = func(raw: Mut(u8)) -> () {
+  let node: Mut(GroupNode) = ptr_cast(Mut(GroupNode), raw);
+  @{ exec: node.child_exec } {
+    (node.work)();
+  };
+  let prev: u64 = sync::atomic_u64_add(node.rem, 0 - 1, sync::MemOrder::AcqRel as u64);
+  if prev == 1 {
+    sync::atomic_u64_wake_all(node.rem);
+  }
+};
+
+pub let TaskGroup = module {
+  pub {
+    let Self = struct {
+      child_exec: dyn ExecSig,
+      rem: Mut(sync::AtomicU64),
+      nodes: Vec(Mut(GroupNode)),
+      alloc: dyn mem::RawAllocSig,
+    };
+
+    let spawn = func(g: Mut(Self), work: Closure(() -> () @{ exec })) -> () {
+      let raw: u64 = mem::alloc_with(g.alloc, size_of(GroupNode));
+      let node: Mut(GroupNode) = ptr_cast(Mut(GroupNode), raw);
+      deref(node) = GroupNode {
+        work: work,
+        child_exec: g.child_exec,
+        rem: g.rem,
+      };
+      g.nodes.push(node);
+      sync::atomic_u64_add(g.rem, 1, sync::MemOrder::AcqRel as u64);
+      let ok: bool = g.child_exec.spawn(ptr_cast(Mut(u8), node), group_trampoline);
+      if ok == false {
+        group_trampoline(ptr_cast(Mut(u8), node));
+      }
+    };
+
+    let wait_and_drop = func(g: Mut(Self)) -> () {
+      let spins: u64 = 0;
+      let cur: u64 = sync::atomic_u64_load(g.rem, sync::MemOrder::Acquire as u64);
+      while cur > 0 {
+        if spins < 32 {
+          spins = spins + 1;
+        } else {
+          sync::atomic_u64_wait(g.rem, cur);
+        }
+        cur = sync::atomic_u64_load(g.rem, sync::MemOrder::Acquire as u64);
+      };
+      let n: u64 = g.nodes.len();
+      for i in 0..n {
+        let _f: u64 = mem::free_with(g.alloc, g.nodes.get(i) as u64);
+      };
+      g.nodes.drop();
+    };
+  };
+};
+
+pub let with_task_group = func(
+  T: Type,
+  body: Closure((Mut(TaskGroup::Self)) -> T @{ exec, allocator })
+) @{ exec, allocator } -> T {
+  let local_stop: sync::AtomicU64 = sync::atomic_u64_new(0);
+  let rem: sync::AtomicU64 = sync::atomic_u64_new(0);
+  let child_inst: ChildExec::Self = ChildExec::make(exec, mut_of(local_stop));
+  let ce: dyn ExecSig = ChildExec::erase(mut_of(child_inst));
+  let grp: TaskGroup::Self = TaskGroup::Self {
+    child_exec: ce,
+    rem: mut_of(rem),
+    nodes: Vec(Mut(GroupNode))::new(),
+    alloc: allocator,
+  };
+  let out: T = @{ exec: ce } { body(mut_of(grp)) };
+  TaskGroup::wait_and_drop(mut_of(grp));
+  return reloc(out);
 };

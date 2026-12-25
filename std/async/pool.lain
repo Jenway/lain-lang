@@ -16,6 +16,8 @@ pub let clamp_workers = func(n_items: u64, min_chunk: u64) -> u64 {
 
 pub let Task = struct {
   work: Fn((Mut(u8)) -> u64),
+  work_void: Fn((Mut(u8)) -> ()),
+  is_void: bool,
   arg: Mut(u8),
 };
 
@@ -44,6 +46,8 @@ let WordCell = struct {
 let noop_work = func(arg: Mut(u8)) -> u64 {
   return 0;
 };
+
+let noop_void = func(_arg: Mut(u8)) -> () {};
 
 let null_bytes = func() -> Mut(u8) {
   return ptr_cast(Mut(u8), 0 as u64);
@@ -83,6 +87,8 @@ let pending_dec = func(p: Mut(ThreadPool)) -> u64 {
 let pool_worker = func(arg: Mut(u8)) -> c_uint {
   let p: Mut(ThreadPool) = ptr_cast(Mut(ThreadPool), arg);
   let work: Fn((Mut(u8)) -> u64) = noop_work;
+  let work_void: Fn((Mut(u8)) -> ()) = noop_void;
+  let is_void: bool = false;
   let warg: u64 = 0;
   let has: u64 = 0;
   let done: u64 = 0;
@@ -94,6 +100,8 @@ let pool_worker = func(arg: Mut(u8)) -> c_uint {
       let at: u64 = p.head;
       let slot: Mut(Task) = task_at(p, at);
       work = slot.work;
+      work_void = slot.work_void;
+      is_void = slot.is_void;
       warg = slot.arg as u64;
       p.head = advance(p, at);
       p.count = p.count - 1;
@@ -102,7 +110,11 @@ let pool_worker = func(arg: Mut(u8)) -> c_uint {
     sync.spin_unlock(p.lock);
     if has == 1 {
       idle_spins = 0;
-      work(ptr_cast(Mut(u8), warg));
+      if is_void {
+        work_void(ptr_cast(Mut(u8), warg));
+      } else {
+        work(ptr_cast(Mut(u8), warg));
+      }
       let prev_p: u64 = pending_dec(p);
       if prev_p == 1 {
         sync.atomic_u64_wake_all(p.pending);
@@ -176,6 +188,31 @@ pub let pool_submit = func(p: Mut(ThreadPool), work: Fn((Mut(u8)) -> u64), arg: 
     let at: u64 = p.tail;
     let slot: Mut(Task) = task_at(p, at);
     slot.work = work;
+    slot.work_void = noop_void;
+    slot.is_void = false;
+    slot.arg = arg;
+    p.tail = advance(p, at);
+    p.count = p.count + 1;
+    sync.atomic_u64_add(p.pending, 1, sync.MemOrder.AcqRel as u64);
+    ok = 1;
+  }
+  sync.spin_unlock(p.lock);
+  if ok == 1 {
+    sync.atomic_u64_add(p.notify, 1, sync.MemOrder.Release as u64);
+    sync.atomic_u64_wake_all(p.notify);
+  }
+  return ok == 1;
+};
+
+pub let pool_submit_void = func(p: Mut(ThreadPool), work: Fn((Mut(u8)) -> ()), arg: Mut(u8)) -> bool {
+  let ok: u64 = 0;
+  sync.spin_lock(p.lock);
+  if p.count < p.cap {
+    let at: u64 = p.tail;
+    let slot: Mut(Task) = task_at(p, at);
+    slot.work = noop_work;
+    slot.work_void = work;
+    slot.is_void = true;
     slot.arg = arg;
     p.tail = advance(p, at);
     p.count = p.count + 1;

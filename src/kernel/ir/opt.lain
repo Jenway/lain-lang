@@ -1,6 +1,7 @@
 use import("std::mem")::{ OomErr };
 
-let exec = import("std::async::execution");
+let async_exec = import("std::async::execution");
+use async_exec::{ exec };
 let os = import("std::os");
 let sync = import("std::sync");
 let pool = import("std::async::pool");
@@ -132,16 +133,15 @@ let optimize_proc_with_scratch = func(proc: Mut(Proc), pol: OptPolicy, sc: Mut(O
   renumber_proc_with_scratch(proc, sc);
 };
 
-let optimize_procs_with = func(mod_ir: Mut(IrModule), pol: OptPolicy, sched: Mut(Sc::Self))
-?{ Sc: exec::Scheduler }
-!{ OomErr, Sc::Effects }
+let optimize_procs_body = func(mod_ir: Mut(IrModule), pol: OptPolicy)
+@{ exec } !{ OomErr }
 {
   let n: u64 = mod_ir.procs.len();
   if n == 0 { return; }
   let workers: u64 = pool::clamp_workers(n, 8);
   let next_idx: sync::AtomicU64 = sync::atomic_u64_new(0);
   let ooms: Array(u64, 32) = [0; 32];
-  exec::bulk(sched, workers, func(idx: u64)[val mod_ir, val n, mut next_idx, val pol, mut ooms] {
+  async_exec::bulk_exec(workers, func(idx: u64)[val mod_ir, val n, mut next_idx, val pol, mut ooms] {
       let sc: OptScratch = scratch_new();
       loop {
         let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 8, sync::MemOrder.Relaxed as u64);
@@ -170,23 +170,29 @@ let optimize_procs_with = func(mod_ir: Mut(IrModule), pol: OptPolicy, sched: Mut
 
 let optimize_procs_impl = func(mod_ir: Mut(IrModule), pol: OptPolicy) !{ OomErr } {
   if mod_ir.procs.len() < 128 {
-    let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-    optimize_procs_with(mod_ir, pol, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    @{ exec: async_exec::inline_exec() } {
+      optimize_procs_body(mod_ir, pol);
+    };
   } else {
     let thread_pool: Mut(pool::ThreadPool) = pool::pool_new(os::cpu_count(), 32);
-    let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(thread_pool);
-    optimize_procs_with(mod_ir, pol, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+    let pe: async_exec::PoolExec::Self = async_exec::PoolExec::make(thread_pool);
+    @{ exec: async_exec::PoolExec::erase(mut_of(pe)) } {
+      optimize_procs_body(mod_ir, pol);
+    };
     pool::pool_shutdown(thread_pool);
   }
 };
 
 let optimize_procs_on_pool = func(mod_ir: Mut(IrModule), pol: OptPolicy, thread_pool: Mut(pool::ThreadPool)) !{ OomErr } {
   if mod_ir.procs.len() < 128 {
-    let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-    optimize_procs_with(mod_ir, pol, mut_of(sc)) ?{ Sc: exec::InlineScheduler };
+    @{ exec: async_exec::inline_exec() } {
+      optimize_procs_body(mod_ir, pol);
+    };
   } else {
-    let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(thread_pool);
-    optimize_procs_with(mod_ir, pol, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+    let pe: async_exec::PoolExec::Self = async_exec::PoolExec::make(thread_pool);
+    @{ exec: async_exec::PoolExec::erase(mut_of(pe)) } {
+      optimize_procs_body(mod_ir, pol);
+    };
   }
 };
 

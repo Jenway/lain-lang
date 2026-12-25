@@ -3,7 +3,8 @@ use import("std::collections")::{ Vec };
 let mem = import("std::mem");
 use mem::{ OomErr };
 
-let exec = import("std::async::execution");
+let async_exec = import("std::async::execution");
+use async_exec::{ exec };
 let pool = import("std::async::pool");
 let os = import("std::os");
 let sync = import("std::sync");
@@ -1378,8 +1379,8 @@ let declare_fn_procs = func(hir: Ref(HirModule), ib: Mut(IrBuilder), with_sret: 
     if fn_def.is_extern { ib.declare_extern(fn_def.name, fn_def.link_name, param_tys(hir, fn_def, ex_sret), if ex_sret { Ty::Void } else { ty_of(hir, fn_def.ret_ty) }) } else { ib.add_proc(empty) }
 } };
 
-let lower_procs_with = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), sched: Mut(Sc::Self))
-?{ Sc: exec::Scheduler } !{ OomErr, LowerFail, Sc::Effects }
+let lower_procs_body = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)))
+@{ exec } !{ OomErr, LowerFail }
 {
   let n: u32 = hir.fn_count();
   if n == (0 as u32) { return }
@@ -1389,7 +1390,7 @@ let lower_procs_with = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: Da
   let next_idx: sync::AtomicU64 = sync::atomic_u64_new(0);
   let rcs: Array(u64, 32) = [0; 32];
   let n_u64: u64 = n as u64;
-  exec::bulk(sched, workers, func(idx: u64)[val hir, val ir, val eff_data, val resume_pids, val coro_procs, val n_u64, mut next_idx, mut rcs, val ev_m] {
+  async_exec::bulk_exec(workers, func(idx: u64)[val hir, val ir, val eff_data, val resume_pids, val coro_procs, val n_u64, mut next_idx, mut rcs, val ev_m] {
       loop () {
         let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 8, 2);
         if st >= n_u64 { break }
@@ -1426,16 +1427,19 @@ let lower_procs_with = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: Da
   err_vals.drop() };
 
 let lower_procs_inline = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry))) !{ OomErr, LowerFail } {
-  let sc: exec::InlineScheduler::Self = exec::InlineScheduler::make();
-  lower_procs_with(hir, ir, eff_data, resume_pids, coro_procs, mut_of(sc)) ?{ Sc: exec::InlineScheduler } };
+  @{ exec: async_exec::inline_exec() } {
+    lower_procs_body(hir, ir, eff_data, resume_pids, coro_procs)
+  } };
 
 let lower_procs_dispatch = func(hir: Ref(HirModule), ir: Mut(IrModule), eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), use_pool: bool, p_opt: Option(Mut(pool::ThreadPool))) !{ OomErr, LowerFail } {
   if hir.fn_count() < (128 as u32) { lower_procs_inline(hir, ir, eff_data, resume_pids, coro_procs) }
   else {
     let has_ext: bool = use_pool and p_opt.is_some();
     let np: Mut(pool::ThreadPool) = match p_opt { Some(pv) => if use_pool { pv } else { pool::pool_new(os::cpu_count(), 32) }, None => pool::pool_new(os::cpu_count(), 32) };
-    let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(np);
-    lower_procs_with(hir, ir, eff_data, resume_pids, coro_procs, mut_of(sc)) ?{ Sc: exec::PoolScheduler };
+    let pe: async_exec::PoolExec::Self = async_exec::PoolExec::make(np);
+    @{ exec: async_exec::PoolExec::erase(mut_of(pe)) } {
+      lower_procs_body(hir, ir, eff_data, resume_pids, coro_procs);
+    };
     let _sh: u64 = if has_ext { 0 } else { pool::pool_shutdown(np) };
   }
 };

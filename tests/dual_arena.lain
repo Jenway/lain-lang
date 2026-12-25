@@ -1,0 +1,144 @@
+let mem = import("std::mem");
+use mem::{
+  RawAllocSig, Arena, PageAllocator, FixedBufferAllocator, RingAllocator,
+  PoolAllocator, DebugAllocator, StackFallbackAllocator,
+  ScratchGuard, acquire_scratch, allocator, scratch_a, scratch_b
+};
+use import("std::collections")::{ Vec };
+
+let build_with_scratch = func(n: u64) @{ allocator, scratch_a, scratch_b } -> Vec(u64) {
+  let out: Vec(u64) = Vec(u64)::new();
+  let sg: ScratchGuard::Self = acquire_scratch(allocator);
+  let scratch_h: dyn RawAllocSig = ScratchGuard::alloc(ref_of(sg));
+  // Scratch must never alias the return allocator
+  if mem::raw_alloc_data_ptr(scratch_h) != mem::raw_alloc_data_ptr(allocator) {
+    let tmp: Vec(u64) = Vec(u64)::with_alloc(scratch_h);
+    for i in 0..n {
+      tmp.push(i * 3 + 1);
+    };
+    for i in 0..n {
+      out.push(tmp.get(i));
+    };
+    tmp.drop();
+  }
+  // sg drops automatically here, rolling back scratch arena marker without touching allocator!
+  return reloc(out);
+};
+
+let main = func() -> i64 {
+  // 1. PageAllocator
+  let pa: PageAllocator::Self = PageAllocator::make();
+  let pah: dyn RawAllocSig = PageAllocator::erase(mut_of(pa));
+  let p1: u64 = pah.alloc_raw(128);
+  if p1 == 0 { return 1 }
+  deref(ptr_cast(Mut(u64), p1)) = 0x123456789abcdef0;
+  if deref(ptr_cast(Ref(u64), p1)) != 0x123456789abcdef0 { return 2 }
+  let _pf: u64 = pah.free_raw(p1);
+
+  // 2. FixedBufferAllocator: bump, mark/restore, exhaustion, reset
+  let fbuf: Array(u8, 64) = [0 as u8; 64];
+  let fslice: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(fbuf)), 64);
+  let fba: FixedBufferAllocator::Self = FixedBufferAllocator::over(fslice);
+  let fbah: dyn RawAllocSig = FixedBufferAllocator::erase(mut_of(fba));
+  let fa1: u64 = fbah.alloc_raw(24);
+  if fa1 == 0 { return 3 }
+  let mk: u64 = FixedBufferAllocator::mark(ref_of(fba));
+  let fa2: u64 = fbah.alloc_raw(32);
+  if fa2 == 0 { return 4 }
+  if fbah.alloc_raw(16) != 0 { return 5 } // exhausted
+  FixedBufferAllocator::restore(mut_of(fba), mk);
+  if FixedBufferAllocator::used(ref_of(fba)) != 24 { return 6 }
+  if fbah.alloc_raw(32) == 0 { return 7 }
+  FixedBufferAllocator::reset(mut_of(fba));
+  if FixedBufferAllocator::remaining(ref_of(fba)) != 64 { return 8 }
+
+  // 3. RingAllocator: wrapping
+  let rbuf: Array(u8, 64) = [0 as u8; 64];
+  let rslice: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(rbuf)), 64);
+  let ra: RingAllocator::Self = RingAllocator::over(rslice);
+  let rah: dyn RawAllocSig = RingAllocator::erase(mut_of(ra));
+  let r1: u64 = rah.alloc_raw(40);
+  let r2: u64 = rah.alloc_raw(40); // wraps to base
+  if (r1 == 0) or (r2 == 0) { return 9 }
+  if r1 != r2 { return 10 }
+  if RingAllocator::wrap_count(ref_of(ra)) != 1 { return 11 }
+  if rah.alloc_raw(128) != 0 { return 12 } // > cap
+
+  // 4. PoolAllocator: O(1) slab free-list
+  let pbuf: Array(u8, 96) = [0 as u8; 96];
+  let pslice: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(pbuf)), 96);
+  let pool_a: PoolAllocator::Self = PoolAllocator::over(pslice, 32);
+  let pool_h: dyn RawAllocSig = PoolAllocator::erase(mut_of(pool_a));
+  if PoolAllocator::capacity(ref_of(pool_a)) != 3 { return 13 }
+  let s1: u64 = pool_h.alloc_raw(16);
+  let s2: u64 = pool_h.alloc_raw(32);
+  let s3: u64 = pool_h.alloc_raw(8);
+  if (s1 == 0) or (s2 == 0) or (s3 == 0) { return 14 }
+  if pool_h.alloc_raw(8) != 0 { return 15 } // full
+  if PoolAllocator::live_count(ref_of(pool_a)) != 3 { return 16 }
+  let _f2: u64 = pool_h.free_raw(s2);
+  if PoolAllocator::live_count(ref_of(pool_a)) != 2 { return 17 }
+  let s4: u64 = pool_h.alloc_raw(24);
+  if s4 != s2 { return 18 } // LIFO reuse
+
+  // 5. DebugAllocator: leak, double-free, clean pass
+  let dbg: DebugAllocator::Self = DebugAllocator::new();
+  let dbgh: dyn RawAllocSig = DebugAllocator::erase(mut_of(dbg));
+  let d1: u64 = dbgh.alloc_raw(48);
+  if (d1 == 0) or (DebugAllocator::has_leaks(ref_of(dbg)) == false) { return 19 }
+  let _df1: u64 = dbgh.free_raw(d1);
+  if DebugAllocator::is_clean(ref_of(dbg)) == false { return 20 }
+  // Test double-free detection
+  let _df2: u64 = dbgh.free_raw(d1);
+  if dbg.double_frees != 1 { return 21 }
+
+  // 6. StackFallbackAllocator: stack hit + fallback overflow
+  let dbg_fb: DebugAllocator::Self = DebugAllocator::new();
+  let fb_h: dyn RawAllocSig = DebugAllocator::erase(mut_of(dbg_fb));
+  let sf_buf: Array(u8, 64) = [0 as u8; 64];
+  let sf_slice: MutSlice(u8) = make_slice(MutSlice(u8), ptr_cast(Mut(u8), mut_of(sf_buf)), 64);
+  let sfa: StackFallbackAllocator::Self = StackFallbackAllocator::over(sf_slice, fb_h);
+  let sfh: dyn RawAllocSig = StackFallbackAllocator::erase(mut_of(sfa));
+  let st1: u64 = sfh.alloc_raw(32);
+  let st2: u64 = sfh.alloc_raw(32);
+  if (st1 == 0) or (st2 == 0) { return 22 }
+  if sfa.fallback_count != 0 { return 23 }
+  let ov1: u64 = sfh.alloc_raw(64); // overflows to dbg_fb
+  if (ov1 == 0) or (sfa.fallback_count != 1) { return 24 }
+  let _sf_f1: u64 = sfh.free_raw(st1);
+  let _sf_f2: u64 = sfh.free_raw(ov1);
+  if DebugAllocator::is_clean(ref_of(dbg_fb)) == false { return 25 }
+
+  // 7. Dual-Arena conflict avoidance & marker rollback
+  let sa: Arena::Self = Arena::with_chunk_size(4096);
+  let sb: Arena::Self = Arena::with_chunk_size(4096);
+  let sa_h: dyn RawAllocSig = Arena::erase(mut_of(sa));
+  let sb_h: dyn RawAllocSig = Arena::erase(mut_of(sb));
+
+  let ok_dual: i64 = @{ scratch_a: mut_of(sa), scratch_b: mut_of(sb) } {
+    // Case A: return allocator IS scratch_a => acquire_scratch must pick scratch_b
+    let v1: Vec(u64) = @{ allocator: sa_h } { build_with_scratch(16) };
+    if v1.len() != 16 { return 26 }
+    if (v1.get(0) != 1) or (v1.get(15) != 46) { return 27 }
+    // scratch_b must have rolled back to 0 used!
+    if sb.used != 0 { return 28 }
+    // scratch_a still holds v1's buffer
+    if sa.used == 0 { return 29 }
+    v1.drop();
+
+    // Case B: return allocator IS scratch_b => acquire_scratch must pick scratch_a
+    let sa_used_before: u64 = sa.used;
+    let v2: Vec(u64) = @{ allocator: sb_h } { build_with_scratch(12) };
+    if v2.len() != 12 { return 30 }
+    if (v2.get(0) != 1) or (v2.get(11) != 34) { return 31 }
+    // scratch_a must have rolled back to sa_used_before!
+    if sa.used != sa_used_before { return 32 }
+    v2.drop();
+    0
+  };
+  Arena::drop(mut_of(sa));
+  Arena::drop(mut_of(sb));
+  if ok_dual != 0 { return ok_dual }
+
+  return 0;
+};

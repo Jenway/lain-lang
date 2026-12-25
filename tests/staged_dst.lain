@@ -1,0 +1,228 @@
+let mem = import("std::mem");
+let time = import("std::time");
+let log = import("std::log");
+let rng_mod = import("std::rng");
+let fs_mod = import("std::fs");
+let bytes = import("std::bytes");
+let async_exec = import("std::async::execution");
+use import("std::collections")::{ Vec };
+
+use mem::{ RawAllocSig, DebugAllocator, allocator };
+use time::{ FakeClock, clock };
+use log::{ MemLogSink, InfoLevel, logger };
+use rng_mod::{ SplitMix64, rng };
+use fs_mod::{ MemFs, fs };
+use async_exec::{
+  ExecSig, Stopped, TaskErr, Cancellable, Unstoppable,
+  DeterministicExec, InlineExec, TaskGroup,
+  exec, io_exec, cpu_exec,
+  check_stopped, on_cpu, on_io, with_timeout, when_all2, with_task_group
+};
+
+let LinearToken = module {
+  pub {
+    let Self = struct {
+      drops: Mut(u64),
+      val: u64,
+    };
+
+    let make = func(drops: Mut(u64), val: u64) -> Self {
+      return Self { drops: drops, val: val };
+    };
+
+    let consume = func(tok: Self) -> u64 {
+      let (_d, v) = unpack(reloc(tok));
+      return v;
+    };
+
+    let drop = func(tok: Mut(Self)) {
+      if is_null(tok.drops) == false {
+        deref(tok.drops) = deref(tok.drops) + 1;
+      }
+    };
+  };
+};
+
+let simulated_service_step = func()
+  @{ allocator, exec, clock, fs, logger, rng }
+  -> u64
+{
+  let t0: u64 = time::current_ms();
+  let id: u64 = rng_mod::next_u64();
+  log::debug("dst", "this debug message is folded under InfoLevel");
+  log::info("dst", "service step start");
+  let _w: bool = fs_mod::ctx_write_all("/dst/state.bin", "ok-42");
+
+  let acc: u64 = 0;
+  let acc_p: Mut(u64) = mut_of(acc);
+  let _grp_r: u64 = with_task_group(u64, func(g: Mut(TaskGroup::Self))[val acc_p] @{ exec, allocator } -> u64 {
+    let ap: Mut(u64) = acc_p;
+    for k in (0 as u64)..(4 as u64) {
+      let delta: u64 = k + 1;
+      TaskGroup::spawn(g, func()[val ap, val delta] @{ exec } -> () {
+        let cur: u64 = deref(ap);
+        let d: u64 = delta;
+        deref(ap) = cur + d;
+      });
+    };
+    return 1;
+  });
+
+  time::sleep_ms(25);
+  let t1: u64 = time::current_ms();
+  let buf: Vec(u8) = Vec(u8)::new();
+  let ok_r: bool = fs_mod::ctx_read_into("/dst/state.bin", mut_of(buf));
+  let eq_ok: bool = ok_r and bytes::eq(buf.as_slice(), "ok-42");
+  buf.drop();
+
+  if eq_ok == false { return 0; }
+  return (t1 - t0) + acc + (if id != 0 { 100 } else { 0 });
+};
+
+let main = func() -> i64 {
+  // 1. 16B dyn ExecSig layout check
+  if size_of(dyn ExecSig) != 16 { return 1 }
+
+  // 2. when_all2 happy path with linear resources
+  let drops_ok: u64 = 0;
+  let drops_ok_p: Mut(u64) = mut_of(drops_ok);
+  let happy_sum: u64 = handle {
+    let pair = when_all2(
+      LinearToken::Self,
+      LinearToken::Self,
+      func()[val drops_ok_p] @{ exec } !{ Stopped, TaskErr } -> LinearToken::Self {
+        return LinearToken::make(drops_ok_p, 17);
+      },
+      func()[val drops_ok_p] @{ exec } !{ Stopped, TaskErr } -> LinearToken::Self {
+        return LinearToken::make(drops_ok_p, 25);
+      }
+    );
+    let (a, b) = unpack(reloc(pair));
+    LinearToken::consume(reloc(a)) + LinearToken::consume(reloc(b))
+  } with {
+    return(v) => v,
+    stopped() => 0,
+    task_fail(_c) => 0,
+  };
+  if happy_sum != 42 { return 2 }
+  if drops_ok != 0 { return 3 }
+
+  // 3. when_all2 competition: A produces linear resource, B fails => A must be drop_at'd!
+  let drops_fail: u64 = 0;
+  let drops_fail_p: Mut(u64) = mut_of(drops_fail);
+  let caught_err: u64 = handle {
+    let pair = when_all2(
+      LinearToken::Self,
+      LinearToken::Self,
+      func()[val drops_fail_p] @{ exec } !{ Stopped, TaskErr } -> LinearToken::Self {
+        return LinearToken::make(drops_fail_p, 99);
+      },
+      func()[val drops_fail_p] @{ exec } !{ Stopped, TaskErr } -> LinearToken::Self {
+        let _unused: Mut(u64) = drops_fail_p;
+        perform TaskErr::task_fail(77);
+        return LinearToken::make(null_ref(Mut(u64)), 0);
+      }
+    );
+    let (a, b) = unpack(reloc(pair));
+    LinearToken::consume(reloc(a)) + LinearToken::consume(reloc(b))
+  } with {
+    return(_v) => 0,
+    stopped() => 1,
+    task_fail(code) => code,
+  };
+  if caught_err != 77 { return 4 }
+  if drops_fail != 1 { return 5 }
+
+  // 4. when_all2 + with_timeout + FakeClock: A produces linear resource, B hits deadline => Stopped + A dropped!
+  let fclk: FakeClock::Self = FakeClock::make(1000000000); // 1000ms
+  let fclk_p: Mut(FakeClock::Self) = mut_of(fclk);
+  let drops_to: u64 = 0;
+  let drops_to_p: Mut(u64) = mut_of(drops_to);
+  let caught_stop: u64 = @{ clock: FakeClock::erase(fclk_p) } {
+    with_timeout(u64, 10, func()[val fclk_p, val drops_to_p] @{ exec } -> u64 {
+      let dtp: Mut(u64) = drops_to_p;
+      let fcp: Mut(FakeClock::Self) = fclk_p;
+      return handle {
+        let pair = when_all2(
+          LinearToken::Self,
+          LinearToken::Self,
+          func()[val dtp] @{ exec } !{ Stopped, TaskErr } -> LinearToken::Self {
+            return LinearToken::make(dtp, 55);
+          },
+          func()[val fcp] @{ exec } !{ Stopped, TaskErr } -> LinearToken::Self {
+            FakeClock::advance_ms(fcp, 15);
+            check_stopped() ?{ stop_pol: Cancellable };
+            return LinearToken::make(null_ref(Mut(u64)), 0);
+          }
+        );
+        let (a, b) = unpack(reloc(pair));
+        LinearToken::consume(reloc(a)) + LinearToken::consume(reloc(b))
+      } with {
+        return(_v) => 0,
+        stopped() => 999,
+        task_fail(_c) => 1,
+      };
+    })
+  };
+  if caught_stop != 999 { return 6 }
+  if drops_to != 1 { return 7 }
+
+  // 5. on_cpu / on_io routing preserves outer cancellation
+  let det_cpu: DeterministicExec::Self = DeterministicExec::make();
+  let det_io: DeterministicExec::Self = DeterministicExec::make();
+  let det_outer: DeterministicExec::Self = DeterministicExec::make();
+  DeterministicExec::set_stopped(mut_of(det_outer), true);
+  let routed_stop: bool = @{
+    exec: DeterministicExec::erase(mut_of(det_outer)),
+    cpu_exec: DeterministicExec::erase(mut_of(det_cpu)),
+    io_exec: DeterministicExec::erase(mut_of(det_io))
+  } {
+    let c_stop: bool = on_cpu(bool, func() @{ exec } -> bool { return exec.is_stopped(); });
+    let i_stop: bool = on_io(bool, func() @{ exec } -> bool { return exec.is_stopped(); });
+    c_stop and i_stop
+  };
+  DeterministicExec::drop(mut_of(det_cpu));
+  DeterministicExec::drop(mut_of(det_io));
+  DeterministicExec::drop(mut_of(det_outer));
+  if routed_stop == false { return 8 }
+
+  // 6. Full-stack Deterministic Simulation Test (DST):
+  // DebugAllocator + DeterministicExec + FakeClock + MemFs + MemLogSink + SplitMix64
+  let dbg: DebugAllocator::Self = DebugAllocator::new();
+  let dbgh: dyn RawAllocSig = DebugAllocator::erase(mut_of(dbg));
+
+  let dst_res: u64 = @{ allocator: dbgh } {
+    let det: DeterministicExec::Self = DeterministicExec::make();
+    let clk: FakeClock::Self = FakeClock::make(5000000000);
+    let mfs: MemFs::Self = MemFs::make();
+    let mlog: MemLogSink::Self = MemLogSink::make();
+    let srng: SplitMix64::Self = SplitMix64::from_seed(123456789);
+
+    let r: u64 = @{
+      exec: DeterministicExec::erase(mut_of(det)),
+      clock: FakeClock::erase(mut_of(clk)),
+      fs: MemFs::erase(mut_of(mfs)),
+      logger: MemLogSink::erase(mut_of(mlog)),
+      rng: SplitMix64::erase(mut_of(srng))
+    } {
+      simulated_service_step()
+    };
+
+    // Verify deterministic dispatch, fake clock advance, and filtered log count
+    let ok_det: bool = DeterministicExec::dispatched_count(ref_of(det)) == 4;
+    let ok_clk: bool = (clk.cur_ns == 5025000000) and (clk.sleeps == 1);
+    let ok_log: bool = mlog.count == 1; // debug filtered under InfoLevel!
+
+    MemFs::drop(mut_of(mfs));
+    DeterministicExec::drop(mut_of(det));
+
+    if (ok_det and ok_clk and ok_log) { r } else { 0 }
+  };
+
+  // Expected: 25 (ms) + (1+2+3+4=10) + 100 = 135
+  if dst_res != 135 { return 9 }
+  if DebugAllocator::is_clean(ref_of(dbg)) == false { return 10 }
+  if dbg.total_allocs == 0 { return 11 }
+
+  return 0;
+};

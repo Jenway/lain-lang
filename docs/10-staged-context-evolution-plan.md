@@ -180,7 +180,7 @@
 - [x] **Phase C.1**：`std/time` + `std/log` + `std/rng` + `tests/staged_env.lain` + `witness.lain`/`emit.lain` 修复（`f24359c`）
 - [x] **Phase C.2**：`std/fs` + `std/net` + 清理 `std/{fs,bytes,os}` `OomErr` + `tests/staged_io.lain`（`26e6fa8`）
 - [x] **Phase D.0**：`#[ctx(param)]` / `#[ctx(tls)]` 隐藏参数 ABI + `Fn(...)` 边界锁死 + `tests/fail/25_ctx_param_fnptr.lain` + `tests/ctx_param_abi.lain`（`runner` 52/52，`stage2.c == stage3.c` 不动点通过）
-- [ ] **Phase D.1**：双 Arena 冲突避让与分配器家族 + `std/async/execution.lain` 三通道并发 + 全栈 DST（`tests/dual_arena.lain`, `tests/staged_dst.lain`）
+- [x] **Phase D.1**：双 Arena 冲突避让与分配器家族 + `std/async/execution.lain` 三通道并发 + 全栈 DST（`tests/dual_arena.lain`, `tests/staged_dst.lain`，`runner` 56/56，`stage2.c == stage3.c` + `bootstrap/lainc.lir` 刷新）
 - [ ] **Phase D.2**：`extern "C"` / `#[export]` 跨 ABI 自动桥接 + 零开销折叠核查 + 自举刷新
 - [ ] **Phase F.1**：LAINIR `#loop` + `#vec<W, T>` 12 原语 + C99/x64 双后端硬切 + 重写 `std/simd.lain`
 - [ ] **Phase F.2**：语法 Flag-Day 零兼容硬切（`let`/`let mut`/`:=`/唯一 `loop`，砍 `for` 与 `while`）+ 全仓纯化大扫除 + 两步自举收口

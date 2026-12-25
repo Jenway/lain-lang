@@ -5,7 +5,8 @@ use import("kernel::ir::model")::{ Ty, Op, Inst, DataSeg, Proc, IrModule, is_vec
 let io = import("std::io");
 let str = import("std::str");
 let diag = import("std::diag");
-let exec = import("std::async::execution");
+let async_exec = import("std::async::execution");
+use async_exec::{ exec };
 let pool = import("std::async::pool");
 let sync = import("std::sync");
 
@@ -1008,29 +1009,31 @@ pub let emit_module_for_target = func(ir: Ref(IrModule), entry: Slice(u8), is_wa
     let bufs_m: Mut(Vec(Vec(u8))) = mut_of(bufs);
     let ooms: Array(u64, 32) = [0; 32];
     let thread_pool: Mut(pool::ThreadPool) = pool::pool_new(workers, 32);
-    let sc: exec::PoolScheduler::Self = exec::PoolScheduler::make(thread_pool);
-    exec::bulk(mut_of(sc), workers, func(idx: u64)[val ir, val n, mut next_idx, val bufs_m, mut ooms, val is_wasm] {
-        loop {
-          let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 16, 2);
-          if st >= n { return; }
-          let en: u64 = st + 16;
-          if en > n { en = n; }
-          for j in st..en {
-            let worker_buf: Mut(Vec(u8)) = bufs_m.get_mut(j);
-            let st_buf: C99BufState = C99BufState { buf: worker_buf, oom: false };
-            let rc: u64 = @{ c99_buf: mut_of(st_buf) } {
-              handle emit_proc_and_export(ir, j, is_wasm) ?{ out: BufSink } with {
-                return(_) => 0,
-                oom(_) => 1
+    let pe: async_exec::PoolExec::Self = async_exec::PoolExec::make(thread_pool);
+    @{ exec: async_exec::PoolExec::erase(mut_of(pe)) } {
+      async_exec::bulk_exec(workers, func(idx: u64)[val ir, val n, mut next_idx, val bufs_m, mut ooms, val is_wasm] {
+          loop {
+            let st: u64 = sync::atomic_u64_add(mut_of(next_idx), 16, 2);
+            if st >= n { return; }
+            let en: u64 = st + 16;
+            if en > n { en = n; }
+            for j in st..en {
+              let worker_buf: Mut(Vec(u8)) = bufs_m.get_mut(j);
+              let st_buf: C99BufState = C99BufState { buf: worker_buf, oom: false };
+              let rc: u64 = @{ c99_buf: mut_of(st_buf) } {
+                handle emit_proc_and_export(ir, j, is_wasm) ?{ out: BufSink } with {
+                  return(_) => 0,
+                  oom(_) => 1
+                }
+              };
+              if (rc != 0) or st_buf.oom {
+                ooms[idx] = 1;
+                return;
               }
             };
-            if (rc != 0) or st_buf.oom {
-              ooms[idx] = 1;
-              return;
-            }
           };
-        };
-    }) ?{ Sc: exec::PoolScheduler };
+      });
+    };
     let _sh: u64 = pool::pool_shutdown(thread_pool);
     for k in 0..workers {
       if ooms[k] != 0 {

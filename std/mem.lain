@@ -43,12 +43,24 @@ comptime if is_vm() {
 
     @extern(abi = "C", link = "HeapFree")
     let w_heap_free = func(heap: WinHeap, flags: c_uint, ptr: rawptr) -> c_int;
+
+    @extern(abi = "C", link = "VirtualAlloc")
+    let w_virtual_alloc = func(addr: rawptr, size: c_size, alloc_type: c_uint, protect: c_uint) -> rawptr;
+
+    @extern(abi = "C", link = "VirtualFree")
+    let w_virtual_free = func(addr: rawptr, size: c_size, free_type: c_uint) -> c_int;
   } else {
     @extern(abi = "C", link = "calloc")
     let c_calloc = func(nmemb: c_size, size: c_size) -> rawptr;
 
     @extern(abi = "C", link = "free")
     let c_free = func(ptr: rawptr);
+
+    @extern(abi = "C", link = "mmap")
+    let p_mmap = func(addr: rawptr, length: c_size, prot: c_int, flags: c_int, fd: c_int, off: i64) -> rawptr;
+
+    @extern(abi = "C", link = "munmap")
+    let p_munmap = func(addr: rawptr, length: c_size) -> c_int;
   }
 }
 
@@ -310,6 +322,12 @@ pub let HeaderBuffer = func(Hdr: Type, T: Type) -> Module {
   };
 };
 
+pub let ArenaMarker = struct {
+  cur: u64,
+  used: u64,
+  cap: u64,
+};
+
 pub let Arena: RawAllocSig = module {
   pub {
     let Self = struct {
@@ -362,6 +380,28 @@ pub let Arena: RawAllocSig = module {
       return 0;
     };
 
+    let mark = func(a: Ref(Self)) -> ArenaMarker {
+      return ArenaMarker { cur: a.cur, used: a.used, cap: a.cap };
+    };
+
+    let restore = func(a: Mut(Self), m: ArenaMarker) {
+      let node: u64 = a.head;
+      while (node != 0) and (node != m.cur) {
+        let next_slot: Ref(u64) = ptr_cast(Ref(u64), node);
+        let next: u64 = deref(next_slot);
+        free_bytes(node);
+        node = next;
+      };
+      a.head = node;
+      a.cur = m.cur;
+      a.used = m.used;
+      a.cap = m.cap;
+    };
+
+    let reset = func(a: Mut(Self)) {
+      restore(a, ArenaMarker { cur: 0, used: 0, cap: 0 });
+    };
+
     let drop = func(a: Mut(Self)) {
       let node: u64 = a.head;
       while node != 0 {
@@ -380,6 +420,425 @@ pub let Arena: RawAllocSig = module {
       return a;
     };
   };
+};
+
+// PageAllocator: OS page-granular allocator (VirtualAlloc / mmap)
+pub let PageAllocator: RawAllocSig = module {
+  pub {
+    let Self = struct { _unused: u8 };
+
+    let make = func() -> Self {
+      return Self { _unused: 0 };
+    };
+
+    let alloc_raw = func(_a: Mut(Self), bytes: u64) -> u64 {
+      let total: u64 = align_up(bytes + 16, 4096);
+      comptime if is_vm() or is_wasm() {
+        let raw: u64 = alloc_bytes(total);
+        if raw == 0 { return 0; }
+        deref(ptr_cast(Mut(u64), raw)) = total;
+        return raw + 16;
+      } else if is_windows() {
+        let raw: u64 = w_virtual_alloc(ptr_cast(rawptr, 0 as u64), total, 0x3000 as c_uint, 0x04 as c_uint) as u64;
+        if raw == 0 { return 0; }
+        deref(ptr_cast(Mut(u64), raw)) = total;
+        return raw + 16;
+      } else {
+        // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS = 0x22 (Linux) / 0x1002 (macOS)
+        let raw: u64 = p_mmap(ptr_cast(rawptr, 0 as u64), total, 3 as c_int, 0x22 as c_int, -1 as c_int, 0) as u64;
+        if (raw == 0) or (raw == (0 - 1)) { return 0; }
+        deref(ptr_cast(Mut(u64), raw)) = total;
+        return raw + 16;
+      }
+    };
+
+    let free_raw = func(_a: Mut(Self), ptr: u64) -> u64 {
+      if ptr == 0 { return 0; }
+      let base: u64 = ptr - 16;
+      let total: u64 = deref(ptr_cast(Ref(u64), base));
+      comptime if is_vm() or is_wasm() {
+        free_bytes(base);
+      } else if is_windows() {
+        let _ok: c_int = w_virtual_free(ptr_cast(rawptr, base), 0, 0x8000 as c_uint);
+      } else {
+        let _ok: c_int = p_munmap(ptr_cast(rawptr, base), total);
+      }
+      return 0;
+    };
+
+    let erase = func(a: Mut(Self)) -> dyn RawAllocSig {
+      return a;
+    };
+  };
+};
+
+// FixedBufferAllocator: non-owning bump allocator over a caller-supplied slice
+pub let FixedBufferAllocator: RawAllocSig = module {
+  pub {
+    let Self = struct {
+      base: u64,
+      cap: u64,
+      used: u64,
+    };
+
+    let over = func(buf: MutSlice(u8)) -> Self {
+      return Self { base: buf.ptr as u64, cap: buf.len, used: 0 };
+    };
+
+    let alloc_raw = func(a: Mut(Self), bytes: u64) -> u64 {
+      let need: u64 = if bytes == 0 { 8 } else { align_up(bytes, 8) };
+      let start: u64 = align_up(a.used, 8);
+      if start + need > a.cap { return 0; }
+      a.used = start + need;
+      return a.base + start;
+    };
+
+    let free_raw = func(_a: Mut(Self), _ptr: u64) -> u64 {
+      return 0;
+    };
+
+    let mark = func(a: Ref(Self)) -> u64 { return a.used; };
+    let restore = func(a: Mut(Self), m: u64) { if m <= a.cap { a.used = m; } };
+    let reset = func(a: Mut(Self)) { a.used = 0; };
+    let used = func(a: Ref(Self)) -> u64 { return a.used; };
+    let remaining = func(a: Ref(Self)) -> u64 { return a.cap - a.used; };
+    let erase = func(a: Mut(Self)) -> dyn RawAllocSig { return a; };
+  };
+};
+
+// RingAllocator: wrapping bump allocator over a fixed buffer
+pub let RingAllocator: RawAllocSig = module {
+  pub {
+    let Self = struct {
+      base: u64,
+      cap: u64,
+      head: u64,
+      wraps: u64,
+      upstream: dyn RawAllocSig,
+      owned: bool,
+    };
+
+    let over = func(buf: MutSlice(u8)) -> Self {
+      return Self {
+        base: buf.ptr as u64,
+        cap: buf.len,
+        head: 0,
+        wraps: 0,
+        upstream: system(),
+        owned: false,
+      };
+    };
+
+    let with_cap = func(cap: u64) @{ allocator } -> Self {
+      let sz: u64 = if cap < 64 { 64 } else { align_up(cap, 8) };
+      let raw: u64 = alloc_with(allocator, sz);
+      return Self {
+        base: raw,
+        cap: sz,
+        head: 0,
+        wraps: 0,
+        upstream: allocator,
+        owned: true,
+      };
+    };
+
+    let alloc_raw = func(a: Mut(Self), bytes: u64) -> u64 {
+      let need: u64 = if bytes == 0 { 8 } else { align_up(bytes, 8) };
+      if need > a.cap { return 0; }
+      let start: u64 = align_up(a.head, 8);
+      if start + need <= a.cap {
+        a.head = start + need;
+        return a.base + start;
+      }
+      a.wraps = a.wraps + 1;
+      a.head = need;
+      return a.base;
+    };
+
+    let free_raw = func(_a: Mut(Self), _ptr: u64) -> u64 {
+      return 0;
+    };
+
+    let reset = func(a: Mut(Self)) { a.head = 0; a.wraps = 0; };
+    let wrap_count = func(a: Ref(Self)) -> u64 { return a.wraps; };
+
+    let drop = func(a: Mut(Self)) {
+      if a.owned and (a.base != 0) {
+        let _f: u64 = free_with(a.upstream, a.base);
+        a.base = 0;
+        a.cap = 0;
+        a.owned = false;
+      }
+    };
+
+    let erase = func(a: Mut(Self)) -> dyn RawAllocSig { return a; };
+  };
+};
+
+// PoolAllocator: O(1) fixed-size slab free-list allocator
+pub let PoolAllocator: RawAllocSig = module {
+  pub {
+    let Self = struct {
+      base: u64,
+      slot_size: u64,
+      slot_count: u64,
+      free_head: u64,
+      live: u64,
+      upstream: dyn RawAllocSig,
+      owned: bool,
+    };
+
+    let init_freelist = func(base: u64, slot_size: u64, count: u64) -> u64 {
+      if count == 0 { return 0; }
+      for i in 0..count {
+        let cur: u64 = base + i * slot_size;
+        let next: u64 = if (i + 1) < count { base + (i + 1) * slot_size } else { 0 };
+        deref(ptr_cast(Mut(u64), cur)) = next;
+      };
+      return base;
+    };
+
+    let over = func(buf: MutSlice(u8), slot_size: u64) -> Self {
+      let ssz: u64 = if slot_size < 8 { 8 } else { align_up(slot_size, 8) };
+      let cnt: u64 = buf.len / ssz;
+      let b: u64 = buf.ptr as u64;
+      return Self {
+        base: b,
+        slot_size: ssz,
+        slot_count: cnt,
+        free_head: init_freelist(b, ssz, cnt),
+        live: 0,
+        upstream: system(),
+        owned: false,
+      };
+    };
+
+    let with_slots = func(slot_size: u64, count: u64) @{ allocator } -> Self {
+      let ssz: u64 = if slot_size < 8 { 8 } else { align_up(slot_size, 8) };
+      let total: u64 = ssz * count;
+      let b: u64 = if total > 0 { alloc_with(allocator, total) } else { 0 };
+      return Self {
+        base: b,
+        slot_size: ssz,
+        slot_count: count,
+        free_head: init_freelist(b, ssz, count),
+        live: 0,
+        upstream: allocator,
+        owned: b != 0,
+      };
+    };
+
+    let alloc_raw = func(a: Mut(Self), bytes: u64) -> u64 {
+      if (bytes > a.slot_size) or (a.free_head == 0) { return 0; }
+      let p: u64 = a.free_head;
+      a.free_head = deref(ptr_cast(Ref(u64), p));
+      a.live = a.live + 1;
+      return p;
+    };
+
+    let free_raw = func(a: Mut(Self), ptr: u64) -> u64 {
+      if ptr == 0 { return 0; }
+      let end: u64 = a.base + a.slot_size * a.slot_count;
+      if (ptr < a.base) or (ptr >= end) { return 0; }
+      deref(ptr_cast(Mut(u64), ptr)) = a.free_head;
+      a.free_head = ptr;
+      if a.live > 0 { a.live = a.live - 1; }
+      return 0;
+    };
+
+    let live_count = func(a: Ref(Self)) -> u64 { return a.live; };
+    let capacity = func(a: Ref(Self)) -> u64 { return a.slot_count; };
+
+    let drop = func(a: Mut(Self)) {
+      if a.owned and (a.base != 0) {
+        let _f: u64 = free_with(a.upstream, a.base);
+        a.base = 0;
+        a.free_head = 0;
+        a.owned = false;
+      }
+    };
+
+    let erase = func(a: Mut(Self)) -> dyn RawAllocSig { return a; };
+  };
+};
+
+// DebugAllocator: leak / double-free / invalid-free detector wrapping any upstream allocator
+pub let DebugAllocator: RawAllocSig = module {
+  let MAGIC_LIVE: u64 = 0xa110ca7ed3b60001;
+  let MAGIC_FREED: u64 = 0xdeadf2eedeadf2ee;
+
+  pub {
+    let Self = struct {
+      upstream: dyn RawAllocSig,
+      live_allocs: u64,
+      live_bytes: u64,
+      peak_bytes: u64,
+      total_allocs: u64,
+      total_frees: u64,
+      double_frees: u64,
+      invalid_frees: u64,
+    };
+
+    let over = func(upstream: dyn RawAllocSig) -> Self {
+      return Self {
+        upstream: upstream,
+        live_allocs: 0,
+        live_bytes: 0,
+        peak_bytes: 0,
+        total_allocs: 0,
+        total_frees: 0,
+        double_frees: 0,
+        invalid_frees: 0,
+      };
+    };
+
+    let new = func() -> Self {
+      return over(system());
+    };
+
+    let alloc_raw = func(a: Mut(Self), bytes: u64) -> u64 {
+      let need: u64 = if bytes == 0 { 8 } else { bytes };
+      let raw: u64 = a.upstream.alloc_raw(need + 16);
+      if raw == 0 { return 0; }
+      deref(ptr_cast(Mut(u64), raw)) = MAGIC_LIVE;
+      deref(ptr_cast(Mut(u64), raw + 8)) = need;
+      a.live_allocs = a.live_allocs + 1;
+      a.live_bytes = a.live_bytes + need;
+      if a.live_bytes > a.peak_bytes { a.peak_bytes = a.live_bytes; }
+      a.total_allocs = a.total_allocs + 1;
+      return raw + 16;
+    };
+
+    let free_raw = func(a: Mut(Self), ptr: u64) -> u64 {
+      if ptr == 0 { return 0; }
+      let raw: u64 = ptr - 16;
+      let magic_p: Mut(u64) = ptr_cast(Mut(u64), raw);
+      let magic: u64 = deref(magic_p);
+      if magic == MAGIC_FREED {
+        a.double_frees = a.double_frees + 1;
+        return 0;
+      }
+      if magic != MAGIC_LIVE {
+        a.invalid_frees = a.invalid_frees + 1;
+        return 0;
+      }
+      let sz: u64 = deref(ptr_cast(Ref(u64), raw + 8));
+      deref(magic_p) = MAGIC_FREED;
+      if a.live_allocs > 0 { a.live_allocs = a.live_allocs - 1; }
+      if a.live_bytes >= sz { a.live_bytes = a.live_bytes - sz; } else { a.live_bytes = 0; }
+      a.total_frees = a.total_frees + 1;
+      return a.upstream.free_raw(raw);
+    };
+
+    let has_leaks = func(a: Ref(Self)) -> bool { return a.live_allocs != 0; };
+    let is_clean = func(a: Ref(Self)) -> bool {
+      return (a.live_allocs == 0) and (a.double_frees == 0) and (a.invalid_frees == 0);
+    };
+    let erase = func(a: Mut(Self)) -> dyn RawAllocSig { return a; };
+  };
+};
+
+// StackFallbackAllocator: inline stack buffer with overflow fallback to upstream dyn RawAllocSig
+pub let StackFallbackAllocator: RawAllocSig = module {
+  pub {
+    let Self = struct {
+      base: u64,
+      cap: u64,
+      used: u64,
+      fallback: dyn RawAllocSig,
+      fallback_count: u64,
+    };
+
+    let over = func(buf: MutSlice(u8), fallback: dyn RawAllocSig) -> Self {
+      return Self {
+        base: buf.ptr as u64,
+        cap: buf.len,
+        used: 0,
+        fallback: fallback,
+        fallback_count: 0,
+      };
+    };
+
+    let alloc_raw = func(a: Mut(Self), bytes: u64) -> u64 {
+      let need: u64 = if bytes == 0 { 8 } else { align_up(bytes, 8) };
+      let start: u64 = align_up(a.used, 8);
+      if start + need <= a.cap {
+        a.used = start + need;
+        return a.base + start;
+      }
+      a.fallback_count = a.fallback_count + 1;
+      return a.fallback.alloc_raw(bytes);
+    };
+
+    let free_raw = func(a: Mut(Self), ptr: u64) -> u64 {
+      if ptr == 0 { return 0; }
+      if (ptr >= a.base) and (ptr < (a.base + a.cap)) {
+        return 0;
+      }
+      return a.fallback.free_raw(ptr);
+    };
+
+    let reset = func(a: Mut(Self)) { a.used = 0; };
+    let erase = func(a: Mut(Self)) -> dyn RawAllocSig { return a; };
+  };
+};
+
+// Dual-Arena Scratch: thread-local A/B slots with conflict-avoiding RAII guard
+pub let raw_alloc_data_ptr = func(a: dyn RawAllocSig) -> u64 {
+  return deref(ptr_cast(Ref(u64), ref_of(a)));
+};
+
+#[ctx(tls)]
+pub context scratch_a: Mut(Arena::Self) = null_ref(Mut(Arena::Self));
+
+#[ctx(tls)]
+pub context scratch_b: Mut(Arena::Self) = null_ref(Mut(Arena::Self));
+
+pub let ScratchGuard = module {
+  pub {
+    let Self = struct {
+      arena: Mut(Arena::Self),
+      marker: ArenaMarker,
+      owned: bool,
+    };
+
+    let alloc = func(g: Ref(Self)) -> dyn RawAllocSig {
+      return Arena::erase(g.arena);
+    };
+
+    let arena_ptr = func(g: Ref(Self)) -> u64 {
+      return g.arena as u64;
+    };
+
+    let drop = func(g: Self) {
+      let (a, m, owned) = unpack(reloc(g));
+      if is_null(a) == false {
+        Arena::restore(a, m);
+        if owned {
+          Arena::drop(a);
+          free_bytes(a as u64);
+        }
+      }
+    };
+  };
+};
+
+pub let acquire_scratch = func(conflict: dyn RawAllocSig) @{ scratch_a, scratch_b } -> ScratchGuard::Self {
+  let cptr: u64 = raw_alloc_data_ptr(conflict);
+  if (is_null(scratch_a) == false) and ((scratch_a as u64) != cptr) {
+    let m: ArenaMarker = Arena::mark(ref_of(deref(scratch_a)));
+    return ScratchGuard::Self { arena: scratch_a, marker: m, owned: false };
+  }
+  if (is_null(scratch_b) == false) and ((scratch_b as u64) != cptr) {
+    let m: ArenaMarker = Arena::mark(ref_of(deref(scratch_b)));
+    return ScratchGuard::Self { arena: scratch_b, marker: m, owned: false };
+  }
+  // Fallback: thread did not bind scratch_a/scratch_b; allocate a scoped temporary arena
+  let raw: u64 = alloc_bytes(size_of(Arena::Self));
+  let ap: Mut(Arena::Self) = ptr_cast(Mut(Arena::Self), raw);
+  deref(ap) = Arena::new();
+  let m: ArenaMarker = Arena::mark(ref_of(deref(ap)));
+  return ScratchGuard::Self { arena: ap, marker: m, owned: true };
 };
 
 let ArenaBacking = struct {
