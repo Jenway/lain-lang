@@ -25,6 +25,10 @@ use import("frontend2::types")::{
   alloc_local_slot, mk_array, mk_tuple_ty, resolve_type, parse_u64_lit,
 };
 use import("frontend2::resolve")::{ mod_lookup, resolve_path };
+use import("frontend2::ownership")::{
+  slot_use_val, slot_reloc, slot_push_snap, slot_restore_snap, slot_join_snap,
+};
+use import("frontend2::effects_coro")::{ emit_perform, emit_handle, emit_ctx_block, emit_ctx_read };
 
 let emit_str_lit = func(sp: Span) @{ fe } !{ OomErr } -> Val {
   let raw: Slice(u8) = span_str(sp);
@@ -140,6 +144,7 @@ let emit_sym = func(sym: SymEntry, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val 
       let fi = fe.fns.get(fid.idx as u64);
       val_of(ProcBuilder::sym_proc(mut_of(fe.pb), fi.proc_id)!, fe.t_raw)
     },
+    Ctx(cidx) => emit_ctx_read(cidx)!,
     _ => fail(FeErrKind::UnknownIdent, sp)!,
   };
 };
@@ -364,12 +369,17 @@ let emit_if = func(ie: IfExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ OomErr
   let is_val_if: bool = ie.else_expr.is_some() and (ir_ty(res_ty) != Ty::Void);
   let agg_slot: ValId = if is_val_if and is_agg(res_ty) { alloc_local_slot(res_ty)! } else { none_vid() };
   let if_ir_ty: Ty = if is_val_if and (!is_agg(res_ty)) { ir_ty(res_ty) } else { Ty::Void };
+  let snap_base: u64 = slot_push_snap()!;
+  let snap_end: u64 = fe.slot_snap.len();
   let mut tok: IfToken = ProcBuilder::begin_if(mut_of(fe.pb), cval, if_ir_ty)!;
   let tv: Val = check_expr(ie.then_block, if is_val_if { some_ty(res_ty) } else { no_ty() })!;
   if (!tv.diverged) and is_val_if {
     if is_agg(res_ty) { store_val(agg_slot, tv)!; }
     else { ProcBuilder::emit_yield(mut_of(fe.pb), load_val(tv)!)!; }
   }
+  let then_snap: u64 = slot_push_snap()!;
+  let then_end: u64 = fe.slot_snap.len();
+  slot_restore_snap(snap_base, snap_end);
   if let Some(ee) = ie.else_expr {
     ProcBuilder::begin_else(mut_of(fe.pb), mut_of(tok))!;
     let ev: Val = check_expr(ee, if is_val_if { some_ty(res_ty) } else { no_ty() })!;
@@ -377,7 +387,11 @@ let emit_if = func(ie: IfExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ OomErr
       if is_agg(res_ty) { store_val(agg_slot, ev)!; }
       else { ProcBuilder::emit_yield(mut_of(fe.pb), load_val(ev)!)!; }
     }
+    if !tv.diverged { slot_join_snap(then_snap, then_end, sp)!; }
+  } else {
+    if !tv.diverged { slot_join_snap(then_snap, then_end, sp)!; }
   }
+  fe.slot_snap.truncate(snap_base);
   let rvid: ValId = ProcBuilder::end_if(mut_of(fe.pb), tok)!;
   if !is_val_if { return val_void(); }
   return if is_agg(res_ty) { val_of(agg_slot, res_ty) } else { val_of(rvid, res_ty) };
@@ -469,7 +483,9 @@ let emit_match = func(me: MatchExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ 
       }
       let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
       fe.locals.push(LocalInfo {
-        name: bind_name, ty: bind_ty, slot: slot, is_mut: false, is_param: false, depth: fe.scope.depth, slot_state: 0,
+        name: bind_name, ty: bind_ty, slot: slot, drop_flag: none_vid(),
+        is_mut: false, is_param: false, depth: fe.scope.depth, loop_depth: 0,
+        slot_state: 0, abort_ok: false,
       })!;
       Scope::define(mut_of(fe.scope), bind_name, SymKind::Local(lid), false)!;
     }
@@ -503,7 +519,9 @@ let emit_loop = func(le: LoopExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ Oo
     let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
     let nm: Slice(u8) = span_str(lp.name);
     fe.locals.push(LocalInfo {
-      name: nm, ty: pt, slot: slot, is_mut: true, is_param: false, depth: fe.scope.depth, slot_state: 0,
+      name: nm, ty: pt, slot: slot, drop_flag: none_vid(),
+      is_mut: true, is_param: false, depth: fe.scope.depth, loop_depth: 0,
+      slot_state: 0, abort_ok: false,
     })!;
     Scope::define(mut_of(fe.scope), nm, SymKind::Local(lid), false)!;
     continue (i + 1);
@@ -564,7 +582,17 @@ pub {
       Cast(c) => emit_cast(c, sp)!,
       Field(fx) => emit_field(fx, sp)!,
       Index(ix) => emit_index(ix, sp)!,
-      Reloc(inner) => check_expr(inner, want)!,
+      Reloc(inner) => {
+        if let Ident(isp) = Ast::expr_at(fe.ast, inner) {
+          if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+            if let Local(lid) = sym.kind { slot_reloc(lid, sp)!; }
+          }
+        }
+        check_expr(inner, want)!
+      },
+      Perform(pe) => emit_perform(pe, sp)!,
+      Handle(he) => emit_handle(he, sp, want)!,
+      ContextBlock(cb) => emit_ctx_block(cb, sp, want)!,
       StructLit(sl) => emit_struct_lit(sl, sp)!,
       If(ie) => emit_if(ie, sp, want)!,
       Match(me) => emit_match(me, sp, want)!,
@@ -587,7 +615,11 @@ pub {
       },
       ArrayLit(r) => {
         if r.len == 0 { return val_void(); }
-        let v0: Val = check_expr(fe.ast.expr_lists.get(r.start as u64), no_ty())!;
+        let ew: Option(TypeId) = match want {
+          Some(wt) => match ty_at(wt) { Array(a) => some_ty(a.elem), _ => no_ty() },
+          None => no_ty(),
+        };
+        let v0: Val = check_expr(fe.ast.expr_lists.get(r.start as u64), ew)!;
         let aty: TypeId = mk_array(v0.ty, r.len as u64)!;
         let slot: ValId = alloc_local_slot(aty)!;
         let esz: u64 = ty_size(v0.ty) as u64;

@@ -1,0 +1,229 @@
+// Frontend2 L3d: Type capabilities, function-local ownership state machine & Drop emission.
+
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("frontend2::lex")::{ Span };
+use import("kernel::ir::model")::{ Ty, Op };
+use import("kernel::ir::builder")::{ ValId, IfToken, ProcBuilder };
+use import("frontend2::state")::{
+  TypeId, FnId, LocalId, FeErrKind, FeFail, TyKind, StructInfo, FieldInfo,
+  EnumInfo, VariantInfo, FnInfo, LocalInfo, fe, fail, fail_detail, none_vid,
+  CAP_COPY, CAP_ZERO, CAP_RELOC, CAP_LINEAR,
+};
+use import("frontend2::types")::{ ty_at };
+
+pub {
+  let SLOT_UNINIT: u8 = 0;
+  let SLOT_LIVE: u8 = 1;
+  let SLOT_MAYBE: u8 = 2;
+  let SLOT_MOVED: u8 = 3;
+
+  let ty_caps = func(t: TypeId) @{ fe } -> u8 {
+    let idx: u64 = t.idx as u64;
+    if idx >= fe.ty_caps.len() { return CAP_COPY | CAP_ZERO | CAP_RELOC; }
+    let c: u8 = fe.ty_caps.get(idx);
+    if c != 0 { return c; }
+    // Guard against recursive types
+    fe.ty_caps.set(idx, CAP_RELOC);
+    let mut caps: u8 = match ty_at(t) {
+      Void | Bool | Int(_) | Float(_) | FnPtr(_) | Simd(_) | RawPtr | Opaque(_) => CAP_COPY | CAP_ZERO | CAP_RELOC,
+      Ref(_) | Mut(_) | Uninit(_) | Fn(_) | TypeMeta => CAP_COPY | CAP_RELOC,
+      Never => CAP_RELOC,
+      Array(a) => ty_caps(a.elem),
+      Struct(sidx) => {
+        let si: StructInfo = fe.structs.get(sidx as u64);
+        let mut ac: bool = true;
+        let mut az: bool = true;
+        let mut ar: bool = !si.no_reloc;
+        let mut al: bool = false;
+        loop (i: u32 = 0) {
+          if i >= si.fields.len { break; }
+          let fc: u8 = ty_caps(fe.fields.get((si.fields.start + i) as u64).ty);
+          if (fc & CAP_COPY) == 0 { ac := false; }
+          if (fc & CAP_ZERO) == 0 { az := false; }
+          if (fc & CAP_RELOC) == 0 { ar := false; }
+          if (fc & CAP_LINEAR) != 0 { al := true; }
+          continue (i + 1);
+        };
+        let mut sc: u8 = (if ac { CAP_COPY } else { 0 }) | (if az { CAP_ZERO } else { 0 })
+          | (if ar { CAP_RELOC } else { 0 }) | (if al { CAP_LINEAR } else { 0 });
+        if let Some(dfid) = si.drop_fn {
+          sc := sc & (~CAP_COPY);
+          if (dfid.idx as u64) < fe.fn_eff_ranges.len() {
+            if fe.fn_eff_ranges.get(dfid.idx as u64).len > 0 { sc := sc | CAP_LINEAR; }
+          }
+        }
+        sc
+      },
+      Enum(eidx) => {
+        let ei: EnumInfo = fe.enums.get(eidx as u64);
+        let mut ac: bool = true;
+        let mut ar: bool = !ei.no_reloc;
+        let mut al: bool = false;
+        loop (i: u32 = 0) {
+          if i >= ei.variants.len { break; }
+          let vi: VariantInfo = fe.variants.get((ei.variants.start + i) as u64);
+          if let Some(pt) = vi.payload {
+            let pc: u8 = ty_caps(pt);
+            if (pc & CAP_COPY) == 0 { ac := false; }
+            if (pc & CAP_RELOC) == 0 { ar := false; }
+            if (pc & CAP_LINEAR) != 0 { al := true; }
+          }
+          continue (i + 1);
+        };
+        (if ac { CAP_COPY } else { 0 }) | (if ar { CAP_RELOC } else { 0 }) | (if al { CAP_LINEAR } else { 0 })
+      },
+    };
+    fe.ty_caps.set(idx, caps);
+    return caps;
+  };
+
+  let ty_is_copy = func(t: TypeId) @{ fe } -> bool { return (ty_caps(t) & CAP_COPY) != 0; };
+  let ty_is_zeroable = func(t: TypeId) @{ fe } -> bool { return (ty_caps(t) & CAP_ZERO) != 0; };
+  let ty_is_reloc = func(t: TypeId) @{ fe } -> bool { return (ty_caps(t) & CAP_RELOC) != 0; };
+  let ty_is_linear = func(t: TypeId) @{ fe } -> bool { return (ty_caps(t) & CAP_LINEAR) != 0; };
+
+  let slot_init = func(lid: LocalId) @{ fe } !{ OomErr } {
+    let li: LocalInfo = fe.locals.get(lid.idx as u64);
+    if ty_is_copy(li.ty) { return; }
+    let flag: ValId = ProcBuilder::alloca(mut_of(fe.pb), Ty::Bits(8), 1)!;
+    let one: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 1)!;
+    ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), one, flag, 1)!;
+    let mut lm: Mut(LocalInfo) = fe.locals.get_mut(lid.idx as u64);
+    lm.slot_state := SLOT_LIVE;
+    lm.drop_flag := flag;
+    lm.loop_depth := fe.loops.len() as u32;
+    lm.abort_ok := fe.abort_scope > 0;
+  };
+
+  let slot_use_val = func(lid: LocalId, sp: Span) @{ fe } !{ FeFail } {
+    let li: LocalInfo = fe.locals.get(lid.idx as u64);
+    if ty_is_copy(li.ty) { return; }
+    if (li.slot_state == SLOT_MOVED) or (li.slot_state == SLOT_MAYBE) {
+      fail(FeErrKind::UseAfterReloc, sp)!;
+    }
+    fail(FeErrKind::ImplicitReloc, sp)!;
+  };
+
+  let slot_reloc = func(lid: LocalId, sp: Span) @{ fe } !{ OomErr, FeFail } {
+    let li: LocalInfo = fe.locals.get(lid.idx as u64);
+    if !ty_is_reloc(li.ty) { fail(FeErrKind::NoReloc, sp)!; }
+    if ty_is_copy(li.ty) { return; }
+    if (li.slot_state == SLOT_MOVED) or (li.slot_state == SLOT_MAYBE) {
+      fail(FeErrKind::UseAfterReloc, sp)!;
+    }
+    if (fe.loops.len() as u32) > li.loop_depth {
+      fail(FeErrKind::RelocOuterInLoop, sp)!;
+    }
+    if li.drop_flag.id != 0 {
+      let zero: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 0)!;
+      ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), zero, li.drop_flag, 1)!;
+    }
+    let mut lm: Mut(LocalInfo) = fe.locals.get_mut(lid.idx as u64);
+    lm.slot_state := SLOT_MOVED;
+  };
+
+  let slot_check_overwrite = func(lid: LocalId, sp: Span) @{ fe } !{ OomErr, FeFail } {
+    let li: LocalInfo = fe.locals.get(lid.idx as u64);
+    if ty_is_copy(li.ty) { return; }
+    if (li.slot_state == SLOT_LIVE) and ty_is_linear(li.ty) {
+      fail(FeErrKind::OverwriteLinear, sp)!;
+    }
+    if li.slot_state == SLOT_LIVE { emit_drop_local(lid)!; }
+    if li.drop_flag.id != 0 {
+      let one: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 1)!;
+      ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), one, li.drop_flag, 1)!;
+    }
+    let mut lm: Mut(LocalInfo) = fe.locals.get_mut(lid.idx as u64);
+    lm.slot_state := SLOT_LIVE;
+  };
+
+  let slot_push_snap = func() @{ fe } !{ OomErr } -> u64 {
+    let base: u64 = fe.slot_snap.len();
+    let n: u64 = fe.locals.len();
+    loop (i: u64 = 0) {
+      if i >= n { break; }
+      fe.slot_snap.push(fe.locals.get(i).slot_state)!;
+      continue (i + 1);
+    };
+    return base;
+  };
+
+  let slot_restore_snap = func(base: u64, end_i: u64) @{ fe } {
+    let n: u64 = end_i - base;
+    loop (i: u64 = 0) {
+      if (i >= n) or (i >= fe.locals.len()) { break; }
+      let mut lm: Mut(LocalInfo) = fe.locals.get_mut(i);
+      lm.slot_state := fe.slot_snap.get(base + i);
+      continue (i + 1);
+    };
+  };
+
+  let slot_join_snap = func(base: u64, end_i: u64, sp: Span) @{ fe } !{ FeFail } {
+    let n: u64 = end_i - base;
+    loop (i: u64 = 0) {
+      if (i >= n) or (i >= fe.locals.len()) { break; }
+      let sa: u8 = fe.slot_snap.get(base + i);
+      let li: LocalInfo = fe.locals.get(i);
+      let sb: u8 = li.slot_state;
+      if sa != sb {
+        if (sa != SLOT_UNINIT) and (sb != SLOT_UNINIT) {
+          if ty_is_linear(li.ty) { fail(FeErrKind::LinearBranchMismatch, sp)!; }
+          let mut lm: Mut(LocalInfo) = fe.locals.get_mut(i);
+          lm.slot_state := SLOT_MAYBE;
+        }
+      }
+      continue (i + 1);
+    };
+  };
+
+  let emit_drop_local = func(lid: LocalId) @{ fe } !{ OomErr } {
+    let li: LocalInfo = fe.locals.get(lid.idx as u64);
+    let Struct(sidx) = ty_at(li.ty) else { return; };
+    let si: StructInfo = fe.structs.get(sidx as u64);
+    let Some(dfid) = si.drop_fn else { return; };
+    let df: FnInfo = fe.fns.get(dfid.idx as u64);
+    if li.slot_state == SLOT_MAYBE {
+      let fv: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Bits(8), li.drop_flag, 1)!;
+      let z: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 0)!;
+      let cond: ValId = ProcBuilder::binop(mut_of(fe.pb), Op::Ne, Ty::Bits(8), fv, z)!;
+      let tok: IfToken = ProcBuilder::begin_if(mut_of(fe.pb), cond, Ty::Void)!;
+      let arg_arr: Array(ValId, 1) = [li.slot];
+      let _r: ValId = ProcBuilder::call(mut_of(fe.pb), df.proc_id, make_slice(Slice(ValId), ref_of(arg_arr[0]), 1), Ty::Void, false)!;
+      let _e: ValId = ProcBuilder::end_if(mut_of(fe.pb), tok)!;
+    } else if li.slot_state == SLOT_LIVE {
+      let arg_arr: Array(ValId, 1) = [li.slot];
+      let _r: ValId = ProcBuilder::call(mut_of(fe.pb), df.proc_id, make_slice(Slice(ValId), ref_of(arg_arr[0]), 1), Ty::Void, false)!;
+    }
+  };
+
+  let emit_scope_drops = func(min_depth: u32, check_linear: bool, sp: Span) @{ fe } !{ OomErr, FeFail } {
+    let mut i: u64 = fe.locals.len();
+    loop {
+      if i == 0 { break; }
+      i := i - 1;
+      let li: LocalInfo = fe.locals.get(i);
+      if li.depth < min_depth { break; }
+      if !ty_is_copy(li.ty) {
+        if check_linear and (li.slot_state == SLOT_LIVE) and ty_is_linear(li.ty) {
+          fail(FeErrKind::LinearNotConsumed, sp)!;
+        }
+        emit_drop_local(LocalId { idx: i as u32 })!;
+        let mut lm: Mut(LocalInfo) = fe.locals.get_mut(i);
+        lm.slot_state := SLOT_MOVED;
+      }
+    };
+  };
+
+  let check_linear_across_abort = func(sp: Span) @{ fe } !{ FeFail } {
+    let n: u64 = fe.locals.len();
+    loop (i: u64 = 0) {
+      if i >= n { break; }
+      let li: LocalInfo = fe.locals.get(i);
+      if (li.slot_state == SLOT_LIVE) and ty_is_linear(li.ty) and (!li.abort_ok) {
+        fail(FeErrKind::LinearAcrossAbort, sp)!;
+      }
+      continue (i + 1);
+    };
+  };
+};

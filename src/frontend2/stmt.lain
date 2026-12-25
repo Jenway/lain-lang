@@ -25,6 +25,9 @@ use import("frontend2::types")::{
 use import("frontend2::resolve")::{ seed_builtins, populate_root };
 use import("frontend2::expr")::{ check_expr };
 use import("frontend2::call")::{ check_call };
+use import("frontend2::ownership")::{
+  slot_init, slot_use_val, slot_check_overwrite, emit_scope_drops,
+};
 
 let check_assign_target = func(target: ExprId, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
   match Ast::expr_at(fe.ast, target) {
@@ -70,6 +73,11 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
   return match Ast::stmt_at(fe.ast, sid) {
     Let(ls) => {
       let want: Option(TypeId) = match ls.ty { Some(te) => some_ty(resolve_type(te)!), None => no_ty() };
+      if let Ident(isp) = Ast::expr_at(fe.ast, ls.init) {
+        if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+          if let Local(rlid) = sym.kind { slot_use_val(rlid, sp)!; }
+        }
+      }
       let iv: Val = check_expr(ls.init, want)!;
       if iv.diverged { return true; }
       let ty: TypeId = match want {
@@ -81,8 +89,11 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
       let nm: Slice(u8) = span_str(ls.name);
       let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
       fe.locals.push(LocalInfo {
-        name: nm, ty: ty, slot: slot, is_mut: ls.is_mut, is_param: false, depth: fe.scope.depth, slot_state: 0,
+        name: nm, ty: ty, slot: slot, drop_flag: none_vid(),
+        is_mut: ls.is_mut, is_param: false, depth: fe.scope.depth, loop_depth: fe.loops.len() as u32,
+        slot_state: 0, abort_ok: fe.abort_scope > 0,
       })!;
+      slot_init(lid)!;
       Scope::define(mut_of(fe.scope), nm, SymKind::Local(lid), false)!;
       false
     },
@@ -102,7 +113,9 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
         let nm: Slice(u8) = span_str(fe.ast.path_segs.get((tl.names.start + i) as u64));
         let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
         fe.locals.push(LocalInfo {
-          name: nm, ty: fi.ty, slot: slot, is_mut: false, is_param: false, depth: fe.scope.depth, slot_state: 0,
+          name: nm, ty: fi.ty, slot: slot, drop_flag: none_vid(),
+          is_mut: false, is_param: false, depth: fe.scope.depth, loop_depth: 0,
+          slot_state: 0, abort_ok: false,
         })!;
         Scope::define(mut_of(fe.scope), nm, SymKind::Local(lid), false)!;
         continue (i + 1);
@@ -111,6 +124,11 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
     },
     Assign(asgn) => {
       let tv: Val = check_assign_target(asgn.target, sp)!;
+      if let Ident(isp) = Ast::expr_at(fe.ast, asgn.target) {
+        if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+          if let Local(lid) = sym.kind { slot_check_overwrite(lid, sp)!; }
+        }
+      }
       let vv: Val = check_expr(asgn.val, some_ty(tv.ty))!;
       if vv.diverged { return true; }
       if !assign_compat(tv.ty, vv.ty) { fail(FeErrKind::TypeMismatch, sp)!; }
@@ -145,6 +163,11 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
     Return(opt_e) => {
       match opt_e {
         Some(re) => {
+          if let Ident(isp) = Ast::expr_at(fe.ast, re) {
+            if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+              if let Local(rlid) = sym.kind { slot_use_val(rlid, sp)!; }
+            }
+          }
           let rv: Val = check_expr(re, some_ty(fe.cur_ret))!;
           if !rv.diverged {
             if let Some(sret) = fe.cur_sret {
@@ -201,6 +224,12 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
       ProcBuilder::emit_continue(mut_of(fe.pb), lf.tok)!;
       true
     },
+    OnAbort(blk) => {
+      fe.abort_scope := fe.abort_scope + 1;
+      let _v: Val = check_expr(blk, no_ty())!;
+      fe.abort_scope := fe.abort_scope - 1;
+      false
+    },
     _ => false,
   };
 };
@@ -220,6 +249,9 @@ let check_block = func(eid: ExprId, want: Option(TypeId)) @{ fe } !{ OomErr, FeF
   } else {
     match blk.tail { Some(te) => check_expr(te, want)!, None => val_void() }
   };
+  if !diverged {
+    emit_scope_drops(fe.scope.depth, true, Ast::expr_span(fe.ast, eid))!;
+  }
   Scope::pop_scope(mut_of(fe.scope));
   return res;
 };
@@ -249,6 +281,17 @@ let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
   fe.cur_sret_bytes := fi.sret_bytes;
 
   Scope::push_scope(mut_of(fe.scope))!;
+  let prev_mod: u32 = fe.cur_mod;
+  fe.cur_mod := fi.mod_idx;
+  if fi.mod_idx > 0 {
+    let m = fe.mods.get(fi.mod_idx as u64);
+    loop (si: u32 = 0) {
+      if si >= m.syms_len { break; }
+      let e = fe.mod_syms.get((m.syms_start + si) as u64);
+      Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!;
+      continue (si + 1);
+    };
+  }
   let mut pidx: u64 = if agg_ret { 1 } else { 0 };
   loop (i: u32 = 0) {
     if i >= fi.params.len { break; }
@@ -267,13 +310,26 @@ let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
     }
     let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
     fe.locals.push(LocalInfo {
-      name: p.name, ty: p.ty, slot: slot, is_mut: false, is_param: true, depth: fe.scope.depth, slot_state: 0,
+      name: p.name, ty: p.ty, slot: slot, drop_flag: none_vid(),
+      is_mut: false, is_param: true, depth: fe.scope.depth, loop_depth: 0,
+      slot_state: 0, abort_ok: false,
     })!;
+    slot_init(lid)!;
     Scope::define(mut_of(fe.scope), p.name, SymKind::Local(lid), false)!;
     continue (i + 1);
   };
 
+  let eff_base: u64 = fe.cur_effs.len();
+  if (fid.idx as u64) < fe.fn_eff_ranges.len() {
+    let er = fe.fn_eff_ranges.get(fid.idx as u64);
+    loop (ei: u32 = 0) {
+      if ei >= er.len { break; }
+      fe.cur_effs.push(fe.fn_effs.get((er.start + ei) as u64))!;
+      continue (ei + 1);
+    };
+  }
   let bv: Val = check_expr(fi.body_expr, some_ty(fi.ret))!;
+  fe.cur_effs.truncate(eff_base);
   if !bv.diverged {
     if let Some(sret) = fe.cur_sret {
       store_val(sret, bv)!;
@@ -284,6 +340,7 @@ let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
       ProcBuilder::emit_ret(mut_of(fe.pb), load_val(bv)!)!;
     }
   }
+  fe.cur_mod := prev_mod;
   Scope::pop_scope(mut_of(fe.scope));
   fe.in_proc := false;
 

@@ -1,0 +1,118 @@
+// Frontend2 L3e: Unified Effect & Context row definitions, resolution & checking.
+
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{ Ast, Expr, ExprId, IdRange, EffectOp, ContextDecl, Param };
+use import("kernel::ir::builder")::{ DataId };
+use import("frontend2::state")::{
+  TypeId, Range, FeErrKind, FeFail, EffOpInfo, EffDefInfo, CtxDefInfo,
+  SymKind, SymEntry, Scope, fe, fail, span_str,
+};
+use import("frontend2::types")::{ resolve_type };
+
+pub {
+  let RowKind = enum(u8) { Effect, Context };
+
+  let register_effect = func(name: Slice(u8), ops: IdRange, is_pub: bool) @{ fe } !{ OomErr, FeFail } -> u32 {
+    let ostart: u32 = fe.eff_ops.len() as u32;
+    loop (i: u32 = 0) {
+      if i >= ops.len { break; }
+      let op: EffectOp = fe.ast.effect_ops.get((ops.start + i) as u64);
+      let pstart: u32 = fe.tid_lists.len() as u32;
+      loop (pi: u32 = 0) {
+        if pi >= op.params.len { break; }
+        let p: Param = fe.ast.params.get((op.params.start + pi) as u64);
+        fe.tid_lists.push(resolve_type(p.ty)!)!;
+        continue (pi + 1);
+      };
+      let rt: TypeId = match op.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
+      fe.eff_ops.push(EffOpInfo {
+        name: span_str(op.name), params: Range { start: pstart, len: op.params.len }, ret: rt,
+      })!;
+      continue (i + 1);
+    };
+    let eidx: u32 = fe.effs.len() as u32;
+    fe.effs.push(EffDefInfo { name: name, ops: Range { start: ostart, len: ops.len } })!;
+    Scope::define(mut_of(fe.scope), name, SymKind::Eff(eidx), is_pub)!;
+    return eidx;
+  };
+
+  let register_context = func(cd: ContextDecl, is_pub: bool) @{ fe } !{ OomErr, FeFail } -> u32 {
+    let nm: Slice(u8) = span_str(cd.name);
+    let ty: TypeId = resolve_type(cd.ty)!;
+    let cidx: u32 = fe.ctxs.len() as u32;
+    fe.ctxs.push(CtxDefInfo {
+      name: nm, ty: ty, default_expr: cd.default_expr,
+      abi_mode: cd.abi_mode, data_id: DataId { id: 0 }, has_data: false,
+    })!;
+    Scope::define(mut_of(fe.scope), nm, SymKind::Ctx(cidx), is_pub)!;
+    return cidx;
+  };
+
+  let resolve_eff_expr = func(eid: ExprId) @{ fe } !{ FeFail } -> Option(u32) {
+    let sp: Span = Ast::expr_span(fe.ast, eid);
+    return match Ast::expr_at(fe.ast, eid) {
+      Ident(isp) => {
+        if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+          if let Eff(idx) = sym.kind { return Option(u32)::some(idx); }
+        }
+        Option(u32)::none()
+      },
+      Path(r) => {
+        if r.len == 0 { return Option(u32)::none(); }
+        let nm: Slice(u8) = span_str(fe.ast.path_segs.get((r.start + r.len - 1) as u64));
+        if let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) {
+          if let Eff(idx) = sym.kind { return Option(u32)::some(idx); }
+        }
+        Option(u32)::none()
+      },
+      _ => Option(u32)::none(),
+    };
+  };
+
+  let resolve_eff_list = func(effs: IdRange) @{ fe } !{ OomErr, FeFail } -> Range {
+    let start: u32 = fe.fn_effs.len() as u32;
+    loop (i: u32 = 0) {
+      if i >= effs.len { break; }
+      let eid: ExprId = fe.ast.expr_lists.get((effs.start + i) as u64);
+      let oe: Option(u32) = resolve_eff_expr(eid)!;
+      if let Some(idx) = oe { fe.fn_effs.push(idx)!; }
+      continue (i + 1);
+    };
+    return Range { start: start, len: (fe.fn_effs.len() as u32) - start };
+  };
+
+  let eff_allowed = func(eidx: u32) @{ fe } -> bool {
+    loop (i: u64 = 0) {
+      if i >= fe.handled_effs.len() { break; }
+      if fe.handled_effs.get(i) == eidx { return true; }
+      continue (i + 1);
+    };
+    loop (i: u64 = 0) {
+      if i >= fe.cur_effs.len() { break; }
+      if fe.cur_effs.get(i) == eidx { return true; }
+      continue (i + 1);
+    };
+    return false;
+  };
+
+  let check_eff_allowed = func(eidx: u32, sp: Span) @{ fe } !{ FeFail } {
+    if !eff_allowed(eidx) {
+      fail(FeErrKind::UnhandledEffect, sp)!;
+    }
+  };
+
+  let find_eff_op = func(eidx: u32, op_name: Slice(u8)) @{ fe } -> Option(u32) {
+    let ed: EffDefInfo = fe.effs.get(eidx as u64);
+    loop (i: u32 = 0) {
+      if i >= ed.ops.len { break; }
+      if eq(fe.eff_ops.get((ed.ops.start + i) as u64).name, op_name) {
+        return Option(u32)::some(i);
+      }
+      continue (i + 1);
+    };
+    return Option(u32)::none();
+  };
+};

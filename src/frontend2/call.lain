@@ -21,8 +21,10 @@ use import("frontend2::resolve")::{
   BI_REF_OF, BI_MUT_OF, BI_DEREF, BI_NULL_REF, BI_IS_NULL, BI_PTR_CAST,
   BI_PTR_ADD, BI_PTR_SUB, BI_MAKE_SLICE, BI_SIZE_OF, BI_ALIGN_OF,
   BI_ENUM_NAME, BI_INIT_ZERO, BI_READ_UNINIT, BI_WRITE_UNINIT,
-  BI_TRAP, BI_ASSUME, BI_CTZ, BI_BITCAST, mod_lookup, resolve_path,
+  BI_TRAP, BI_ASSUME, BI_CTZ, BI_BITCAST, BI_UNPACK, mod_lookup, resolve_path,
 };
+use import("frontend2::ownership")::{ ty_is_zeroable, slot_reloc };
+use import("frontend2::row")::{ check_eff_allowed };
 
 let eval_e = func(eid: ExprId, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
   let cb = fe.expr_cb;
@@ -109,7 +111,29 @@ let emit_builtin = func(bid: u32, args: IdRange, sp: Span) @{ fe } !{ OomErr, Fe
   }
   if bid == BI_INIT_ZERO {
     if args.len != 1 { fail(FeErrKind::ArityMismatch, sp)!; }
-    let t: TypeId = resolve_type(arg_at(args, 0))!;
+    let a0: ExprId = arg_at(args, 0);
+    // init_zero(u: Mut(Uninit(T))) or init_zero(T)
+    let is_val_arg: bool = match Ast::expr_at(fe.ast, a0) {
+      Ident(isp) => match Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+        Some(s) => match s.kind { Local(_) => true, _ => false },
+        None => false,
+      },
+      _ => false,
+    };
+    if is_val_arg {
+      let uv: Val = eval_e(a0, no_ty())!;
+      let inner: TypeId = match ty_at(uv.ty) {
+        Uninit(t) => t,
+        Mut(m) => match ty_at(m) { Uninit(t) => t, _ => m },
+        _ => uv.ty,
+      };
+      if !ty_is_zeroable(inner) { fail(FeErrKind::InitZeroNotZeroable, sp)!; }
+      let sz: u64 = ty_size(inner) as u64;
+      if sz > 0 { ProcBuilder::memzero(mut_of(fe.pb), load_val(uv)!, sz)!; }
+      return val_of(load_val(uv)!, mk_mut(inner)!);
+    }
+    let t: TypeId = resolve_type(a0)!;
+    if !ty_is_zeroable(t) { fail(FeErrKind::InitZeroNotZeroable, sp)!; }
     if is_agg(t) {
       let slot: ValId = alloc_local_slot(t)!;
       let sz: u64 = ty_size(t) as u64;
@@ -117,6 +141,21 @@ let emit_builtin = func(bid: u32, args: IdRange, sp: Span) @{ fe } !{ OomErr, Fe
       return val_of(slot, t);
     }
     return val_of(ProcBuilder::const_bits(mut_of(fe.pb), ir_ty(t), 0)!, t);
+  }
+  if bid == BI_UNPACK {
+    if args.len != 1 { fail(FeErrKind::ArityMismatch, sp)!; }
+    let a0: ExprId = arg_at(args, 0);
+    if let Ident(isp) = Ast::expr_at(fe.ast, a0) {
+      if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+        if let Local(lid) = sym.kind { slot_reloc(lid, sp)!; }
+      }
+    }
+    let v: Val = eval_e(a0, no_ty())!;
+    if let Struct(sidx) = ty_at(v.ty) {
+      let si = fe.structs.get(sidx as u64);
+      if si.drop_fn.is_some() and (si.def_mod != fe.cur_mod) { fail(FeErrKind::UnpackPrivateDrop, sp)!; }
+    }
+    return v;
   }
   if bid == BI_BITCAST {
     if args.len != 2 { fail(FeErrKind::ArityMismatch, sp)!; }
@@ -171,6 +210,14 @@ let emit_enum_ctor = func(etid: TypeId, eidx: u32, vname: Slice(u8), args: IdRan
 
 let emit_direct_call = func(fid: FnId, args: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
   let fi: FnInfo = fe.fns.get(fid.idx as u64);
+  if (fid.idx as u64) < fe.fn_eff_ranges.len() {
+    let er = fe.fn_eff_ranges.get(fid.idx as u64);
+    loop (ei: u32 = 0) {
+      if ei >= er.len { break; }
+      check_eff_allowed(fe.fn_effs.get((er.start + ei) as u64), sp)!;
+      continue (ei + 1);
+    };
+  }
   if args.len != fi.params.len { fail(FeErrKind::ArityMismatch, sp)!; }
   let abase: u64 = fe.val_buf.len();
   let agg_ret: bool = is_agg(fi.ret);
