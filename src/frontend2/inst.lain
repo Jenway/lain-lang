@@ -9,7 +9,7 @@ use import("frontend2::ast")::{ Ast, DeclId, Expr, ExprId, Stmt, FuncExpr, Param
 use import("kernel::ir::builder")::{ ProcId };
 use import("frontend2::state")::{
   TypeId, FnId, Range, FeErrKind, FeFail, CtVal, ModInfo, FnInfo, FnParamInfo,
-  GenericDef, GenericInst, SymKind, SymEntry, HashIndex, Scope, fe, fail, span_str, no_rng, void_tid,
+  GenericDef, GenericInst, SymKind, SymEntry, HashIndex, Scope, fe, fail, span_str, void_tid,
 };
 use import("frontend2::types")::{ resolve_type, ty_at, strip_refs };
 use import("frontend2::eval")::{ eval_ct, ct_bind };
@@ -19,42 +19,56 @@ let is_meta_ty_name = func(w: Slice(u8)) -> bool {
   return eq(w, "Type") or eq(w, "Module") or eq(w, "Sig")
     or eq(w, "Effect") or eq(w, "EffectRow") or eq(w, "ContextRow");
 };
-
+let is_meta_expr = func(eid: ExprId) @{ fe } -> bool {
+  return match Ast::expr_at(fe.ast, eid) { Ident(isp) => is_meta_ty_name(span_str(isp)), _ => false };
+};
 let ct_key = func(v: CtVal) -> u64 {
   return match v {
-    Void => 1,
-    Bool(b) => if b { 2 } else { 3 },
-    Int(n) => (1 << 56) ^ n,
-    Float(bits) => (2 << 56) ^ bits,
-    Type(t) => (3 << 56) | (t.idx as u64),
-    Mod(m) => (4 << 56) | (m as u64),
-    Sig(s) => (5 << 56) | (s as u64),
-    Eff(e) => (6 << 56) | (e as u64),
-    _ => 7,
+    Void => 1, Bool(b) => if b { 2 } else { 3 },
+    Int(n) => (1 << 56) ^ n, Float(bits) => (2 << 56) ^ bits,
+    Type(t) => (3 << 56) | (t.idx as u64), Mod(m) => (4 << 56) | (m as u64),
+    Sig(s) => (5 << 56) | (s as u64), Eff(e) => (6 << 56) | (e as u64), _ => 7,
   };
 };
-
 let extract_ret_expr = func(body: ExprId) @{ fe } -> ExprId {
   let Block(blk) = Ast::expr_at(fe.ast, body) else { return body; };
   if let Some(te) = blk.tail { return te; }
   if blk.stmts.len > 0 {
     let last_sid = fe.ast.stmt_lists.get((blk.stmts.start + blk.stmts.len - 1) as u64);
-    if let Return(opt_re) = Ast::stmt_at(fe.ast, last_sid) {
-      if let Some(re) = opt_re { return re; }
-    }
+    if let Return(opt_re) = Ast::stmt_at(fe.ast, last_sid) { if let Some(re) = opt_re { return re; } }
   }
   return body;
 };
-
+let bind_ct_val = func(nm: Slice(u8), v: CtVal, bind_ct: bool) @{ fe } !{ OomErr } {
+  match v {
+    Type(tid) => Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), false)!,
+    Mod(midx) => Scope::define(mut_of(fe.scope), nm, SymKind::Mod(midx), false)!,
+    Sig(sidx) => Scope::define(mut_of(fe.scope), nm, SymKind::Sig(sidx), false)!,
+    Eff(eidx) => Scope::define(mut_of(fe.scope), nm, SymKind::Eff(eidx), false)!,
+    _ => { if bind_ct { ct_bind(nm, v)!; } },
+  }
+};
+let cache_inst = func(gidx: u32, key: u64, r: CtVal) @{ fe } !{ OomErr } -> CtVal {
+  let iidx: u32 = fe.insts.len() as u32;
+  fe.insts.push(GenericInst { gidx: gidx, res: r })!;
+  HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+  return r;
+};
+let lookup_mod_sym = func(midx: u32, name: Slice(u8)) @{ fe } -> Option(SymEntry) {
+  let m: ModInfo = fe.mods.get(midx as u64);
+  loop (si: u32 = 0) {
+    if si >= m.syms_len { break; }
+    let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
+    if eq(e.name, name) { return Option(SymEntry)::some(e); }
+    continue (si + 1);
+  };
+  return Option(SymEntry)::none();
+};
 let push_mod_parents = func(midx: u32) @{ fe } !{ OomErr } {
   if midx == 0 { return; }
   let mut chain: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
   let mut cur: i32 = midx as i32;
-  loop {
-    if cur <= 0 { break; }
-    chain.push(cur as u32)!;
-    cur := fe.mods.get(cur as u64).parent;
-  };
+  loop { if cur <= 0 { break; } chain.push(cur as u32)!; cur := fe.mods.get(cur as u64).parent; };
   let mut ci: u64 = chain.len();
   loop {
     if ci == 0 { break; }
@@ -63,22 +77,84 @@ let push_mod_parents = func(midx: u32) @{ fe } !{ OomErr } {
     loop (si: u32 = 0) {
       if si >= m.syms_len { break; }
       let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
-      Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!;
-      continue (si + 1);
+      Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!; continue (si + 1);
     };
+  };
+};
+let eval_default_in_mod = func(def_e: ExprId, midx: u32) @{ fe } !{ OomErr, FeFail } -> CtVal {
+  Scope::push_scope(mut_of(fe.scope))!; push_mod_parents(midx)!;
+  let v: CtVal = eval_ct(def_e)!; Scope::pop_scope(mut_of(fe.scope)); return v;
+};
+let lookup_call_wit = func(call_wits: IdRange, wnm: Slice(u8)) @{ fe } !{ OomErr, FeFail } -> Option(CtVal) {
+  loop (ci: u32 = 0) {
+    if ci >= call_wits.len { break; }
+    let fi = fe.ast.inits.get((call_wits.start + ci) as u64);
+    if eq(span_str(fi.name), wnm) { return Option(CtVal)::some(eval_ct(fi.val)!); }
+    continue (ci + 1);
+  };
+  return Option(CtVal)::none();
+};
+let lookup_caller_mod = func(wnm: Slice(u8)) @{ fe } -> Option(CtVal) {
+  if let Some(csym) = Scope::lookup(ref_of(fe.scope), wnm) {
+    if let Mod(cm) = csym.kind { return Option(CtVal)::some(CtVal::Mod(cm)); }
+  }
+  return Option(CtVal)::none();
+};
+let copy_scope_syms = func(from: u64, to: u64) @{ fe } !{ OomErr } {
+  loop (i: u64 = from) {
+    if i >= to { break; }
+    fe.mod_syms.push(fe.scope.entries.get(i))!; continue (i + 1);
+  };
+};
+let find_callee_generic = func(callee: ExprId) @{ fe } -> Option(u32) {
+  match Ast::expr_at(fe.ast, callee) {
+    Ident(isp) => {
+      if let Some(s) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+        if let GenericFn(gi) = s.kind { return Option(u32)::some(gi); }
+      }
+    },
+    Field(fx) => {
+      if let Ident(bsp) = Ast::expr_at(fe.ast, fx.base) {
+        if let Some(bs) = Scope::lookup(ref_of(fe.scope), span_str(bsp)) {
+          if let Mod(midx) = bs.kind {
+            if let Some(e) = lookup_mod_sym(midx, span_str(fx.field)) {
+              if let GenericFn(gi) = e.kind { return Option(u32)::some(gi); }
+            }
+          }
+        }
+      }
+    },
+    _ => {},
+  }
+  return Option(u32)::none();
+};
+let collect_ctx_ids = func(contexts: IdRange, out: Mut(Vec(u32))) @{ fe } !{ OomErr } {
+  loop (ci: u32 = 0) {
+    if ci >= contexts.len { break; }
+    let cb = fe.ast.ctx_binds.get((contexts.start + ci) as u64);
+    if let Some(csym) = Scope::lookup(ref_of(fe.scope), span_str(cb.name)) {
+      if let Ctx(cidx) = csym.kind { out.push(cidx)!; }
+      else if let CtxRow(cr) = csym.kind {
+        loop (ri: u32 = 0) {
+          if ri >= cr.len { break; }
+          out.push(fe.fn_ctxs.get((cr.start + ri) as u64))!; continue (ri + 1);
+        };
+      }
+    }
+    continue (ci + 1);
   };
 };
 
 pub {
   let is_generic_func = func(fne: FuncExpr) @{ fe } -> bool {
     if fne.witnesses.len > 0 { return true; }
-    // Check if any context in @{ ... } carries staged witnesses (e.g. clock -> wait, allocator -> oom)
     loop (ci: u32 = 0) {
       if ci >= fne.contexts.len { break; }
       let cb = fe.ast.ctx_binds.get((fne.contexts.start + ci) as u64);
       if let Some(csym) = Scope::lookup(ref_of(fe.scope), span_str(cb.name)) {
         if let Ctx(cidx) = csym.kind {
-          if fe.ctxs.get(cidx as u64).staged_wits.len > 0 { return true; }
+          let cdi = fe.ctxs.get(cidx as u64);
+          if cdi.staged_wits.len > 0 { return true; }
         } else if let CtxRow(cr) = csym.kind {
           loop (ri: u32 = 0) {
             if ri >= cr.len { break; }
@@ -89,23 +165,17 @@ pub {
       }
       continue (ci + 1);
     };
-    if let Some(re) = fne.ret_ty {
-      if let Ident(isp) = Ast::expr_at(fe.ast, re) {
-        if is_meta_ty_name(span_str(isp)) { return true; }
-      }
-    }
+    if let Some(re) = fne.ret_ty { if is_meta_expr(re) { return true; } }
     loop (i: u32 = 0) {
       if i >= fne.params.len { break; }
-      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
-      if let Ident(isp) = Ast::expr_at(fe.ast, p.ty) {
-        if is_meta_ty_name(span_str(isp)) { return true; }
-      }
+      if is_meta_param(fe.ast.params.get((fne.params.start + i) as u64)) { return true; }
       continue (i + 1);
     };
     return false;
   };
-
-  let register_generic = func(name: Slice(u8), did: DeclId, fexpr: ExprId, is_pub: bool) @{ fe } !{ OomErr } -> u32 {
+  let register_generic = func(name: Slice(u8), did: DeclId, fexpr: ExprId, is_pub: bool)
+    @{ fe } !{ OomErr } -> u32
+  {
     let gidx: u32 = fe.generics.len() as u32;
     fe.generics.push(GenericDef {
       name: name, decl_id: did, func_expr: fexpr, mod_idx: fe.cur_mod, is_pub: is_pub,
@@ -113,213 +183,101 @@ pub {
     Scope::define(mut_of(fe.scope), name, SymKind::GenericFn(gidx), is_pub)!;
     return gidx;
   };
-
   let hash_inst = func(gidx: u32, args: Slice(CtVal)) -> u64 {
     let mut h: u64 = (14695981039346656037 ^ ((gidx as u64) + 1)) * 1099511628211;
     h := (h ^ args.len) * 1099511628211;
     loop (i: u64 = 0) {
       if i >= args.len { break; }
-      h := (h ^ ct_key(args[i])) * 1099511628211;
-      continue (i + 1);
+      h := (h ^ ct_key(args[i])) * 1099511628211; continue (i + 1);
     };
     return if h == 0 { 1 } else { h };
   };
-
-  let instantiate_generic = func(gidx: u32, arg_exprs: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> CtVal {
+  let instantiate_generic = func(gidx: u32, arg_exprs: IdRange, sp: Span)
+    @{ fe } !{ OomErr, FeFail } -> CtVal
+  {
     let gd: GenericDef = fe.generics.get(gidx as u64);
     let Func(fne) = Ast::expr_at(fe.ast, gd.func_expr) else { fail(FeErrKind::Unsupported, sp)!; };
     let mut args: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
     loop (i: u32 = 0) {
       if i >= arg_exprs.len { break; }
-      args.push(eval_ct(fe.ast.expr_lists.get((arg_exprs.start + i) as u64))!)!;
-      continue (i + 1);
+      args.push(eval_ct(fe.ast.expr_lists.get((arg_exprs.start + i) as u64))!)!; continue (i + 1);
     };
     let key: u64 = hash_inst(gidx, args.as_slice());
-    if let Some(iidx) = HashIndex::get(ref_of(fe.inst_idx), key) {
-      return fe.insts.get(iidx as u64).res;
-    }
-
-    let prev_mod: u32 = fe.cur_mod;
-    fe.cur_mod := gd.mod_idx;
-    Scope::push_scope(mut_of(fe.scope))!;
-    push_mod_parents(gd.mod_idx)!;
-    // Bind generic params
+    if let Some(iidx) = HashIndex::get(ref_of(fe.inst_idx), key) { return fe.insts.get(iidx as u64).res; }
+    let prev_mod: u32 = fe.cur_mod; fe.cur_mod := gd.mod_idx;
+    Scope::push_scope(mut_of(fe.scope))!; push_mod_parents(gd.mod_idx)!;
     let gp_start: u64 = fe.scope.entries.len();
     loop (i: u32 = 0) {
       if (i >= fne.params.len) or ((i as u64) >= args.len()) { break; }
       let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
-      let pnm: Slice(u8) = span_str(p.name);
-      let arg_v: CtVal = args.get(i as u64);
-      match arg_v {
-        Type(tid) => Scope::define(mut_of(fe.scope), pnm, SymKind::Type(tid), false)!,
-        Mod(midx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Mod(midx), false)!,
-        Sig(sidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Sig(sidx), false)!,
-        Eff(eidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Eff(eidx), false)!,
-        _ => ct_bind(pnm, arg_v)!,
-      }
-      continue (i + 1);
+      bind_ct_val(span_str(p.name), args.get(i as u64), true)!; continue (i + 1);
     };
-    // Execute prelude `let` statements before `return module { ... };` (e.g., ThinVec's `let Buf = HeaderBuffer(...)`)
     if let Block(fblk) = Ast::expr_at(fe.ast, fne.body) {
-      let mut si: u32 = 0;
-      loop {
+      loop (si: u32 = 0) {
         if si >= fblk.stmts.len { break; }
         let sid = fe.ast.stmt_lists.get((fblk.stmts.start + si) as u64);
-        if let Let(ls) = Ast::stmt_at(fe.ast, sid) {
-          let lv: CtVal = eval_ct(ls.init)!;
-          let lnm: Slice(u8) = span_str(ls.name);
-          match lv {
-            Type(tid) => Scope::define(mut_of(fe.scope), lnm, SymKind::Type(tid), false)!,
-            Mod(midx) => Scope::define(mut_of(fe.scope), lnm, SymKind::Mod(midx), false)!,
-            Sig(sidx) => Scope::define(mut_of(fe.scope), lnm, SymKind::Sig(sidx), false)!,
-            Eff(eidx) => Scope::define(mut_of(fe.scope), lnm, SymKind::Eff(eidx), false)!,
-            _ => ct_bind(lnm, lv)!,
-          }
-        }
-        si := si + 1;
+        if let Let(ls) = Ast::stmt_at(fe.ast, sid) { bind_ct_val(span_str(ls.name), eval_ct(ls.init)!, true)!; }
+        continue (si + 1);
       };
     }
-    let gp_end: u64 = fe.scope.entries.len();
-
-    let ret_e: ExprId = extract_ret_expr(fne.body);
+    let gp_end: u64 = fe.scope.entries.len(); let ret_e: ExprId = extract_ret_expr(fne.body);
     let res: CtVal = match Ast::expr_at(fe.ast, ret_e) {
       Call(rcl) => {
-        let mut sub_g: Option(u32) = Option(u32)::none();
-        match Ast::expr_at(fe.ast, rcl.callee) {
-          Ident(isp) => {
-            if let Some(s) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
-              if let GenericFn(gi) = s.kind { sub_g := Option(u32)::some(gi); }
-            }
-          },
-          Field(fx) => {
-            if let Ident(bsp) = Ast::expr_at(fe.ast, fx.base) {
-              if let Some(bs) = Scope::lookup(ref_of(fe.scope), span_str(bsp)) {
-                if let Mod(midx) = bs.kind {
-                  let m = fe.mods.get(midx as u64);
-                  let fnm: Slice(u8) = span_str(fx.field);
-                  loop (si: u32 = 0) {
-                    if si >= m.syms_len { break; }
-                    let e = fe.mod_syms.get((m.syms_start + si) as u64);
-                    if eq(e.name, fnm) {
-                      if let GenericFn(gi) = e.kind { sub_g := Option(u32)::some(gi); }
-                      break;
-                    }
-                    continue (si + 1);
-                  };
-                }
-              }
-            }
-          },
-          _ => {},
-        }
-        if let Some(sgi) = sub_g {
-          let r: CtVal = instantiate_generic(sgi, rcl.args, sp)!;
-          let iidx: u32 = fe.insts.len() as u32;
-          fe.insts.push(GenericInst { gidx: gidx, res: r })!;
-          HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
-          r
-        } else {
-          let tid: TypeId = resolve_type(ret_e)!;
-          let r: CtVal = CtVal::Type(tid);
-          let iidx: u32 = fe.insts.len() as u32;
-          fe.insts.push(GenericInst { gidx: gidx, res: r })!;
-          HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
-          r
-        }
+        let r: CtVal = if let Some(sgi) = find_callee_generic(rcl.callee) {
+          instantiate_generic(sgi, rcl.args, sp)!
+        } else { CtVal::Type(resolve_type(ret_e)!) };
+        cache_inst(gidx, key, r)!
       },
       ModuleLit(mdecls) => {
         let midx: u32 = fe.mods.len() as u32;
-        fe.mods.push(ModInfo { name: gd.name, parent: gd.mod_idx as i32, decls: mdecls, syms_start: 0, syms_len: 0 })!;
-        let r: CtVal = CtVal::Mod(midx);
-        let iidx: u32 = fe.insts.len() as u32;
-        fe.insts.push(GenericInst { gidx: gidx, res: r })!;
-        HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
-        let pop_cb = fe.pop_mod_cb;
-        pop_cb(midx, mdecls)!;
-        // Append generic param bindings into instantiated module's syms for method bodies
-        loop (gi: u64 = gp_start) {
-          if gi >= gp_end { break; }
-          fe.mod_syms.push(fe.scope.entries.get(gi))!;
-          continue (gi + 1);
-        };
+        fe.mods.push(ModInfo {
+          name: gd.name, parent: gd.mod_idx as i32, decls: mdecls, syms_start: 0, syms_len: 0,
+        })!;
+        let r: CtVal = cache_inst(gidx, key, CtVal::Mod(midx))!;
+        let pop_cb = fe.pop_mod_cb; pop_cb(midx, mdecls)!;
+        copy_scope_syms(gp_start, gp_end)!;
         let mut mm: Mut(ModInfo) = fe.mods.get_mut(midx as u64);
-        mm.syms_len := mm.syms_len + ((gp_end - gp_start) as u32);
-        r
+        mm.syms_len := mm.syms_len + ((gp_end - gp_start) as u32); r
       },
-      EffectLit(ops) => {
-        let eidx: u32 = register_effect(gd.name, ops, false)!;
-        let r: CtVal = CtVal::Eff(eidx);
-        let iidx: u32 = fe.insts.len() as u32;
-        fe.insts.push(GenericInst { gidx: gidx, res: r })!;
-        HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
-        r
-      },
-      _ => {
-        let tid: TypeId = resolve_type(ret_e)!;
-        let r: CtVal = CtVal::Type(tid);
-        let iidx: u32 = fe.insts.len() as u32;
-        fe.insts.push(GenericInst { gidx: gidx, res: r })!;
-        HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
-        r
-      },
+      EffectLit(ops) => cache_inst(gidx, key, CtVal::Eff(register_effect(gd.name, ops, false)!))!,
+      _ => cache_inst(gidx, key, CtVal::Type(resolve_type(ret_e)!))!,
     };
-    Scope::pop_scope(mut_of(fe.scope));
-    fe.cur_mod := prev_mod;
-    return res;
+    Scope::pop_scope(mut_of(fe.scope)); fe.cur_mod := prev_mod; return res;
   };
-
-  let is_meta_param = func(p: Param) @{ fe } -> bool {
-    return match Ast::expr_at(fe.ast, p.ty) {
-      Ident(isp) => is_meta_ty_name(span_str(isp)),
-      _ => false,
-    };
-  };
-
-let infer_ty_from_param = func(wnm: Slice(u8), pty: ExprId, arg_ty: TypeId) @{ fe } -> Option(TypeId) {
-  return match Ast::expr_at(fe.ast, pty) {
-    Ident(isp) => if eq(span_str(isp), wnm) { Option(TypeId)::some(arg_ty) } else { Option(TypeId)::none() },
-    Call(cl) => {
-      if cl.args.len != 1 { return Option(TypeId)::none(); }
-      let a0: ExprId = fe.ast.expr_lists.get(cl.args.start as u64);
-      let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) { Ident(isp) => span_str(isp), _ => "" };
-      if eq(cname, "Ref") or eq(cname, "Mut") or eq(cname, "Uninit") {
-        let inner: TypeId = strip_refs(arg_ty);
-        infer_ty_from_param(wnm, a0, inner)
-      } else if eq(cname, "Slice") or eq(cname, "MutSlice") {
-        if let Struct(si) = ty_at(strip_refs(arg_ty)) {
-          let sinfo = fe.structs.get(si as u64);
-          if sinfo.is_slice or sinfo.is_mut_slice {
-            let elem: TypeId = strip_refs(fe.fields.get(sinfo.fields.start as u64).ty);
-            return infer_ty_from_param(wnm, a0, elem);
+  let is_meta_param = func(p: Param) @{ fe } -> bool { return is_meta_expr(p.ty); };
+  let infer_ty_from_param = func(wnm: Slice(u8), pty: ExprId, arg_ty: TypeId) @{ fe } -> Option(TypeId) {
+    return match Ast::expr_at(fe.ast, pty) {
+      Ident(isp) => if eq(span_str(isp), wnm) { Option(TypeId)::some(arg_ty) } else { Option(TypeId)::none() },
+      Call(cl) => {
+        if cl.args.len != 1 { return Option(TypeId)::none(); }
+        let a0: ExprId = fe.ast.expr_lists.get(cl.args.start as u64);
+        let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) { Ident(isp) => span_str(isp), _ => "" };
+        if eq(cname, "Ref") or eq(cname, "Mut") or eq(cname, "Uninit") {
+          infer_ty_from_param(wnm, a0, strip_refs(arg_ty))
+        } else if eq(cname, "Slice") or eq(cname, "MutSlice") {
+          if let Struct(si) = ty_at(strip_refs(arg_ty)) {
+            let sinfo = fe.structs.get(si as u64);
+            if sinfo.is_slice or sinfo.is_mut_slice {
+              return infer_ty_from_param(wnm, a0, strip_refs(fe.fields.get(sinfo.fields.start as u64).ty));
+            }
           }
-        }
-        Option(TypeId)::none()
-      } else { Option(TypeId)::none() }
-    },
-    _ => Option(TypeId)::none(),
-  };
-};
-
-let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
-  let mut mi: u64 = fe.mods.len();
-  loop {
-    if mi == 0 { break; }
-    mi := mi - 1;
-    let m = fe.mods.get(mi);
-    loop (si: u32 = 0) {
-      if si >= m.syms_len { break; }
-      let e = fe.mod_syms.get((m.syms_start + si) as u64);
-      if eq(e.name, "Self") {
-        if let Type(t) = e.kind {
-          if t.idx == want_self.idx { return Option(u32)::some(mi as u32); }
-        }
-      }
-      continue (si + 1);
+          Option(TypeId)::none()
+        } else { Option(TypeId)::none() }
+      },
+      _ => Option(TypeId)::none(),
     };
   };
-  return Option(u32)::none();
-};
-
+  let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
+    let mut mi: u64 = fe.mods.len();
+    loop {
+      if mi == 0 { break; }
+      mi := mi - 1;
+      if let Some(e) = lookup_mod_sym(mi as u32, "Self") {
+        if let Type(t) = e.kind { if t.idx == want_self.idx { return Option(u32)::some(mi as u32); } }
+      }
+    };
+    return Option(u32)::none();
+  };
   let instantiate_generic_fn = func(
     gidx: u32, arg_exprs: IdRange, call_wits: IdRange, arg_tys: Slice(TypeId), sp: Span
   ) @{ fe } !{ OomErr, FeFail } -> FnId {
@@ -328,35 +286,21 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
     let mut ct_args: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
     loop (i: u32 = 0) {
       if (i >= fne.params.len) or (i >= arg_exprs.len) { break; }
-      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
-      if is_meta_param(p) {
+      if is_meta_param(fe.ast.params.get((fne.params.start + i) as u64)) {
         ct_args.push(eval_ct(fe.ast.expr_lists.get((arg_exprs.start + i) as u64))!)!;
       }
       continue (i + 1);
     };
     let n_meta: u64 = ct_args.len();
-    // Resolve witnesses in caller scope (for explicit ?{ W: Impl }) or via arg_tys inference
     let mut first_inferred_ty: Option(TypeId) = Option(TypeId)::none();
     loop (wi: u32 = 0) {
       if wi >= fne.witnesses.len { break; }
       let wp = fe.ast.witnesses.get((fne.witnesses.start + wi) as u64);
       let wnm: Slice(u8) = span_str(wp.name);
-      let mut resolved: Option(CtVal) = Option(CtVal)::none();
-      // 1. Explicit witness argument ?{ wnm: expr }
-      loop (ci: u32 = 0) {
-        if ci >= call_wits.len { break; }
-        let fi = fe.ast.inits.get((call_wits.start + ci) as u64);
-        if eq(span_str(fi.name), wnm) {
-          resolved := Option(CtVal)::some(eval_ct(fi.val)!);
-          break;
-        }
-        continue (ci + 1);
-      };
-      // 2. Infer Type witness from runtime argument types
+      let mut resolved: Option(CtVal) = lookup_call_wit(call_wits, wnm)!;
       if resolved.is_none() {
         let is_ty_w: bool = match Ast::expr_at(fe.ast, wp.sig_expr) {
-          Ident(isp) => eq(span_str(isp), "Type"),
-          _ => false,
+          Ident(isp) => eq(span_str(isp), "Type"), _ => false,
         };
         if is_ty_w {
           let mut rpi: u64 = 0;
@@ -364,9 +308,9 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
             if (pi >= fne.params.len) or (rpi >= arg_tys.len) { break; }
             let p: Param = fe.ast.params.get((fne.params.start + pi) as u64);
             if !is_meta_param(p) {
-              if let Some(inferred) = infer_ty_from_param(wnm, p.ty, arg_tys[rpi]) {
-                resolved := Option(CtVal)::some(CtVal::Type(inferred));
-                if first_inferred_ty.is_none() { first_inferred_ty := Option(TypeId)::some(inferred); }
+              if let Some(inf) = infer_ty_from_param(wnm, p.ty, arg_tys[rpi]) {
+                resolved := Option(CtVal)::some(CtVal::Type(inf));
+                if first_inferred_ty.is_none() { first_inferred_ty := Option(TypeId)::some(inf); }
                 break;
               }
               rpi := rpi + 1;
@@ -375,49 +319,23 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
           };
           if resolved.is_none() { resolved := Option(CtVal)::some(CtVal::Type(fe.t_raw)); }
         } else {
-          // Inherit active witness override from caller scope if present
-          if let Some(csym) = Scope::lookup(ref_of(fe.scope), wnm) {
-            if let Mod(cm) = csym.kind { resolved := Option(CtVal)::some(CtVal::Mod(cm)); }
-          }
+          resolved := lookup_caller_mod(wnm);
           if resolved.is_none() {
             if let Some(def_e) = wp.default_expr {
-              Scope::push_scope(mut_of(fe.scope))!;
-              push_mod_parents(gd.mod_idx)!;
-              resolved := Option(CtVal)::some(eval_ct(def_e)!);
-              Scope::pop_scope(mut_of(fe.scope));
+              resolved := Option(CtVal)::some(eval_default_in_mod(def_e, gd.mod_idx)!);
             } else if let Some(ft) = first_inferred_ty {
-              if let Some(im) = find_impl_mod_for_ty(ft) {
-                resolved := Option(CtVal)::some(CtVal::Mod(im));
-              }
+              if let Some(im) = find_impl_mod_for_ty(ft) { resolved := Option(CtVal)::some(CtVal::Mod(im)); }
             }
           }
         }
       }
-      ct_args.push(match resolved { Some(v) => v, None => CtVal::Void })!;
-      continue (wi + 1);
+      ct_args.push(match resolved { Some(v) => v, None => CtVal::Void })!; continue (wi + 1);
     };
-    // Also collect staged context witnesses (from @{ ctx } where ctx has ?{ w: Sig = Def })
     let n_wits: u64 = ct_args.len() - n_meta;
     let mut staged_names: Vec(Slice(u8)) = Vec(Slice(u8))::with_alloc(fe.alloc);
     let mut ctx_ids: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
-    Scope::push_scope(mut_of(fe.scope))!;
-    push_mod_parents(gd.mod_idx)!;
-    loop (ci: u32 = 0) {
-      if ci >= fne.contexts.len { break; }
-      let cb = fe.ast.ctx_binds.get((fne.contexts.start + ci) as u64);
-      if let Some(csym) = Scope::lookup(ref_of(fe.scope), span_str(cb.name)) {
-        if let Ctx(cidx) = csym.kind { ctx_ids.push(cidx)!; }
-        else if let CtxRow(cr) = csym.kind {
-          loop (ri: u32 = 0) {
-            if ri >= cr.len { break; }
-            ctx_ids.push(fe.fn_ctxs.get((cr.start + ri) as u64))!;
-            continue (ri + 1);
-          };
-        }
-      }
-      continue (ci + 1);
-    };
-    Scope::pop_scope(mut_of(fe.scope));
+    Scope::push_scope(mut_of(fe.scope))!; push_mod_parents(gd.mod_idx)!;
+    collect_ctx_ids(fne.contexts, mut_of(ctx_ids))!; Scope::pop_scope(mut_of(fe.scope));
     loop (ci: u64 = 0) {
       if ci >= ctx_ids.len() { break; }
       let cd = fe.ctxs.get(ctx_ids.get(ci) as u64);
@@ -426,46 +344,25 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
         let wp = fe.ast.witnesses.get((cd.staged_wits.start + wi) as u64);
         let wnm: Slice(u8) = span_str(wp.name);
         if wnm.len > 0 {
-          let mut sw_val: Option(CtVal) = Option(CtVal)::none();
-          // 1. Explicit call witness
-          loop (ki: u32 = 0) {
-            if ki >= call_wits.len { break; }
-            let fi = fe.ast.inits.get((call_wits.start + ki) as u64);
-            if eq(span_str(fi.name), wnm) { sw_val := Option(CtVal)::some(eval_ct(fi.val)!); break; }
-            continue (ki + 1);
-          };
-          // 1b. Same-signature explicit witness on fne.witnesses (e.g. ?{ pol: Policy = CustomP } @{ carrier })
+          let mut sw_val: Option(CtVal) = lookup_call_wit(call_wits, wnm)!;
           if sw_val.is_none() {
             let w_sig: Slice(u8) = span_str(Ast::expr_span(fe.ast, wp.sig_expr));
             loop (fw: u32 = 0) {
               if fw >= fne.witnesses.len { break; }
               let fwp = fe.ast.witnesses.get((fne.witnesses.start + fw) as u64);
               if eq(span_str(Ast::expr_span(fe.ast, fwp.sig_expr)), w_sig) {
-                sw_val := Option(CtVal)::some(ct_args.get(n_meta + (fw as u64)));
-                break;
+                sw_val := Option(CtVal)::some(ct_args.get(n_meta + (fw as u64))); break;
               }
               continue (fw + 1);
             };
           }
-          // 2. Caller scope active witness override
-          if sw_val.is_none() {
-            if let Some(csym) = Scope::lookup(ref_of(fe.scope), wnm) {
-              if let Mod(cm) = csym.kind { sw_val := Option(CtVal)::some(CtVal::Mod(cm)); }
-            }
-          }
-          // 3. Staged witness default
+          if sw_val.is_none() { sw_val := lookup_caller_mod(wnm); }
           if sw_val.is_none() {
             if let Some(def_e) = wp.default_expr {
-              Scope::push_scope(mut_of(fe.scope))!;
-              push_mod_parents(cd.def_mod)!;
-              sw_val := Option(CtVal)::some(eval_ct(def_e)!);
-              Scope::pop_scope(mut_of(fe.scope));
+              sw_val := Option(CtVal)::some(eval_default_in_mod(def_e, cd.def_mod)!);
             }
           }
-          if let Some(v) = sw_val {
-            staged_names.push(wnm)!;
-            ct_args.push(v)!;
-          }
+          if let Some(v) = sw_val { staged_names.push(wnm)!; ct_args.push(v)!; }
         }
         continue (wi + 1);
       };
@@ -475,81 +372,40 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
     if let Some(iidx) = HashIndex::get(ref_of(fe.inst_idx), key) {
       if let Fn(fid) = fe.insts.get(iidx as u64).res { return fid; }
     }
-
-    let prev_mod: u32 = fe.cur_mod;
-    fe.cur_mod := gd.mod_idx;
-    Scope::push_scope(mut_of(fe.scope))!;
-    push_mod_parents(gd.mod_idx)!;
-    let s0: u64 = fe.scope.entries.len();
-    let mut ci: u64 = 0;
+    let prev_mod: u32 = fe.cur_mod; fe.cur_mod := gd.mod_idx;
+    Scope::push_scope(mut_of(fe.scope))!; push_mod_parents(gd.mod_idx)!;
+    let s0: u64 = fe.scope.entries.len(); let mut ci: u64 = 0;
     loop (i: u32 = 0) {
       if i >= fne.params.len { break; }
       let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
       if is_meta_param(p) and (ci < n_meta) {
-        let pnm: Slice(u8) = span_str(p.name);
-        let av: CtVal = ct_args.get(ci);
-        ci := ci + 1;
-        match av {
-          Type(tid) => Scope::define(mut_of(fe.scope), pnm, SymKind::Type(tid), false)!,
-          Mod(midx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Mod(midx), false)!,
-          Sig(sidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Sig(sidx), false)!,
-          Eff(eidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Eff(eidx), false)!,
-          _ => ct_bind(pnm, av)!,
-        }
+        bind_ct_val(span_str(p.name), ct_args.get(ci), true)!; ci := ci + 1;
       }
       continue (i + 1);
     };
-    // Bind staged context witnesses (unless already bound by explicit witness param)
     loop (si: u64 = 0) {
       if si >= staged_names.len() { break; }
-      let snm: Slice(u8) = staged_names.get(si);
-      let sv: CtVal = ct_args.get(n_meta + n_wits + si);
-      match sv {
-        Mod(midx) => Scope::define(mut_of(fe.scope), snm, SymKind::Mod(midx), false)!,
-        Type(tid) => Scope::define(mut_of(fe.scope), snm, SymKind::Type(tid), false)!,
-        _ => {},
-      }
-      continue (si + 1);
+      bind_ct_val(staged_names.get(si), ct_args.get(n_meta + n_wits + si), false)!; continue (si + 1);
     };
-    // Bind resolved witnesses into scope (explicit witnesses override staged defaults)
     loop (wi: u32 = 0) {
       if wi >= fne.witnesses.len { break; }
-      let wp = fe.ast.witnesses.get((fne.witnesses.start + wi) as u64);
-      let wnm: Slice(u8) = span_str(wp.name);
-      if wnm.len > 0 {
-        let wv: CtVal = ct_args.get(n_meta + (wi as u64));
-        match wv {
-          Type(tid) => Scope::define(mut_of(fe.scope), wnm, SymKind::Type(tid), false)!,
-          Mod(midx) => Scope::define(mut_of(fe.scope), wnm, SymKind::Mod(midx), false)!,
-          Sig(sidx) => Scope::define(mut_of(fe.scope), wnm, SymKind::Sig(sidx), false)!,
-          Eff(eidx) => Scope::define(mut_of(fe.scope), wnm, SymKind::Eff(eidx), false)!,
-          _ => {},
-        }
-      }
+      let wnm: Slice(u8) = span_str(fe.ast.witnesses.get((fne.witnesses.start + wi) as u64).name);
+      if wnm.len > 0 { bind_ct_val(wnm, ct_args.get(n_meta + (wi as u64)), false)!; }
       continue (wi + 1);
     };
-
-    // Synthetic module holding gd.mod_idx syms + ct_args for compile_fn_body
-    let env_m: u32 = fe.mods.len() as u32;
-    let mstart: u32 = fe.mod_syms.len() as u32;
+    let env_m: u32 = fe.mods.len() as u32; let mstart: u32 = fe.mod_syms.len() as u32;
     if gd.mod_idx > 0 {
       let gm: ModInfo = fe.mods.get(gd.mod_idx as u64);
       loop (si: u32 = 0) {
         if si >= gm.syms_len { break; }
-        fe.mod_syms.push(fe.mod_syms.get((gm.syms_start + si) as u64))!;
-        continue (si + 1);
+        fe.mod_syms.push(fe.mod_syms.get((gm.syms_start + si) as u64))!; continue (si + 1);
       };
     }
-    loop (si: u64 = s0) {
-      if si >= fe.scope.entries.len() { break; }
-      fe.mod_syms.push(fe.scope.entries.get(si))!;
-      continue (si + 1);
-    };
+    copy_scope_syms(s0, fe.scope.entries.len())!;
     fe.mods.push(ModInfo {
       name: gd.name, parent: gd.mod_idx as i32, decls: IdRange { start: 0, len: 0 },
       syms_start: mstart, syms_len: (fe.mod_syms.len() as u32) - mstart,
     })!;
-
     let mut ptmp: Vec(FnParamInfo) = Vec(FnParamInfo)::with_alloc(fe.alloc);
     loop (i: u32 = 0) {
       if i >= fne.params.len { break; }
@@ -560,20 +416,10 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
       continue (i + 1);
     };
     let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
-    let pstart: u32 = fe.fn_params.len() as u32;
-    loop (i: u64 = 0) {
-      if i >= ptmp.len() { break; }
-      fe.fn_params.push(ptmp.get(i))!;
-      continue (i + 1);
-    };
+    let pstart: u32 = fe.fn_params.len() as u32; fe.fn_params.extend_slice(ptmp.as_slice())!;
     let eff_r: Range = resolve_eff_list(fne.effects)!;
     let fid: FnId = FnId { idx: fe.fns.len() as u32 };
-    let cstart: u32 = fe.fn_ctxs.len() as u32;
-    loop (ci: u64 = 0) {
-      if ci >= ctx_ids.len() { break; }
-      fe.fn_ctxs.push(ctx_ids.get(ci))!;
-      continue (ci + 1);
-    };
+    let cstart: u32 = fe.fn_ctxs.len() as u32; fe.fn_ctxs.extend_slice(ctx_ids.as_slice())!;
     fe.fn_eff_ranges.push(eff_r)!;
     fe.fn_ctx_ranges.push(Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart })!;
     fe.fns.push(FnInfo {
@@ -584,13 +430,7 @@ let find_impl_mod_for_ty = func(want_self: TypeId) @{ fe } -> Option(u32) {
       decl_id: gd.decl_id, body_expr: fne.body, mod_idx: env_m,
       proc_id: ProcId { id: 0 }, sret_bytes: 0, closure_env_ty: void_tid(),
     })!;
-    let dcb = fe.decl_proc_cb;
-    dcb(fid)!;
-    let iidx: u32 = fe.insts.len() as u32;
-    fe.insts.push(GenericInst { gidx: gidx, res: CtVal::Fn(fid) })!;
-    HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
-    Scope::pop_scope(mut_of(fe.scope));
-    fe.cur_mod := prev_mod;
-    return fid;
+    let dcb = fe.decl_proc_cb; dcb(fid)!; cache_inst(gidx, key, CtVal::Fn(fid))!;
+    Scope::pop_scope(mut_of(fe.scope)); fe.cur_mod := prev_mod; return fid;
   };
 };

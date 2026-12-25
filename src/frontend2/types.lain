@@ -44,19 +44,61 @@ let align_up = func(v: u32, a: u32) -> u32 {
   return (v + a - 1) & (~(a - 1));
 };
 
-let mod_self_ty = func(midx: u32, sp: Span) @{ fe } !{ FeFail } -> TypeId {
+
+
+let sym_as_mod = func(o: Option(SymEntry)) -> Option(u32) {
+  return match o {
+    Some(s) => match s.kind { Mod(m) => Option(u32)::some(m), _ => Option(u32)::none() },
+    None => Option(u32)::none(),
+  };
+};
+let lookup_mod_sym = func(midx: u32, name: Slice(u8)) @{ fe } -> Option(SymEntry) {
   let m = fe.mods.get(midx as u64);
   loop (si: u32 = 0) {
     if si >= m.syms_len { break; }
-    let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
-    if eq(e.name, "Self") {
-      if let Type(t) = e.kind { return t; }
-    }
-    continue (si + 1);
+    let e = fe.mod_syms.get((m.syms_start + si) as u64);
+    if eq(e.name, name) { return Option(SymEntry)::some(e); } continue (si + 1);
   };
+  return Option(SymEntry)::none();
+};
+let walk_path = func(r: IdRange) @{ fe } -> Option(SymEntry) {
+  if r.len == 0 { return Option(SymEntry)::none(); }
+  let mut cur = Scope::lookup(ref_of(fe.scope), span_str(fe.ast.path_segs.get(r.start as u64)));
+  loop (i: u32 = 1) {
+    if i >= r.len { break; }
+    let Some(cs) = cur else { return Option(SymEntry)::none(); };
+    let Mod(midx) = cs.kind else { return Option(SymEntry)::none(); };
+    cur := lookup_mod_sym(midx, span_str(fe.ast.path_segs.get((r.start + i) as u64))); continue (i + 1);
+  };
+  return cur;
+};
+let mod_self_ty = func(midx: u32, sp: Span) @{ fe } !{ FeFail } -> TypeId {
+  if let Some(e) = lookup_mod_sym(midx, "Self") { if let Type(t) = e.kind { return t; } }
   fail(FeErrKind::UnknownType, sp)!;
 };
-
+let resolve_mod_expr = func(eid: ExprId, sp: Span) @{ fe } !{ OomErr, FeFail } -> Option(u32) {
+  return match Ast::expr_at(fe.ast, eid) {
+    Ident(bsp) => sym_as_mod(Scope::lookup(ref_of(fe.scope), span_str(bsp))),
+    Call(cl) => match Ast::expr_at(fe.ast, cl.callee) {
+      Ident(csp) => match Scope::lookup(ref_of(fe.scope), span_str(csp)) {
+        Some(s) => match s.kind {
+          GenericFn(g) => {
+            let icb = fe.inst_cb;
+            let cv = icb(g, cl.args, sp)!;
+            match cv { Mod(m) => Option(u32)::some(m), _ => Option(u32)::none() }
+          }, _ => Option(u32)::none(),
+        }, None => Option(u32)::none(),
+      }, _ => Option(u32)::none(),
+    },
+    Field(fx2) => {
+      let bm = resolve_mod_expr(fx2.base, sp)!;
+      match bm {
+        Some(m0) => sym_as_mod(lookup_mod_sym(m0, span_str(fx2.field))), None => Option(u32)::none(),
+      }
+    },
+    Path(r) => sym_as_mod(walk_path(r)), _ => Option(u32)::none(),
+  };
+};
 pub {
   let ty_at = func(t: TypeId) @{ fe } -> TyKind { return fe.tys.get(t.idx as u64); };
 
@@ -286,169 +328,78 @@ pub {
   };
 
   let resolve_type = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> TypeId {
-    let sp: Span = Ast::expr_span(fe.ast, eid);
+    let sp = Ast::expr_span(fe.ast, eid);
     return match Ast::expr_at(fe.ast, eid) {
       Ident(isp) => {
-        let nm: Slice(u8) = span_str(isp);
-        let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) else { fail(FeErrKind::UnknownType, isp)!; };
-        match sym.kind { Type(t) => t, Mod(m) => mod_self_ty(m, isp)!, _ => fail(FeErrKind::UnknownType, isp)! }
+        let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) else {
+          fail(FeErrKind::UnknownType, isp)!;
+        };
+        match sym.kind {
+          Type(t) => t, Mod(m) => mod_self_ty(m, isp)!, _ => fail(FeErrKind::UnknownType, isp)!,
+        }
       },
       Path(r) => {
-        if (r.len == 1) and eq(span_str(fe.ast.path_segs.get(r.start as u64)), "()") {
-          return fe.t_void;
+        if (r.len == 1) and eq(span_str(fe.ast.path_segs.get(r.start as u64)), "()") { return fe.t_void; }
+        let Some(cur) = walk_path(r) else { fail(FeErrKind::UnknownType, sp)!; };
+        match cur.kind {
+          Type(t) => t, Mod(m) => mod_self_ty(m, sp)!, _ => fail(FeErrKind::UnknownType, sp)!,
         }
-        let first: Slice(u8) = span_str(fe.ast.path_segs.get(r.start as u64));
-        let Some(cur0) = Scope::lookup(ref_of(fe.scope), first) else { fail(FeErrKind::UnknownType, sp)!; };
-        let mut cur: SymEntry = cur0;
-        loop (i: u32 = 1) {
-          if i >= r.len { break; }
-          let seg: Slice(u8) = span_str(fe.ast.path_segs.get((r.start + i) as u64));
-          let Mod(midx) = cur.kind else { fail(FeErrKind::UnknownType, sp)!; };
-          let m = fe.mods.get(midx as u64);
-          let mut found: Option(SymEntry) = Option(SymEntry)::none();
-          loop (si: u32 = 0) {
-            if si >= m.syms_len { break; }
-            let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
-            if eq(e.name, seg) { found := Option(SymEntry)::some(e); break; }
-            continue (si + 1);
-          };
-          let Some(nxt) = found else { fail(FeErrKind::UnknownType, sp)!; };
-          cur := nxt;
-          continue (i + 1);
-        };
-        match cur.kind { Type(t) => t, Mod(m) => mod_self_ty(m, sp)!, _ => fail(FeErrKind::UnknownType, sp)! }
       },
       Call(cl) => {
-        let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) {
-          Ident(isp) => span_str(isp),
-          _ => "",
-        };
-        if eq(cname, "Ref") and (cl.args.len == 1) { return mk_ref(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!)!; }
-        if eq(cname, "Mut") and (cl.args.len == 1) { return mk_mut(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!)!; }
-        if eq(cname, "Uninit") and (cl.args.len == 1) { return mk_uninit(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!)!; }
-        if eq(cname, "Opaque") and (cl.args.len == 1) { return mk_opaque(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!)!; }
-        if eq(cname, "Slice") and (cl.args.len == 1) { return mk_slice_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!, false)!; }
-        if eq(cname, "MutSlice") and (cl.args.len == 1) { return mk_slice_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!, true)!; }
-        if eq(cname, "Closure") and (cl.args.len == 1) {
-          let ft: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-          if let FnPtr(fpi) = ty_at(ft) {
-            let mut fm = fe.fn_ptrs.get_mut(fpi as u64);
-            fm.is_closure := true;
+        let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) { Ident(isp) => span_str(isp), _ => "" };
+        if cl.args.len == 1 {
+          let a0 = fe.ast.expr_lists.get(cl.args.start as u64);
+          if eq(cname, "Ref") { return mk_ref(resolve_type(a0)!)!; }
+          if eq(cname, "Mut") { return mk_mut(resolve_type(a0)!)!; }
+          if eq(cname, "Uninit") { return mk_uninit(resolve_type(a0)!)!; }
+          if eq(cname, "Opaque") { return mk_opaque(resolve_type(a0)!)!; }
+          if eq(cname, "Slice") { return mk_slice_ty(resolve_type(a0)!, false)!; }
+          if eq(cname, "MutSlice") { return mk_slice_ty(resolve_type(a0)!, true)!; }
+          if eq(cname, "Closure") {
+            let ft = resolve_type(a0)!;
+            if let FnPtr(fpi) = ty_at(ft) { let mut fm = fe.fn_ptrs.get_mut(fpi as u64); fm.is_closure := true; }
+            return ft;
           }
-          return ft;
         }
-        if eq(cname, "Array") and (cl.args.len == 2) {
-          let et: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-          let len_e: ExprId = fe.ast.expr_lists.get((cl.args.start + 1) as u64);
-          let ecb = fe.eval_u64_cb;
-          let n: u64 = ecb(len_e)!;
-          return mk_array(et, n)!;
+        if (cl.args.len == 2) and (eq(cname, "Array") or eq(cname, "Simd")) {
+          let et = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+          let ecb = fe.eval_u64_cb; let n = ecb(fe.ast.expr_lists.get((cl.args.start + 1) as u64))!;
+          return if eq(cname, "Array") { mk_array(et, n)! } else { mk_simd(et, n as u16)! };
         }
-        if eq(cname, "Simd") and (cl.args.len == 2) {
-          let et: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-          let len_e: ExprId = fe.ast.expr_lists.get((cl.args.start + 1) as u64);
-          let ecb = fe.eval_u64_cb;
-          let n: u64 = ecb(len_e)!;
-          return mk_simd(et, n as u16)!;
-        }
-        // Generic type/module instantiation in type position (e.g. Option(u64), Vec(u8))
         if cname.len > 0 {
-          if let Some(sym) = Scope::lookup(ref_of(fe.scope), cname) {
-            if let GenericFn(gidx) = sym.kind {
-              let icb = fe.inst_cb;
-              let cv = icb(gidx, cl.args, sp)!;
-              if let Type(t) = cv { return t; }
-              if let Mod(midx) = cv {
-                let m = fe.mods.get(midx as u64);
-                loop (si: u32 = 0) {
-                  if si >= m.syms_len { break; }
-                  let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
-                  if eq(e.name, "Self") { if let Type(t) = e.kind { return t; } }
-                  continue (si + 1);
-                };
-                fail_detail(FeErrKind::UnknownType, sp, "mod_no_self")!;
-              }
-              fail_detail(FeErrKind::UnknownType, sp, "ct_not_mod_or_ty")!;
-            }
-            fail_detail(FeErrKind::UnknownType, sp, "sym_not_generic")!;
+          let Some(sym) = Scope::lookup(ref_of(fe.scope), cname) else {
+            fail_detail(FeErrKind::UnknownType, sp, "cname_not_in_scope")!;
+          };
+          let GenericFn(g) = sym.kind else { fail_detail(FeErrKind::UnknownType, sp, "sym_not_generic")!; };
+          let icb = fe.inst_cb; let cv = icb(g, cl.args, sp)!;
+          if let Type(t) = cv { return t; }
+          if let Mod(midx) = cv {
+            if let Some(e) = lookup_mod_sym(midx, "Self") { if let Type(t) = e.kind { return t; } }
+            fail_detail(FeErrKind::UnknownType, sp, "mod_no_self")!;
           }
-          fail_detail(FeErrKind::UnknownType, sp, "cname_not_in_scope")!;
+          fail_detail(FeErrKind::UnknownType, sp, "ct_not_mod_or_ty")!;
         }
         fail(FeErrKind::UnknownType, sp)!
       },
       Field(fx) => {
-        let fname: Slice(u8) = span_str(fx.field);
-        let midx_opt: Option(u32) = match Ast::expr_at(fe.ast, fx.base) {
-          Ident(bsp) => match Scope::lookup(ref_of(fe.scope), span_str(bsp)) {
-            Some(s) => match s.kind { Mod(m) => Option(u32)::some(m), _ => Option(u32)::none() },
-            None => Option(u32)::none(),
-          },
-          Call(cl) => match Ast::expr_at(fe.ast, cl.callee) {
-            Ident(csp) => match Scope::lookup(ref_of(fe.scope), span_str(csp)) {
-              Some(s) => match s.kind {
-                GenericFn(gidx) => {
-                  let icb = fe.inst_cb;
-                  let cv = icb(gidx, cl.args, sp)!;
-                  match cv { Mod(m) => Option(u32)::some(m), _ => Option(u32)::none() }
-                },
-                _ => Option(u32)::none(),
-              },
-              None => Option(u32)::none(),
-            },
-            _ => Option(u32)::none(),
-          },
-          Field(fx2) => match Ast::expr_at(fe.ast, fx2.base) {
-            Ident(msp) => match Scope::lookup(ref_of(fe.scope), span_str(msp)) {
-              Some(ms) => match ms.kind {
-                Mod(m0) => {
-                  let m = fe.mods.get(m0 as u64);
-                  let fn2: Slice(u8) = span_str(fx2.field);
-                  let mut sub: Option(u32) = Option(u32)::none();
-                  loop (si: u32 = 0) {
-                    if si >= m.syms_len { break; }
-                    let e = fe.mod_syms.get((m.syms_start + si) as u64);
-                    if eq(e.name, fn2) { if let Mod(m1) = e.kind { sub := Option(u32)::some(m1); } break; }
-                    continue (si + 1);
-                  };
-                  sub
-                },
-                _ => Option(u32)::none(),
-              },
-              None => Option(u32)::none(),
-            },
-            _ => Option(u32)::none(),
-          },
-          _ => Option(u32)::none(),
-        };
-        let Some(midx) = midx_opt else { fail(FeErrKind::UnknownType, sp)!; };
-        let m = fe.mods.get(midx as u64);
-        loop (si: u32 = 0) {
-          if si >= m.syms_len { break; }
-          let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
-          if eq(e.name, fname) {
-            if let Type(t) = e.kind { return t; }
-          }
-          continue (si + 1);
-        };
+        let Some(midx) = resolve_mod_expr(fx.base, sp)! else { fail(FeErrKind::UnknownType, sp)!; };
+        if let Some(e) = lookup_mod_sym(midx, span_str(fx.field)) { if let Type(t) = e.kind { return t; } }
         fail(FeErrKind::UnknownType, fx.field)!
       },
       Tuple(r) => {
         let mut ts: Vec(TypeId) = Vec(TypeId)::with_alloc(fe.alloc);
         loop (i: u32 = 0) {
           if i >= r.len { break; }
-          ts.push(resolve_type(fe.ast.expr_lists.get((r.start + i) as u64))!)!;
-          continue (i + 1);
+          ts.push(resolve_type(fe.ast.expr_lists.get((r.start + i) as u64))!)!; continue (i + 1);
         };
         mk_tuple_ty(ts.as_slice())!
       },
-      Struct(se) => build_struct_ty("", se)!,
-      Enum(ee) => build_enum_ty("", ee)!,
+      Struct(se) => build_struct_ty("", se)!, Enum(ee) => build_enum_ty("", ee)!,
       Func(fne) => {
         let pstart: u32 = fe.tid_lists.len() as u32;
         loop (i: u32 = 0) {
           if i >= fne.params.len { break; }
-          let p = fe.ast.params.get((fne.params.start + i) as u64);
-          fe.tid_lists.push(resolve_type(p.ty)!)!;
+          fe.tid_lists.push(resolve_type(fe.ast.params.get((fne.params.start + i) as u64).ty)!)!;
           continue (i + 1);
         };
         let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
@@ -461,22 +412,21 @@ pub {
             else if let CtxRow(cr) = csym.kind {
               loop (ri: u32 = 0) {
                 if ri >= cr.len { break; }
-                fe.fn_ctxs.push(fe.fn_ctxs.get((cr.start + ri) as u64))!;
-                continue (ri + 1);
+                fe.fn_ctxs.push(fe.fn_ctxs.get((cr.start + ri) as u64))!; continue (ri + 1);
               };
             }
           }
           continue (ci + 1);
         };
         let fp_idx: u32 = fe.fn_ptrs.len() as u32;
+        let ctx_r = Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart };
         fe.fn_ptrs.push(FnPtrInfo {
           params: Range { start: pstart, len: fne.params.len }, ret: rt,
-          effs: no_rng(), ctxs: Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart }, is_closure: false,
+          effs: no_rng(), ctxs: ctx_r, is_closure: false,
         })!;
         intern_ty(TyKind::FnPtr(fp_idx))!
       },
-      DynSig(inner) => { let cb = fe.dyn_cb; cb(inner, sp)! },
-      _ => fail(FeErrKind::UnknownType, sp)!,
+      DynSig(inner) => { let cb = fe.dyn_cb; cb(inner, sp)! }, _ => fail(FeErrKind::UnknownType, sp)!,
     };
   };
 

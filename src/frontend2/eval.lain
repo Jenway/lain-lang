@@ -1,17 +1,31 @@
 // Frontend2 L3f: NbE compile-time evaluator (CtVal), reflection & comptime if/for.
 
+use import("std::collections")::{ Vec };
 use import("std::mem")::{ OomErr };
 use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend2::lex")::{ Span };
 use import("frontend2::ast")::{
-  Ast, Expr, ExprId, UnOp, BinOp, LitKind, CallExpr,
+  Ast, Expr, ExprId, Stmt, StmtId, IdRange, UnOp, BinOp, LitKind, CallExpr, LoopParam,
 };
 use import("frontend2::state")::{
-  TypeId, FeErrKind, FeFail, CtVal, CtVarEntry, SymKind, SymEntry, Scope, fe, fail, span_str,
+  TypeId, FnId, FeErrKind, FeFail, CtVal, CtVarEntry, SymKind, SymEntry, Scope, fe, fail, span_str,
 };
 use import("frontend2::types")::{
   ty_at, ty_size, ty_align, is_int_ty, is_signed_ty, is_float_ty, strip_refs, resolve_type, parse_u64_lit,
+};
+
+let sym_to_ct = func(k: SymKind, sp: Span) @{ fe } !{ FeFail } -> CtVal {
+  return match k {
+    CtVar(i) => fe.ct_vars.get(i as u64).val,
+    Const(g) => CtVal::Int(fe.globals.get(g as u64).const_val),
+    Type(t) => CtVal::Type(t), Mod(m) => CtVal::Mod(m),
+    Sig(s) => CtVal::Sig(s), Eff(e) => CtVal::Eff(e),
+    _ => fail(FeErrKind::Unsupported, sp)!,
+  };
+};
+let arg_ty = func(cl: CallExpr, idx: u32) @{ fe } !{ OomErr, FeFail } -> TypeId {
+  return resolve_type(fe.ast.expr_lists.get((cl.args.start + idx) as u64))!;
 };
 
 pub {
@@ -20,116 +34,95 @@ pub {
     fe.ct_vars.push(CtVarEntry { name: name, val: v })!;
     Scope::define(mut_of(fe.scope), name, SymKind::CtVar(idx), false)!;
   };
-
   let ct_as_u64 = func(v: CtVal, sp: Span) @{ fe } !{ FeFail } -> u64 {
-    return match v {
-      Int(n) => n,
-      Bool(b) => if b { 1 } else { 0 },
-      _ => fail(FeErrKind::TypeMismatch, sp)!,
-    };
+    return match v { Int(n) => n, Bool(b) => if b { 1 } else { 0 }, _ => fail(FeErrKind::TypeMismatch, sp)! };
   };
-
   let ct_as_bool = func(v: CtVal, sp: Span) @{ fe } !{ FeFail } -> bool {
-    return match v {
-      Bool(b) => b,
-      Int(n) => n != 0,
-      _ => fail(FeErrKind::TypeMismatch, sp)!,
-    };
+    return match v { Bool(b) => b, Int(n) => n != 0, _ => fail(FeErrKind::TypeMismatch, sp)! };
   };
 
   let eval_ct = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> CtVal {
-    let sp: Span = Ast::expr_span(fe.ast, eid);
+    let sp = Ast::expr_span(fe.ast, eid);
     return match Ast::expr_at(fe.ast, eid) {
       Lit(lk) => match lk {
-        Int => CtVal::Int(parse_u64_lit(sp)),
-        Bool(b) => CtVal::Bool(b),
-        Str => CtVal::Str(span_str(sp)),
-        _ => CtVal::Void,
+        Int => CtVal::Int(parse_u64_lit(sp)), Bool(b) => CtVal::Bool(b),
+        Str => CtVal::Str(span_str(sp)), _ => CtVal::Void,
       },
       Ident(isp) => {
-        let nm: Slice(u8) = span_str(isp);
-        let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) else { fail(FeErrKind::UnknownIdent, isp)!; };
-        match sym.kind {
-          CtVar(idx) => fe.ct_vars.get(idx as u64).val,
-          Const(gidx) => CtVal::Int(fe.globals.get(gidx as u64).const_val),
-          Type(tid) => CtVal::Type(tid),
-          Mod(midx) => CtVal::Mod(midx),
-          Sig(sidx) => CtVal::Sig(sidx),
-          Eff(eidx) => CtVal::Eff(eidx),
-          _ => fail(FeErrKind::Unsupported, isp)!,
-        }
+        let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) else {
+          fail(FeErrKind::UnknownIdent, isp)!;
+        };
+        sym_to_ct(sym.kind, isp)!
       },
       Path(r) => {
         if r.len == 0 { fail(FeErrKind::UnknownIdent, sp)!; }
-        let first: Slice(u8) = span_str(fe.ast.path_segs.get(r.start as u64));
+        let first = span_str(fe.ast.path_segs.get(r.start as u64));
         if (r.len == 1) and eq(first, "()") { return CtVal::Type(fe.t_void); }
         let Some(c0) = Scope::lookup(ref_of(fe.scope), first) else { fail(FeErrKind::UnknownIdent, sp)!; };
         let mut cur = c0;
         loop (i: u32 = 1) {
           if i >= r.len { break; }
-          let seg: Slice(u8) = span_str(fe.ast.path_segs.get((r.start + i) as u64));
+          let seg = span_str(fe.ast.path_segs.get((r.start + i) as u64));
           let Mod(midx) = cur.kind else { fail(FeErrKind::UnknownIdent, sp)!; };
-          let m = fe.mods.get(midx as u64);
-          let mut found = Option(SymEntry)::none();
+          let m = fe.mods.get(midx as u64); let mut found = Option(SymEntry)::none();
           loop (si: u32 = 0) {
             if si >= m.syms_len { break; }
             let e = fe.mod_syms.get((m.syms_start + si) as u64);
-            if eq(e.name, seg) { found := Option(SymEntry)::some(e); break; }
-            continue (si + 1);
+            if eq(e.name, seg) { found := Option(SymEntry)::some(e); break; } continue (si + 1);
           };
           let Some(nxt) = found else { fail(FeErrKind::UnknownIdent, sp)!; };
-          cur := nxt;
-          continue (i + 1);
+          cur := nxt; continue (i + 1);
         };
-        match cur.kind {
-          Const(gidx) => CtVal::Int(fe.globals.get(gidx as u64).const_val),
-          Type(tid) => CtVal::Type(tid),
-          Mod(midx) => CtVal::Mod(midx),
-          Sig(sidx) => CtVal::Sig(sidx),
-          Eff(eidx) => CtVal::Eff(eidx),
-          _ => fail(FeErrKind::Unsupported, sp)!,
+        sym_to_ct(cur.kind, sp)!
+      },
+      Field(fx) => {
+        if let Ident(bsp) = Ast::expr_at(fe.ast, fx.base) {
+          if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(bsp)) {
+            if let CtVar(ci) = sym.kind {
+              if let Field(fidx) = fe.ct_vars.get(ci as u64).val {
+                let fld = fe.fields.get(fidx as u64); let fnm = span_str(fx.field);
+                if eq(fnm, "offset") { return CtVal::Int(fld.offset as u64); }
+                if eq(fnm, "size") { return CtVal::Int(ty_size(fld.ty) as u64); }
+                if eq(fnm, "align") { return CtVal::Int(ty_align(fld.ty) as u64); }
+                if eq(fnm, "name") { return CtVal::Str(fld.name); }
+              }
+            }
+          }
         }
+        CtVal::Type(resolve_type(eid)!)
       },
       Unary(u) => {
-        let v: CtVal = eval_ct(u.operand)!;
+        let v = eval_ct(u.operand)!;
         match u.op {
-          Neg => CtVal::Int(0 - ct_as_u64(v, sp)!),
-          Not => CtVal::Bool(!ct_as_bool(v, sp)!),
+          Neg => CtVal::Int(0 - ct_as_u64(v, sp)!), Not => CtVal::Bool(!ct_as_bool(v, sp)!),
           BitNot => CtVal::Int(~ct_as_u64(v, sp)!),
         }
       },
       Binary(b) => {
-        let lv: CtVal = eval_ct(b.lhs)!;
-        let rv: CtVal = eval_ct(b.rhs)!;
+        let lv = eval_ct(b.lhs)!; let rv = eval_ct(b.rhs)!;
         if (b.op == BinOp::And) or (b.op == BinOp::Or) {
-          let lb: bool = ct_as_bool(lv, sp)!;
-          let rb: bool = ct_as_bool(rv, sp)!;
+          let lb = ct_as_bool(lv, sp)!; let rb = ct_as_bool(rv, sp)!;
           return CtVal::Bool(if b.op == BinOp::And { lb and rb } else { lb or rb });
         }
-        let a: u64 = ct_as_u64(lv, sp)!;
-        let c: u64 = ct_as_u64(rv, sp)!;
+        let a = ct_as_u64(lv, sp)!; let c = ct_as_u64(rv, sp)!;
         match b.op {
-          Add => CtVal::Int(a + c), Sub => CtVal::Int(a - c),
-          Mul => CtVal::Int(a * c), Div => CtVal::Int(if c == 0 { 0 } else { a / c }),
+          Add => CtVal::Int(a + c), Sub => CtVal::Int(a - c), Mul => CtVal::Int(a * c),
+          Div => CtVal::Int(if c == 0 { 0 } else { a / c }),
           Rem => CtVal::Int(if c == 0 { 0 } else { a % c }),
           BitAnd => CtVal::Int(a & c), BitOr => CtVal::Int(a | c), BitXor => CtVal::Int(a ^ c),
           Shl => CtVal::Int(a << c), Shr => CtVal::Int(a >> c),
-          Eq => CtVal::Bool(a == c), Ne => CtVal::Bool(a != c),
-          Lt => CtVal::Bool(a < c), Le => CtVal::Bool(a <= c),
-          Gt => CtVal::Bool(a > c), Ge => CtVal::Bool(a >= c),
+          Eq => CtVal::Bool(a == c), Ne => CtVal::Bool(a != c), Lt => CtVal::Bool(a < c),
+          Le => CtVal::Bool(a <= c), Gt => CtVal::Bool(a > c), Ge => CtVal::Bool(a >= c),
           _ => CtVal::Bool(false),
         }
       },
-      Cast(c) => eval_ct(c.expr)!,
-      Call(cl) => eval_ct_call(eid, cl, sp)!,
+      Cast(c) => eval_ct(c.expr)!, Call(cl) => eval_ct_call(eid, cl, sp)!,
       _ => CtVal::Type(resolve_type(eid)!),
     };
   };
-
   let eval_ct_u64 = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> u64 {
     return ct_as_u64(eval_ct(eid)!, Ast::expr_span(fe.ast, eid))!;
   };
-
   let eval_ct_bool = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> bool {
     return ct_as_bool(eval_ct(eid)!, Ast::expr_span(fe.ast, eid))!;
   };
@@ -137,83 +130,160 @@ pub {
 
 let eval_ct_call = func(eid: ExprId, cl: CallExpr, sp: Span) @{ fe } !{ OomErr, FeFail } -> CtVal {
   let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) {
-    Ident(isp) => span_str(isp),
-    Field(fx) => span_str(fx.field),
+    Ident(isp) => span_str(isp), Field(fx) => span_str(fx.field),
     Path(r) => if r.len > 0 { span_str(fe.ast.path_segs.get((r.start + r.len - 1) as u64)) } else { "" },
     _ => "",
   };
-  if eq(cname, "vec_lanes") and (cl.args.len == 1) {
-    let sz: u32 = ty_size(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!);
-    return CtVal::Int(if sz == 0 { 1 } else { 16 / (sz as u64) });
-  }
-  if eq(cname, "size_of") and (cl.args.len == 1) {
-    return CtVal::Int(ty_size(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!) as u64);
-  }
-  if eq(cname, "align_of") and (cl.args.len == 1) {
-    return CtVal::Int(ty_align(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!) as u64);
-  }
-  if eq(cname, "is_ref") and (cl.args.len == 1) {
-    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-    return CtVal::Bool(match ty_at(t) { Ref(_) => true, _ => false });
-  }
-  if eq(cname, "is_mut") and (cl.args.len == 1) {
-    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-    return CtVal::Bool(match ty_at(t) { Mut(_) => true, _ => false });
-  }
-  if eq(cname, "is_int") and (cl.args.len == 1) {
-    return CtVal::Bool(is_int_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!));
-  }
-  if eq(cname, "is_float") and (cl.args.len == 1) {
-    return CtVal::Bool(is_float_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!));
-  }
-  if eq(cname, "type_id") and (cl.args.len == 1) {
-    return CtVal::Int(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!.idx as u64);
+  if cl.args.len == 1 {
+    if eq(cname, "vec_lanes") {
+      let sz = ty_size(arg_ty(cl, 0)!); return CtVal::Int(if sz == 0 { 1 } else { 16 / (sz as u64) });
+    }
+    if eq(cname, "size_of") { return CtVal::Int(ty_size(arg_ty(cl, 0)!) as u64); }
+    if eq(cname, "align_of") { return CtVal::Int(ty_align(arg_ty(cl, 0)!) as u64); }
+    if eq(cname, "is_ref") { return CtVal::Bool(match ty_at(arg_ty(cl, 0)!) { Ref(_) => true, _ => false }); }
+    if eq(cname, "is_mut") { return CtVal::Bool(match ty_at(arg_ty(cl, 0)!) { Mut(_) => true, _ => false }); }
+    if eq(cname, "is_int") { return CtVal::Bool(is_int_ty(arg_ty(cl, 0)!)); }
+    if eq(cname, "is_float") { return CtVal::Bool(is_float_ty(arg_ty(cl, 0)!)); }
+    if eq(cname, "type_id") { return CtVal::Int(arg_ty(cl, 0)!.idx as u64); }
+    if eq(cname, "type_signed") { return CtVal::Bool(is_signed_ty(arg_ty(cl, 0)!)); }
+    if eq(cname, "type_bits") {
+      let t = arg_ty(cl, 0)!;
+      return CtVal::Int(match ty_at(t) {
+        Int(i) => i.bits as u64, Float(w) => w as u64, Bool => 1, _ => (ty_size(t) as u64) * 8,
+      });
+    }
+    if eq(cname, "type_is_bytes") {
+      let t = arg_ty(cl, 0)!;
+      return CtVal::Bool((t.idx == fe.t_str.idx) or match ty_at(t) {
+        Struct(si) => {
+          let s = fe.structs.get(si as u64);
+          (s.is_slice or s.is_mut_slice)
+            and (strip_refs(fe.fields.get(s.fields.start as u64).ty).idx == fe.t_u8.idx)
+        }, _ => false,
+      });
+    }
+    if eq(cname, "type_kind") {
+      let t = arg_ty(cl, 0)!;
+      return CtVal::Int(match ty_at(t) {
+        Int(_) => 1, Bool => 2, Float(_) => 3, Enum(_) => 5, Array(_) => 8,
+        Struct(si) => { let s = fe.structs.get(si as u64); if s.is_slice or s.is_mut_slice { 6 } else { 4 } },
+        Ref(_) | Mut(_) | Uninit(_) | Opaque(_) | RawPtr => 7, _ => 0,
+      });
+    }
   }
   if eq(cname, "type_eq") and (cl.args.len == 2) {
-    let a: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-    let b: TypeId = resolve_type(fe.ast.expr_lists.get((cl.args.start + 1) as u64))!;
-    return CtVal::Bool(a.idx == b.idx);
-  }
-  if eq(cname, "type_bits") and (cl.args.len == 1) {
-    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-    let b: u64 = match ty_at(t) { Int(i) => i.bits as u64, Float(w) => w as u64, Bool => 1, _ => (ty_size(t) as u64) * 8 };
-    return CtVal::Int(b);
-  }
-  if eq(cname, "type_signed") and (cl.args.len == 1) {
-    return CtVal::Bool(is_signed_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!));
-  }
-  if eq(cname, "type_is_bytes") and (cl.args.len == 1) {
-    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-    let ok: bool = (t.idx == fe.t_str.idx) or match ty_at(t) {
-      Struct(si) => { let s = fe.structs.get(si as u64); (s.is_slice or s.is_mut_slice) and (strip_refs(fe.fields.get(s.fields.start as u64).ty).idx == fe.t_u8.idx) },
-      _ => false,
-    };
-    return CtVal::Bool(ok);
-  }
-  if eq(cname, "type_kind") and (cl.args.len == 1) {
-    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
-    let k: u64 = match ty_at(t) {
-      Int(_) => 1, Bool => 2, Float(_) => 3,
-      Struct(si) => { let s = fe.structs.get(si as u64); if s.is_slice or s.is_mut_slice { 6 } else { 4 } },
-      Enum(_) => 5,
-      Ref(_) | Mut(_) | Uninit(_) | Opaque(_) | RawPtr => 7,
-      Array(_) => 8,
-      _ => 0,
-    };
-    return CtVal::Int(k);
+    return CtVal::Bool(arg_ty(cl, 0)!.idx == arg_ty(cl, 1)!.idx);
   }
   if eq(cname, "is_vm") { return CtVal::Bool(match fe.target_os { LainVm => true, _ => false }); }
   if eq(cname, "is_windows") { return CtVal::Bool(match fe.target_os { Windows => true, _ => false }); }
   if eq(cname, "is_linux") { return CtVal::Bool(match fe.target_os { Linux => true, _ => false }); }
   if eq(cname, "is_macos") { return CtVal::Bool(match fe.target_os { Macos => true, _ => false }); }
-  if eq(cname, "is_wasm") or eq(cname, "is_wasm32") { return CtVal::Bool(match fe.target_os { Wasm => true, _ => false }); }
+  if eq(cname, "is_wasm") or eq(cname, "is_wasm32") {
+    return CtVal::Bool(match fe.target_os { Wasm => true, _ => false });
+  }
   if let Ident(isp) = Ast::expr_at(fe.ast, cl.callee) {
     if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
-      if let GenericFn(gidx) = sym.kind {
-        let icb = fe.inst_cb;
-        return icb(gidx, cl.args, sp)!;
-      }
+      if let GenericFn(g) = sym.kind { let icb = fe.inst_cb; return icb(g, cl.args, sp)!; }
+      if let Fn(fid) = sym.kind { return eval_ct_fn(fid, cl.args, sp)!; }
     }
   }
   return CtVal::Type(resolve_type(eid)!);
+};
+
+let CtExecRes = struct { val: CtVal, kind: u8, cont_vals: Vec(CtVal) }; // 0=ok, 1=ret, 2=brk, 3=cont
+let mk_res = func(v: CtVal) @{ fe } -> CtExecRes {
+  return CtExecRes { val: v, kind: 0, cont_vals: Vec(CtVal)::with_alloc(fe.alloc) };
+};
+let eval_opt_d = func(oe: Option(ExprId), d: u32) @{ fe } !{ OomErr, FeFail } -> CtVal {
+  return match oe { Some(e) => eval_ct_expr_d(e, d)!, None => CtVal::Int(0) };
+};
+
+let eval_ct_blk = func(eid: ExprId, depth: u32) @{ fe } !{ OomErr, FeFail } -> CtExecRes {
+  let sp = Ast::expr_span(fe.ast, eid);
+  if depth > 64 { fail(FeErrKind::Unsupported, sp)!; }
+  match Ast::expr_at(fe.ast, eid) {
+    Block(blk) => {
+      Scope::push_scope(mut_of(fe.scope))!; let mut res = mk_res(CtVal::Int(0));
+      loop (i: u32 = 0) {
+        if i >= blk.stmts.len { break; }
+        match Ast::stmt_at(fe.ast, fe.ast.stmt_lists.get((blk.stmts.start + i) as u64)) {
+          Let(ls) => ct_bind(span_str(ls.name), eval_ct_expr_d(ls.init, depth + 1)!)!,
+          Return(oe) => { res.val := eval_opt_d(oe, depth + 1)!; res.kind := 1; break; },
+          Break(bs) => { res.val := eval_opt_d(bs.val, depth + 1)!; res.kind := 2; break; },
+          Continue(cs) => {
+            loop (ci: u32 = 0) {
+              if ci >= cs.args.len { break; }
+              let ce = fe.ast.expr_lists.get((cs.args.start + ci) as u64);
+              res.cont_vals.push(eval_ct_expr_d(ce, depth + 1)!)!; continue (ci + 1);
+            };
+            res.kind := 3; break;
+          },
+          Expr(e) => {
+            let sub = eval_ct_blk(e, depth + 1)!;
+            let sub_kind: u8 = sub.kind;
+            let sub_val: CtVal = sub.val;
+            if sub_kind != 0 { res := reloc(sub); break; }
+            res.val := sub_val;
+          }, _ => {},
+        }
+        continue (i + 1);
+      };
+      if res.kind == 0 { if let Some(te) = blk.tail { res := eval_ct_blk(te, depth + 1)!; } }
+      Scope::pop_scope(mut_of(fe.scope)); return reloc(res);
+    },
+    If(ie) => {
+      let ic: bool = eval_ct_bool(ie.cond)!;
+      if ic { return eval_ct_blk(ie.then_block, depth + 1)!; }
+      return match ie.else_expr { Some(ee) => eval_ct_blk(ee, depth + 1)!, None => mk_res(CtVal::Int(0)) };
+    },
+    Loop(le) => {
+      let mut pvals: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
+      loop (pi: u32 = 0) {
+        if pi >= le.params.len { break; }
+        pvals.push(eval_ct(fe.ast.loop_params.get((le.params.start + pi) as u64).init)!)!; continue (pi + 1);
+      };
+      let mut out_v = CtVal::Int(0);
+      loop (iter: u32 = 0) {
+        if iter >= 4096 { fail(FeErrKind::Unsupported, sp)!; }
+        Scope::push_scope(mut_of(fe.scope))!;
+        loop (pi: u32 = 0) {
+          if pi >= le.params.len { break; }
+          let lp = fe.ast.loop_params.get((le.params.start + pi) as u64);
+          ct_bind(span_str(lp.name), pvals.get(pi as u64))!; continue (pi + 1);
+        };
+        let r = eval_ct_blk(le.body, depth + 1)!; Scope::pop_scope(mut_of(fe.scope));
+        let rk: u8 = r.kind;
+        if rk == 2 { out_v := r.val; r.cont_vals.drop(); break; }
+        if rk == 3 {
+          loop (pi: u64 = 0) {
+            if (pi >= pvals.len()) or (pi >= r.cont_vals.len()) { break; }
+            pvals.set(pi, r.cont_vals.get(pi)); continue (pi + 1);
+          };
+        }
+        if rk == 1 { return reloc(r); }
+        continue (iter + 1);
+      };
+      return mk_res(out_v);
+    }, _ => { return mk_res(eval_ct(eid)!); },
+  }
+};
+let eval_ct_expr_d = func(eid: ExprId, depth: u32) @{ fe } !{ OomErr, FeFail } -> CtVal {
+  return match Ast::expr_at(fe.ast, eid) {
+    Block(_) | If(_) | Loop(_) => eval_ct_blk(eid, depth)!.val, _ => eval_ct(eid)!,
+  };
+};
+let eval_ct_fn = func(fid: FnId, args: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> CtVal {
+  let fi = fe.fns.get(fid.idx as u64);
+  if fi.is_extern or (fi.params.len != args.len) { return CtVal::Int(0); }
+  let mut avals: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
+  loop (i: u32 = 0) {
+    if i >= args.len { break; }
+    avals.push(eval_ct(fe.ast.expr_lists.get((args.start + i) as u64))!)!; continue (i + 1);
+  };
+  Scope::push_scope(mut_of(fe.scope))!;
+  loop (i: u32 = 0) {
+    if i >= fi.params.len { break; }
+    ct_bind(fe.fn_params.get((fi.params.start + i) as u64).name, avals.get(i as u64))!; continue (i + 1);
+  };
+  let r = eval_ct_blk(fi.body_expr, 0)!; Scope::pop_scope(mut_of(fe.scope)); return r.val;
 };

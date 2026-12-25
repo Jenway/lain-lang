@@ -6,18 +6,18 @@ use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend2::lex")::{ Span };
 use import("frontend2::ast")::{
-  Ast, ExprId, PerformExpr, HandleExpr, HandleArm, ContextBlockExpr, ContextBind, FuncExpr, CaptureMode, CaptureItem, Param,
+  Ast, ExprId, DeclId, StmtId, PerformExpr, HandleExpr, HandleArm,
+  ContextBlockExpr, ContextBind, FuncExpr, CaptureMode, CaptureItem, Param,
 };
-use import("kernel::ir::model")::{ Ty, Op };
-use import("kernel::ir::builder")::{ ValId, DataId, IfToken, SwitchToken, ProcBuilder, IrBuilder };
+use import("kernel::ir::model")::{ Ty, Op, Proc };
+use import("kernel::ir::builder")::{
+  ValId, DataId, ProcId, IfToken, LoopToken, SwitchToken, ProcBuilder, IrBuilder,
+};
 use import("frontend2::state")::{
   TypeId, FnId, LocalId, Range, FeErrKind, FeFail, Val, EffDefInfo, EffOpInfo, CtxDefInfo,
   FnInfo, FnParamInfo, FnPtrInfo, StructInfo, FieldInfo, LocalInfo, SymKind, Scope, TyKind,
   fe, fail, span_str, val_of, val_place, val_void, val_div, none_vid, no_ty, some_ty, no_rng, void_tid,
 };
-use import("frontend2::ast")::{ DeclId, StmtId };
-use import("kernel::ir::model")::{ Proc };
-use import("kernel::ir::builder")::{ ProcId };
 use import("frontend2::types")::{
   ty_at, ty_size, ty_align, is_agg, ir_ty, load_val, store_val, alloc_local_slot,
   resolve_type, intern_ty, mk_ref, mk_mut,
@@ -26,169 +26,228 @@ use import("frontend2::ownership")::{ check_linear_across_abort };
 use import("frontend2::row")::{ resolve_eff_expr, resolve_eff_list, check_eff_allowed, find_eff_op };
 use import("frontend2::dyn_sig")::{ dyn_sig_of_ty, box_dyn_sig };
 
-let eval_e = func(eid: ExprId, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
-  let cb = fe.expr_cb;
-  return cb(eid, want)!;
+let eval_e = func(eid: ExprId, w: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
+  let cb = fe.expr_cb; return cb(eid, w)!;
 };
-
+let cbits = func(t: Ty, v: u64) @{ fe } !{ OomErr } -> ValId { return ProcBuilder::const_bits(mut_of(fe.pb), t, v)!; };
+let poff_v = func(p: ValId, o: u64) @{ fe } !{ OomErr } -> ValId { return ProcBuilder::ptr_off(mut_of(fe.pb), p, o)!; };
+let st_ir = func(t: Ty, v: ValId, p: ValId, a: u64) @{ fe } !{ OomErr } { ProcBuilder::store(mut_of(fe.pb), t, v, p, a)!; };
+let ld_ir = func(t: Ty, p: ValId, a: u64) @{ fe } !{ OomErr } -> ValId { return ProcBuilder::load(mut_of(fe.pb), t, p, a)!; };
+let eff_tag = func(e: u32, op: u32) -> u64 { return (((e as u64) + 1) << 32) | (op as u64); };
+let eff_hslot = func(e: u32, op: u32) -> u64 { return 128 + ((((e as u64) * 4) + (op as u64)) % 48) * 8; };
+let ctx_flag_ptr = func(p: ValId, ty: TypeId) @{ fe } !{ OomErr } -> ValId {
+  let sz = ty_size(ty) as u64; return poff_v(p, if sz == 0 { 8 } else { sz })!;
+};
+let box_if_dyn = func(ty: TypeId, v: Val, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
+  if let Some(ds) = dyn_sig_of_ty(ty) { if v.ty.idx != ty.idx { return box_dyn_sig(ds, v, sp)!; } }
+  return v;
+};
 let ensure_eff_data = func() @{ fe } !{ OomErr } -> DataId {
   if fe.has_eff_data { return fe.eff_data; }
-  // 512 bytes: [0..8] abort tag, [8..128] abort payload, [128..512] 48 handler fn_ptr slots
-  let bytes: Vec(u8) = Vec(u8)::filled(512, 0 as u8);
-  let did: DataId = IrBuilder::add_data(mut_of(fe.ib), "__lain_eff_tls", true, 8, reloc(bytes))!;
-  fe.eff_data := did;
-  fe.has_eff_data := true;
-  return did;
+  // 512B: [0..8] abort tag, [8..128] abort payload, [128..512] 48 handler fn_ptr slots
+  let bytes = Vec(u8)::filled(512, 0 as u8);
+  let did = IrBuilder::add_data(mut_of(fe.ib), "_eff_state", true, 8, reloc(bytes))!;
+  fe.eff_data := did; fe.has_eff_data := true; return did;
 };
-
-let eff_tag = func(eidx: u32, op_idx: u32) -> u64 {
-  return (((eidx as u64) + 1) << 32) | (op_idx as u64);
+let store_eff_payload = func(base: ValId, opi: EffOpInfo, vals: Slice(Val)) @{ fe } !{ OomErr } {
+  let mut poff: u64 = 8;
+  loop (ai: u64 = 0) {
+    if ai >= vals.len { break; }
+    let psz = ty_size(fe.tid_lists.get((opi.params.start as u64) + ai)) as u64;
+    store_val(poff_v(base, poff)!, vals[ai])!;
+    poff := poff + (if psz < 8 { 8 } else { psz }); continue (ai + 1);
+  };
 };
-
+let emit_eff_abort = func(
+  base: ValId, eidx: u32, op_idx: u32, opi: EffOpInfo, vals: Slice(Val),
+) @{ fe } !{ OomErr } {
+  st_ir(Ty::Bits(64), cbits(Ty::Bits(64), eff_tag(eidx, op_idx))!, base, 8)!;
+  store_eff_payload(base, opi, vals)!; ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
+};
+let push_local = func(nm: Slice(u8), ty: TypeId, slot: ValId, is_mut: bool, is_param: bool) @{ fe } !{ OomErr } {
+  let lid = LocalId { idx: fe.locals.len() as u32 };
+  fe.locals.push(LocalInfo {
+    name: nm, ty: ty, slot: slot, drop_flag: none_vid(), is_mut: is_mut,
+    is_param: is_param, depth: fe.scope.depth, loop_depth: 0, slot_state: 0, abort_ok: false,
+  })!;
+  Scope::define(mut_of(fe.scope), nm, SymKind::Local(lid), false)!;
+};
+let lookup_local = func(nm: Slice(u8)) @{ fe } -> Option(LocalInfo) {
+  if let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) {
+    if let Local(lid) = sym.kind { return Option(LocalInfo)::some(fe.locals.get(lid.idx as u64)); }
+  }
+  return Option(LocalInfo)::none();
+};
+let emit_ret_zero = func() @{ fe } !{ OomErr } {
+  let rv: ValId = if fe.cur_sret.is_some() or (ir_ty(fe.cur_ret) == Ty::Void) { none_vid() }
+    else { cbits(ir_ty(fe.cur_ret), 0)! };
+  ProcBuilder::emit_ret(mut_of(fe.pb), rv)!;
+};
 let ensure_ctx_data = func(cidx: u32) @{ fe } !{ OomErr } -> DataId {
-  let cd: CtxDefInfo = fe.ctxs.get(cidx as u64);
-  if cd.has_data { return cd.data_id; }
-  let sz: u64 = ty_size(cd.ty) as u64;
-  let total: u64 = (if sz == 0 { 8 } else { sz }) + 8;
-  let bytes: Vec(u8) = Vec(u8)::filled(total, 0 as u8);
-  let did: DataId = IrBuilder::add_data(mut_of(fe.ib), cd.name, true, 8, reloc(bytes))!;
-  let mut cm: Mut(CtxDefInfo) = fe.ctxs.get_mut(cidx as u64);
-  cm.data_id := did;
-  cm.has_data := true;
-  return did;
+  let cd = fe.ctxs.get(cidx as u64); if cd.has_data { return cd.data_id; }
+  let sz = ty_size(cd.ty) as u64;
+  let bytes = Vec(u8)::filled((if sz == 0 { 8 } else { sz }) + 8, 0 as u8);
+  let did = IrBuilder::add_data(mut_of(fe.ib), "_tls_ctx", true, 8, reloc(bytes))!;
+  let mut cm = fe.ctxs.get_mut(cidx as u64); cm.data_id := did; cm.has_data := true; return did;
 };
-
 let expr_has_resume = func(eid: ExprId) @{ fe } -> bool {
   return match Ast::expr_at(fe.ast, eid) {
-    Call(cl) => match Ast::expr_at(fe.ast, cl.callee) {
-      Ident(isp) => eq(span_str(isp), "resume"),
-      _ => false,
-    },
+    Call(cl) => match Ast::expr_at(fe.ast, cl.callee) { Ident(isp) => eq(span_str(isp), "resume"), _ => false },
     Block(blk) => {
       if let Some(te) = blk.tail { if expr_has_resume(te) { return true; } }
       loop (i: u32 = 0) {
         if i >= blk.stmts.len { break; }
-        let sid = fe.ast.stmt_lists.get((blk.stmts.start + i) as u64);
-        let hit: bool = match Ast::stmt_at(fe.ast, sid) {
-          Expr(e) => expr_has_resume(e),
-          Return(oe) => match oe { Some(e) => expr_has_resume(e), None => false },
-          Let(ls) => expr_has_resume(ls.init),
-          _ => false,
+        let hit: bool = match Ast::stmt_at(fe.ast, fe.ast.stmt_lists.get((blk.stmts.start + i) as u64)) {
+          Expr(e) => expr_has_resume(e), Let(ls) => expr_has_resume(ls.init),
+          Return(oe) => match oe { Some(e) => expr_has_resume(e), None => false }, _ => false,
         };
-        if hit { return true; }
-        continue (i + 1);
+        if hit { return true; } continue (i + 1);
       };
       false
     },
-    If(ie) => expr_has_resume(ie.then_block) or match ie.else_expr { Some(e) => expr_has_resume(e), None => false },
+    If(ie) => expr_has_resume(ie.then_block)
+      or match ie.else_expr { Some(e) => expr_has_resume(e), None => false },
     _ => false,
   };
+};
+let take_pb_proc = func(is_ext: bool, is_p: bool) @{ fe } -> Proc {
+  return Proc {
+    name: fe.pb.proc.name, link_name: fe.pb.proc.link_name, is_extern: is_ext, is_pure: is_p,
+    ret_ty: fe.pb.proc.ret_ty, params: fe.pb.proc.params.take(), insts: fe.pb.proc.insts.take(),
+    call_args: fe.pb.proc.call_args.take(), axioms: fe.pb.proc.axioms.take(),
+    meta: fe.pb.proc.meta.take(), val_count: fe.pb.proc.val_count,
+  };
+};
+let emit_arm_yield = func(v: Val, res_ty: TypeId, is_val_h: bool, agg_slot: ValId) @{ fe } !{ OomErr } {
+  if is_val_h {
+    if is_agg(res_ty) { store_val(agg_slot, v)!; }
+    else { ProcBuilder::emit_yield(mut_of(fe.pb), load_val(v)!)!; }
+  }
+};
+let emit_eff_cb_proc = func(arm: HandleArm, opi: EffOpInfo) @{ fe } !{ OomErr, FeFail } -> ValId {
+  let pstart: u32 = fe.fn_params.len() as u32;
+  loop (bi: u32 = 0) {
+    if (bi >= arm.binds.len) or (bi >= opi.params.len) { break; }
+    let bnm = span_str(fe.ast.params.get((arm.binds.start + bi) as u64).name);
+    let pt = fe.tid_lists.get((opi.params.start + bi) as u64);
+    fe.fn_params.push(FnParamInfo { name: bnm, ty: pt, noalias: false })!; continue (bi + 1);
+  };
+  let cfid = FnId { idx: fe.fns.len() as u32 };
+  fe.fn_eff_ranges.push(no_rng())!; fe.fn_ctx_ranges.push(no_rng())!;
+  fe.fns.push(FnInfo {
+    name: "__eff_cb", link_name: "__eff_cb",
+    params: Range { start: pstart, len: (fe.fn_params.len() as u32) - pstart }, ret: opi.ret,
+    is_extern: false, is_export: false, is_generic: false, compiled: false, open_effs: true,
+    decl_id: DeclId { idx: 0 }, body_expr: arm.body, mod_idx: fe.cur_mod,
+    proc_id: ProcId { id: 0 }, sret_bytes: 0, closure_env_ty: void_tid(),
+  })!;
+  let dcb = fe.decl_proc_cb; dcb(cfid)!;
+  return ProcBuilder::sym_proc(mut_of(fe.pb), fe.fns.get(cfid.idx as u64).proc_id)!;
+};
+let collect_arm_effs = func(
+  arm: HandleArm, opn: Slice(u8), ebase: u64, out_e: Mut(Vec(u32)), out_o: Mut(Vec(u32)),
+) @{ fe } !{ OomErr, FeFail } {
+  if let Some(ee) = arm.eff {
+    let _h8 = resolve_eff_expr(ee)!;
+    if let Some(e) = _h8 {
+      if let Some(oi) = find_eff_op(e, opn) { out_e.push(e)!; out_o.push(oi)!; }
+    }
+    return;
+  }
+  loop (k: u64 = ebase) {
+    if k >= fe.emitted_effs.len() { break; }
+    let e = fe.emitted_effs.get(k);
+    if let Some(oi) = find_eff_op(e, opn) {
+      let mut dup = false;
+      loop (mi: u64 = 0) {
+        if mi >= out_e.len() { break; } if out_e.get(mi) == e { dup := true; break; } continue (mi + 1);
+      };
+      if !dup { out_e.push(e)!; out_o.push(oi)!; }
+    }
+    continue (k + 1);
+  };
+  if out_e.len() == 0 {
+    let mut si = fe.scope.entries.len();
+    loop {
+      if si == 0 { break; } si := si - 1;
+      if let Eff(e) = fe.scope.entries.get(si).kind {
+        if let Some(oi) = find_eff_op(e, opn) { out_e.push(e)!; out_o.push(oi)!; break; }
+      }
+    };
+  }
+  if out_e.len() == 0 {
+    loop (ei: u64 = 0) {
+      if ei >= fe.effs.len() { break; }
+      if let Some(oi) = find_eff_op(ei as u32, opn) { out_e.push(ei as u32)!; out_o.push(oi)!; break; }
+      continue (ei + 1);
+    };
+  }
 };
 
 pub {
   let emit_perform = func(pe: PerformExpr, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
-    let oe: Option(u32) = resolve_eff_expr(pe.eff)!;
-    let Some(eidx) = oe else { fail(FeErrKind::UnknownIdent, sp)!; };
-    check_eff_allowed(eidx, sp)!;
-    check_linear_across_abort(sp)!;
-    let op_name: Slice(u8) = span_str(pe.op_name);
-    let Some(op_idx) = find_eff_op(eidx, op_name) else { fail(FeErrKind::UnknownField, pe.op_name)!; };
-    let ed: EffDefInfo = fe.effs.get(eidx as u64);
-    let opi: EffOpInfo = fe.eff_ops.get((ed.ops.start + op_idx) as u64);
-
-    let did: DataId = ensure_eff_data()!;
-    let base: ValId = ProcBuilder::sym_data(mut_of(fe.pb), did)!;
-    // If op returns non-Never, check dynamically if a resumable callback is installed; else abort!
+    let Some(eidx) = resolve_eff_expr(pe.eff)! else { fail(FeErrKind::UnknownIdent, sp)!; };
+    check_eff_allowed(eidx, sp)!; check_linear_across_abort(sp)!;
+    let Some(op_idx) = find_eff_op(eidx, span_str(pe.op_name)) else {
+      fail(FeErrKind::UnknownField, pe.op_name)!;
+    };
+    let edi = fe.effs.get(eidx as u64);
+    let opi = fe.eff_ops.get((edi.ops.start + op_idx) as u64);
+    let base = ProcBuilder::sym_data(mut_of(fe.pb), ensure_eff_data()!)!;
+    let mut eval_args: Vec(Val) = Vec(Val)::with_alloc(fe.alloc);
+    loop (ai: u32 = 0) {
+      if (ai >= pe.args.len) or (ai >= opi.params.len) { break; }
+      let pt = fe.tid_lists.get((opi.params.start + ai) as u64);
+      eval_args.push(eval_e(fe.ast.expr_lists.get((pe.args.start + ai) as u64), some_ty(pt))!)!;
+      continue (ai + 1);
+    };
     if opi.ret.idx != fe.t_never.idx {
-      let mut eval_args: Vec(Val) = Vec(Val)::with_alloc(fe.alloc);
-      loop (ai: u32 = 0) {
-        if (ai >= pe.args.len) or (ai >= opi.params.len) { break; }
-        let pt: TypeId = fe.tid_lists.get((opi.params.start + ai) as u64);
-        eval_args.push(eval_e(fe.ast.expr_lists.get((pe.args.start + ai) as u64), some_ty(pt))!)!;
-        continue (ai + 1);
-      };
-      let hslot_off: u64 = 128 + ((((eidx as u64) * 4) + (op_idx as u64)) % 48) * 8;
-      let hptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), base, hslot_off)!;
-      let fn_ptr: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Addr, hptr, 8)!;
-      let z0: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Addr, 0)!;
-      let is_res: ValId = ProcBuilder::binop(mut_of(fe.pb), Op::Ne, Ty::Addr, fn_ptr, z0)!;
-      let agg_ret: bool = is_agg(opi.ret);
+      let fn_ptr = ld_ir(Ty::Addr, poff_v(base, eff_hslot(eidx, op_idx))!, 8)!;
+      let is_res = ProcBuilder::binop(mut_of(fe.pb), Op::Ne, Ty::Addr, fn_ptr, cbits(Ty::Addr, 0)!)!;
+      let agg_ret = is_agg(opi.ret);
       let sret_slot: ValId = if agg_ret { alloc_local_slot(opi.ret)! } else { none_vid() };
       let rty: Ty = if agg_ret { Ty::Void } else { ir_ty(opi.ret) };
-      let mut itok: IfToken = ProcBuilder::begin_if(mut_of(fe.pb), is_res, rty)!;
-      // Then branch: call resumable handler callback
+      let mut itok = ProcBuilder::begin_if(mut_of(fe.pb), is_res, rty)!;
       let mut call_a: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
       if agg_ret { call_a.push(sret_slot)!; }
       loop (ai: u64 = 0) {
         if ai >= eval_args.len() { break; }
-        let pt: TypeId = fe.tid_lists.get((opi.params.start as u64) + ai);
+        let pt = fe.tid_lists.get((opi.params.start as u64) + ai);
         if ir_ty(pt) != Ty::Void {
           if is_agg(pt) {
-            let tmp: ValId = alloc_local_slot(pt)!; store_val(tmp, eval_args.get(ai))!; call_a.push(tmp)!;
+            let tmp = alloc_local_slot(pt)!; store_val(tmp, eval_args.get(ai))!; call_a.push(tmp)!;
           } else { call_a.push(load_val(eval_args.get(ai))!)!; }
         }
         continue (ai + 1);
       };
-      let rv: ValId = ProcBuilder::call_indirect(mut_of(fe.pb), fn_ptr, call_a.as_slice(), rty, false)!;
+      let rv = ProcBuilder::call_indirect(mut_of(fe.pb), fn_ptr, call_a.as_slice(), rty, false)!;
       if rty != Ty::Void { ProcBuilder::emit_yield(mut_of(fe.pb), rv)!; }
-      // Else branch: abortive perform
       ProcBuilder::begin_else(mut_of(fe.pb), mut_of(itok))!;
-      let tval: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), eff_tag(eidx, op_idx))!;
-      ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), tval, base, 8)!;
-      let mut poff: u64 = 8;
-      loop (ai: u64 = 0) {
-        if ai >= eval_args.len() { break; }
-        let pt: TypeId = fe.tid_lists.get((opi.params.start as u64) + ai);
-        let pslot: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), base, poff)!;
-        store_val(pslot, eval_args.get(ai))!;
-        let psz: u64 = ty_size(pt) as u64;
-        poff := poff + (if psz < 8 { 8 } else { psz });
-        continue (ai + 1);
-      };
-      ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
-      let out_v: ValId = ProcBuilder::end_if(mut_of(fe.pb), itok)!;
-      return if agg_ret { val_of(sret_slot, opi.ret) } else if rty == Ty::Void { val_void() } else { val_of(out_v, opi.ret) };
+      emit_eff_abort(base, eidx, op_idx, opi, eval_args.as_slice())!;
+      let out_v = ProcBuilder::end_if(mut_of(fe.pb), itok)!;
+      return if agg_ret { val_of(sret_slot, opi.ret) }
+        else if rty == Ty::Void { val_void() } else { val_of(out_v, opi.ret) };
     }
-    let tval: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), eff_tag(eidx, op_idx))!;
-    ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), tval, base, 8)!;
-
-    let mut poff: u64 = 8;
-    loop (ai: u32 = 0) {
-      if (ai >= pe.args.len) or (ai >= opi.params.len) { break; }
-      let pt: TypeId = fe.tid_lists.get((opi.params.start + ai) as u64);
-      let av: Val = eval_e(fe.ast.expr_lists.get((pe.args.start + ai) as u64), some_ty(pt))!;
-      let pslot: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), base, poff)!;
-      store_val(pslot, av)!;
-      let psz: u64 = ty_size(pt) as u64;
-      poff := poff + (if psz < 8 { 8 } else { psz });
-      continue (ai + 1);
-    };
-    // Emit return for abortive perform
-    ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
+    emit_eff_abort(base, eidx, op_idx, opi, eval_args.as_slice())!;
     return val_div();
   };
 
   let emit_handle = func(he: HandleExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
-    let did: DataId = ensure_eff_data()!;
-    let base: ValId = ProcBuilder::sym_data(mut_of(fe.pb), did)!;
-    let zero64: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), 0)!;
-    ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), zero64, base, 8)!;
-
-    let hbase: u64 = fe.handled_effs.len();
-    let mut saved_hptrs: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
-    let mut saved_hvals: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
+    let base = ProcBuilder::sym_data(mut_of(fe.pb), ensure_eff_data()!)!;
+    let zero64 = cbits(Ty::Bits(64), 0)!; st_ir(Ty::Bits(64), zero64, base, 8)!;
+    let hbase = fe.handled_effs.len(); let ebase = fe.emitted_effs.len();
+    let mut s_hptrs: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
+    let mut s_hvals: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
     loop (i: u32 = 0) {
       if i >= he.arms.len { break; }
-      let arm: HandleArm = fe.ast.handle_arms.get((he.arms.start + i) as u64);
-      let opn: Slice(u8) = span_str(arm.op_name);
+      let arm = fe.ast.handle_arms.get((he.arms.start + i) as u64); let opn = span_str(arm.op_name);
       if !eq(opn, "return") {
-        let mut eidx_hit: Option(u32) = Option(u32)::none();
-        let mut opidx_hit: u32 = 0;
+        let mut eidx_hit = Option(u32)::none(); let mut opidx_hit: u32 = 0;
         if let Some(ee) = arm.eff {
-          let oe: Option(u32) = resolve_eff_expr(ee)!;
-          if let Some(eidx) = oe {
-            fe.handled_effs.push(eidx)!;
-            if let Some(oi) = find_eff_op(eidx, opn) { eidx_hit := Option(u32)::some(eidx); opidx_hit := oi; }
+          let _h9 = resolve_eff_expr(ee)!;
+          if let Some(e) = _h9 {
+            fe.handled_effs.push(e)!;
+            if let Some(oi) = find_eff_op(e, opn) { eidx_hit := Option(u32)::some(e); opidx_hit := oi; }
           }
         } else {
           loop (ei: u64 = 0) {
@@ -200,538 +259,325 @@ pub {
             continue (ei + 1);
           };
         }
-        // Install callback proc for resumable arms (those calling resume); clear slot to 0 for abortive arms!
         if let Some(eidx) = eidx_hit {
-          let ed: EffDefInfo = fe.effs.get(eidx as u64);
-          let opi: EffOpInfo = fe.eff_ops.get((ed.ops.start + opidx_hit) as u64);
+          let edi = fe.effs.get(eidx as u64);
+          let opi = fe.eff_ops.get((edi.ops.start + opidx_hit) as u64);
           if opi.ret.idx != fe.t_never.idx {
-            let hslot_off: u64 = 128 + ((((eidx as u64) * 4) + (opidx_hit as u64)) % 48) * 8;
-            let hptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), base, hslot_off)!;
-            let old_h: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Addr, hptr, 8)!;
-            let new_h: ValId = if expr_has_resume(arm.body) {
-              let pstart: u32 = fe.fn_params.len() as u32;
-              loop (bi: u32 = 0) {
-                if (bi >= arm.binds.len) or (bi >= opi.params.len) { break; }
-                let bnm: Slice(u8) = span_str(fe.ast.params.get((arm.binds.start + bi) as u64).name);
-                let pt: TypeId = fe.tid_lists.get((opi.params.start + bi) as u64);
-                fe.fn_params.push(FnParamInfo { name: bnm, ty: pt, noalias: false })!;
-                continue (bi + 1);
-              };
-              let cfid: FnId = FnId { idx: fe.fns.len() as u32 };
-              fe.fn_eff_ranges.push(no_rng())!;
-              fe.fn_ctx_ranges.push(no_rng())!;
-              fe.fns.push(FnInfo {
-                name: "__eff_cb", link_name: "__eff_cb",
-                params: Range { start: pstart, len: (fe.fn_params.len() as u32) - pstart }, ret: opi.ret,
-                is_extern: false, is_export: false, is_generic: false, compiled: false,
-                open_effs: true, decl_id: DeclId { idx: 0 }, body_expr: arm.body, mod_idx: fe.cur_mod,
-                proc_id: ProcId { id: 0 }, sret_bytes: 0, closure_env_ty: void_tid(),
-              })!;
-              let dcb = fe.decl_proc_cb;
-              dcb(cfid)!;
-              ProcBuilder::sym_proc(mut_of(fe.pb), fe.fns.get(cfid.idx as u64).proc_id)!
-            } else {
-              ProcBuilder::const_bits(mut_of(fe.pb), Ty::Addr, 0)!
-            };
-            ProcBuilder::store(mut_of(fe.pb), Ty::Addr, new_h, hptr, 8)!;
-            saved_hptrs.push(hptr)!;
-            saved_hvals.push(old_h)!;
+            let hptr = poff_v(base, eff_hslot(eidx, opidx_hit))!;
+            let old_h = ld_ir(Ty::Addr, hptr, 8)!;
+            let new_h: ValId = if expr_has_resume(arm.body) { emit_eff_cb_proc(arm, opi)! }
+              else { cbits(Ty::Addr, 0)! };
+            st_ir(Ty::Addr, new_h, hptr, 8)!; s_hptrs.push(hptr)!; s_hvals.push(old_h)!;
           }
         }
       }
       continue (i + 1);
     };
-
-    let bv: Val = eval_e(he.body, no_ty())!;
+    let hlt = ProcBuilder::begin_loop(mut_of(fe.pb), Ty::Void)!; fe.handle_toks.push(hlt)!;
+    let bv = eval_e(he.body, no_ty())!;
+    if !bv.diverged { ProcBuilder::emit_break(mut_of(fe.pb), hlt, none_vid())!; }
+    let _hl = ProcBuilder::end_loop(mut_of(fe.pb), hlt)!; let _hp = fe.handle_toks.pop();
     loop (si: u64 = 0) {
-      if si >= saved_hptrs.len() { break; }
-      ProcBuilder::store(mut_of(fe.pb), Ty::Addr, saved_hvals.get(si), saved_hptrs.get(si), 8)!;
-      continue (si + 1);
+      if si >= s_hptrs.len() { break; }
+      st_ir(Ty::Addr, s_hvals.get(si), s_hptrs.get(si), 8)!; continue (si + 1);
     };
     fe.handled_effs.truncate(hbase);
 
     let res_ty: TypeId = match want { Some(wt) => wt, None => bv.ty };
-    let is_val_h: bool = ir_ty(res_ty) != Ty::Void;
+    let is_val_h = ir_ty(res_ty) != Ty::Void;
     let agg_slot: ValId = if is_val_h and is_agg(res_ty) { alloc_local_slot(res_ty)! } else { none_vid() };
     let sw_ty: Ty = if is_val_h and (!is_agg(res_ty)) { ir_ty(res_ty) } else { Ty::Void };
-
-    let cur_tag: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Bits(64), base, 8)!;
-    let mut tok: SwitchToken = ProcBuilder::begin_switch(mut_of(fe.pb), cur_tag, Ty::Bits(64), sw_ty)!;
-
-    // Case 0: normal return
+    let mut tok = ProcBuilder::begin_switch(
+      mut_of(fe.pb), ld_ir(Ty::Bits(64), base, 8)!, Ty::Bits(64), sw_ty,
+    )!;
     ProcBuilder::emit_case(mut_of(fe.pb), mut_of(tok), 0)!;
-    let mut has_ret_arm: bool = false;
+    let mut has_ret_arm = false;
     loop (i: u32 = 0) {
       if i >= he.arms.len { break; }
-      let arm: HandleArm = fe.ast.handle_arms.get((he.arms.start + i) as u64);
+      let arm = fe.ast.handle_arms.get((he.arms.start + i) as u64);
       if eq(span_str(arm.op_name), "return") {
-        has_ret_arm := true;
-        Scope::push_scope(mut_of(fe.scope))!;
+        has_ret_arm := true; Scope::push_scope(mut_of(fe.scope))!;
         if let Some(bsp) = arm.bind_name {
-          let bnm: Slice(u8) = span_str(bsp);
+          let bnm = span_str(bsp);
           if !eq(bnm, "_") {
-            let slot: ValId = alloc_local_slot(bv.ty)!;
-            store_val(slot, bv)!;
-            let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
-            fe.locals.push(LocalInfo {
-              name: bnm, ty: bv.ty, slot: slot, drop_flag: none_vid(),
-              is_mut: false, is_param: false, depth: fe.scope.depth, loop_depth: 0,
-              slot_state: 0, abort_ok: false,
-            })!;
-            Scope::define(mut_of(fe.scope), bnm, SymKind::Local(lid), false)!;
+            let slot = alloc_local_slot(bv.ty)!;
+            store_val(slot, bv)!; push_local(bnm, bv.ty, slot, false, false)!;
           }
         }
-        let rv: Val = eval_e(arm.body, if is_val_h { some_ty(res_ty) } else { no_ty() })!;
-        if (!rv.diverged) and is_val_h {
-          if is_agg(res_ty) { store_val(agg_slot, rv)!; }
-          else { ProcBuilder::emit_yield(mut_of(fe.pb), load_val(rv)!)!; }
-        }
-        Scope::pop_scope(mut_of(fe.scope));
-        break;
+        let rv = eval_e(arm.body, if is_val_h { some_ty(res_ty) } else { no_ty() })!;
+        if !rv.diverged { emit_arm_yield(rv, res_ty, is_val_h, agg_slot)!; }
+        Scope::pop_scope(mut_of(fe.scope)); break;
       }
       continue (i + 1);
     };
-    if (!has_ret_arm) and is_val_h {
-      if is_agg(res_ty) { store_val(agg_slot, bv)!; }
-      else { ProcBuilder::emit_yield(mut_of(fe.pb), load_val(bv)!)!; }
-    }
-
-    // Effect op arms
+    if !has_ret_arm { emit_arm_yield(bv, res_ty, is_val_h, agg_slot)!; }
     loop (i: u32 = 0) {
       if i >= he.arms.len { break; }
-      let arm: HandleArm = fe.ast.handle_arms.get((he.arms.start + i) as u64);
-      let opn: Slice(u8) = span_str(arm.op_name);
+      let arm = fe.ast.handle_arms.get((he.arms.start + i) as u64); let opn = span_str(arm.op_name);
       if !eq(opn, "return") {
-        let mut eidx_hit: Option(u32) = Option(u32)::none();
-        let mut opidx_hit: u32 = 0;
-        loop (ei: u64 = 0) {
-          if ei >= fe.effs.len() { break; }
-          if let Some(oi) = find_eff_op(ei as u32, opn) {
-            eidx_hit := Option(u32)::some(ei as u32);
-            opidx_hit := oi;
-            break;
-          }
-          continue (ei + 1);
-        };
-        if let Some(eidx) = eidx_hit {
+        let mut me: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
+        let mut mo: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
+        collect_arm_effs(arm, opn, ebase, mut_of(me), mut_of(mo))!;
+        loop (mi: u64 = 0) {
+          if mi >= me.len() { break; }
+          let eidx = me.get(mi); let opidx_hit = mo.get(mi);
           ProcBuilder::emit_case(mut_of(fe.pb), mut_of(tok), eff_tag(eidx, opidx_hit))!;
-          ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), zero64, base, 8)!;
-          Scope::push_scope(mut_of(fe.scope))!;
-          let ed: EffDefInfo = fe.effs.get(eidx as u64);
-          let opi: EffOpInfo = fe.eff_ops.get((ed.ops.start + opidx_hit) as u64);
+          st_ir(Ty::Bits(64), zero64, base, 8)!; Scope::push_scope(mut_of(fe.scope))!;
+          let edi = fe.effs.get(eidx as u64);
+          let opi = fe.eff_ops.get((edi.ops.start + opidx_hit) as u64);
           let mut poff: u64 = 8;
           loop (bi: u32 = 0) {
             if (bi >= arm.binds.len) or (bi >= opi.params.len) { break; }
-            let bnm: Slice(u8) = span_str(fe.ast.params.get((arm.binds.start + bi) as u64).name);
-            let pt: TypeId = fe.tid_lists.get((opi.params.start + bi) as u64);
+            let bnm = span_str(fe.ast.params.get((arm.binds.start + bi) as u64).name);
+            let pt = fe.tid_lists.get((opi.params.start + bi) as u64);
             if !eq(bnm, "_") {
-              let pslot: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), base, poff)!;
-              let slot: ValId = alloc_local_slot(pt)!;
-              store_val(slot, Val { id: none_vid(), ty: pt, addr: pslot, is_place: true, diverged: false })!;
-              let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
-              fe.locals.push(LocalInfo {
-                name: bnm, ty: pt, slot: slot, drop_flag: none_vid(),
-                is_mut: false, is_param: false, depth: fe.scope.depth, loop_depth: 0,
-                slot_state: 0, abort_ok: false,
-              })!;
-              Scope::define(mut_of(fe.scope), bnm, SymKind::Local(lid), false)!;
+              let slot = alloc_local_slot(pt)!;
+              store_val(slot, val_place(poff_v(base, poff)!, pt))!;
+              push_local(bnm, pt, slot, false, false)!;
             }
-            let psz: u64 = ty_size(pt) as u64;
-            poff := poff + (if psz < 8 { 8 } else { psz });
-            continue (bi + 1);
+            let psz = ty_size(pt) as u64;
+            poff := poff + (if psz < 8 { 8 } else { psz }); continue (bi + 1);
           };
-          let av: Val = eval_e(arm.body, if is_val_h { some_ty(res_ty) } else { no_ty() })!;
-          if (!av.diverged) and is_val_h {
-            if is_agg(res_ty) { store_val(agg_slot, av)!; }
-            else { ProcBuilder::emit_yield(mut_of(fe.pb), load_val(av)!)!; }
-          }
-          Scope::pop_scope(mut_of(fe.scope));
-        }
+          let av = eval_e(arm.body, if is_val_h { some_ty(res_ty) } else { no_ty() })!;
+          if !av.diverged { emit_arm_yield(av, res_ty, is_val_h, agg_slot)!; }
+          Scope::pop_scope(mut_of(fe.scope)); continue (mi + 1);
+        };
       }
       continue (i + 1);
     };
-
-    ProcBuilder::emit_default(mut_of(fe.pb), mut_of(tok))!;
-    // Unhandled abortive effect from an inner handle: propagate up to enclosing handle!
-    if fe.cur_sret.is_some() or (ir_ty(fe.cur_ret) == Ty::Void) {
-      ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
-    } else {
-      let zret: ValId = ProcBuilder::const_bits(mut_of(fe.pb), ir_ty(fe.cur_ret), 0)!;
-      ProcBuilder::emit_ret(mut_of(fe.pb), zret)!;
-    }
-    let rvid: ValId = ProcBuilder::end_switch(mut_of(fe.pb), tok)!;
+    fe.emitted_effs.truncate(ebase);
+    ProcBuilder::emit_default(mut_of(fe.pb), mut_of(tok))!; emit_ret_zero()!;
+    let rvid = ProcBuilder::end_switch(mut_of(fe.pb), tok)!;
     if !is_val_h { return val_void(); }
     return if is_agg(res_ty) { val_of(agg_slot, res_ty) } else { val_of(rvid, res_ty) };
   };
 
-  let emit_ctx_block = func(cb: ContextBlockExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
-    let mut saved_ptrs: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
-    let mut saved_old: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
-    let mut saved_tys: Vec(TypeId) = Vec(TypeId)::with_alloc(fe.alloc);
-    let mut saved_fptrs: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
-    let mut saved_fvals: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
-    let param_base: u64 = fe.ctx_ids.len();
+  let emit_ctx_block = func(
+    cb: ContextBlockExpr, sp: Span, want: Option(TypeId),
+  ) @{ fe } !{ OomErr, FeFail } -> Val {
+    let mut s_ptrs: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
+    let mut s_old: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
+    let mut s_tys: Vec(TypeId) = Vec(TypeId)::with_alloc(fe.alloc);
+    let mut s_fptrs: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
+    let mut s_fvals: Vec(ValId) = Vec(ValId)::with_alloc(fe.alloc);
+    let param_base = fe.ctx_ids.len();
     loop (i: u32 = 0) {
       if i >= cb.binds.len { break; }
-      let b: ContextBind = fe.ast.ctx_binds.get((cb.binds.start + i) as u64);
+      let b = fe.ast.ctx_binds.get((cb.binds.start + i) as u64);
       let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(b.name)) else {
         fail(FeErrKind::UnknownIdent, b.name)!;
       };
       let Ctx(cidx) = sym.kind else { fail(FeErrKind::TypeMismatch, b.name)!; };
-      let cd: CtxDefInfo = fe.ctxs.get(cidx as u64);
-      let did: DataId = ensure_ctx_data(cidx)!;
-      let ptr: ValId = ProcBuilder::sym_data(mut_of(fe.pb), did)!;
-      let old_slot: ValId = alloc_local_slot(cd.ty)!;
-      store_val(old_slot, Val { id: none_vid(), ty: cd.ty, addr: ptr, is_place: true, diverged: false })!;
-      let sz: u64 = ty_size(cd.ty) as u64;
-      let foff: u64 = if sz == 0 { 8 } else { sz };
-      let fptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), ptr, foff)!;
-      let old_f: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Bits(8), fptr, 1)!;
-      if cd.abi_mode == 1 {
-        let pslot: ValId = alloc_local_slot(cd.ty)!;
-        if let Some(ve) = b.val {
-          let mut nv: Val = eval_e(ve, some_ty(cd.ty))!;
-          if let Some(ds_idx) = dyn_sig_of_ty(cd.ty) {
-            if nv.ty.idx != cd.ty.idx { nv := box_dyn_sig(ds_idx, nv, sp)!; }
-          }
-          store_val(pslot, nv)!;
-          store_val(ptr, nv)!;
-          let one8: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 1)!;
-          ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), one8, fptr, 1)!;
-        }
-        fe.ctx_ids.push(cidx)!;
-        fe.ctx_vals.push(pslot)!;
-      } else {
-        if let Some(ve) = b.val {
-          let mut nv: Val = eval_e(ve, some_ty(cd.ty))!;
-          if let Some(ds_idx) = dyn_sig_of_ty(cd.ty) {
-            if nv.ty.idx != cd.ty.idx { nv := box_dyn_sig(ds_idx, nv, sp)!; }
-          }
-          store_val(ptr, nv)!;
-          let one8: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 1)!;
-          ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), one8, fptr, 1)!;
-        }
+      let cd = fe.ctxs.get(cidx as u64);
+      let ptr = ProcBuilder::sym_data(mut_of(fe.pb), ensure_ctx_data(cidx)!)!;
+      let old_slot = alloc_local_slot(cd.ty)!; store_val(old_slot, val_place(ptr, cd.ty))!;
+      let fptr = ctx_flag_ptr(ptr, cd.ty)!; let old_f = ld_ir(Ty::Bits(8), fptr, 1)!;
+      let pslot: ValId = if cd.abi_mode == 1 { alloc_local_slot(cd.ty)! } else { none_vid() };
+      if let Some(ve) = b.val {
+        let nv = box_if_dyn(cd.ty, eval_e(ve, some_ty(cd.ty))!, sp)!;
+        if cd.abi_mode == 1 { store_val(pslot, nv)!; }
+        store_val(ptr, nv)!; st_ir(Ty::Bits(8), cbits(Ty::Bits(8), 1)!, fptr, 1)!;
       }
-      saved_ptrs.push(ptr)!;
-      saved_old.push(old_slot)!;
-      saved_tys.push(cd.ty)!;
-      saved_fptrs.push(fptr)!;
-      saved_fvals.push(old_f)!;
-      continue (i + 1);
+      if cd.abi_mode == 1 { fe.ctx_ids.push(cidx)!; fe.ctx_vals.push(pslot)!; }
+      s_ptrs.push(ptr)!; s_old.push(old_slot)!; s_tys.push(cd.ty)!;
+      s_fptrs.push(fptr)!; s_fvals.push(old_f)!; continue (i + 1);
     };
-    let res: Val = eval_e(cb.body, want)!;
-    fe.ctx_ids.truncate(param_base);
-    fe.ctx_vals.truncate(param_base);
+    let res = eval_e(cb.body, want)!;
+    fe.ctx_ids.truncate(param_base); fe.ctx_vals.truncate(param_base);
     loop (i: u64 = 0) {
-      if i >= saved_ptrs.len() { break; }
-      store_val(saved_ptrs.get(i), Val { id: none_vid(), ty: saved_tys.get(i), addr: saved_old.get(i), is_place: true, diverged: false })!;
-      ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), saved_fvals.get(i), saved_fptrs.get(i), 1)!;
-      continue (i + 1);
+      if i >= s_ptrs.len() { break; }
+      store_val(s_ptrs.get(i), val_place(s_old.get(i), s_tys.get(i)))!;
+      st_ir(Ty::Bits(8), s_fvals.get(i), s_fptrs.get(i), 1)!; continue (i + 1);
     };
     return res;
   };
 
   let emit_ctx_read = func(cidx: u32) @{ fe } !{ OomErr, FeFail } -> Val {
-    let cd: CtxDefInfo = fe.ctxs.get(cidx as u64);
+    let cd = fe.ctxs.get(cidx as u64);
     if cd.abi_mode == 1 {
-      let mut ci: u64 = fe.ctx_ids.len();
+      let mut ci = fe.ctx_ids.len();
       loop {
-        if ci == 0 { break; }
-        ci := ci - 1;
-        if fe.ctx_ids.get(ci) == cidx {
-          return val_place(fe.ctx_vals.get(ci), cd.ty);
-        }
+        if ci == 0 { break; } ci := ci - 1;
+        if fe.ctx_ids.get(ci) == cidx { return val_place(fe.ctx_vals.get(ci), cd.ty); }
       };
-      // Not bound as param (e.g. inside #[export] or C-ABI callback): fall through to mirrored TLS slot!
     }
-    let did: DataId = ensure_ctx_data(cidx)!;
-    let ptr: ValId = ProcBuilder::sym_data(mut_of(fe.pb), did)!;
-    let sz: u64 = ty_size(cd.ty) as u64;
-    let foff: u64 = if sz == 0 { 8 } else { sz };
-    let fptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), ptr, foff)!;
-    let fval: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Bits(8), fptr, 1)!;
-    let z8: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 0)!;
-    let cond: ValId = ProcBuilder::binop(mut_of(fe.pb), Op::Eq, Ty::Bits(8), fval, z8)!;
-    let tok: IfToken = ProcBuilder::begin_if(mut_of(fe.pb), cond, Ty::Void)!;
-    let one8: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(8), 1)!;
-    ProcBuilder::store(mut_of(fe.pb), Ty::Bits(8), one8, fptr, 1)!;
-    Scope::push_scope(mut_of(fe.scope))!;
+    let ptr = ProcBuilder::sym_data(mut_of(fe.pb), ensure_ctx_data(cidx)!)!;
+    let fptr = ctx_flag_ptr(ptr, cd.ty)!;
+    let cond = ProcBuilder::binop(
+      mut_of(fe.pb), Op::Eq, Ty::Bits(8), ld_ir(Ty::Bits(8), fptr, 1)!, cbits(Ty::Bits(8), 0)!,
+    )!;
+    let tok = ProcBuilder::begin_if(mut_of(fe.pb), cond, Ty::Void)!;
+    st_ir(Ty::Bits(8), cbits(Ty::Bits(8), 1)!, fptr, 1)!; Scope::push_scope(mut_of(fe.scope))!;
     if cd.def_mod > 0 {
       let m = fe.mods.get(cd.def_mod as u64);
       loop (si: u32 = 0) {
         if si >= m.syms_len { break; }
         let e = fe.mod_syms.get((m.syms_start + si) as u64);
-        Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!;
-        continue (si + 1);
+        Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!; continue (si + 1);
       };
     }
-    let mut dv: Val = eval_e(cd.default_expr, some_ty(cd.ty))!;
-    Scope::pop_scope(mut_of(fe.scope));
-    if !dv.diverged {
-      if let Some(ds_idx) = dyn_sig_of_ty(cd.ty) {
-        if dv.ty.idx != cd.ty.idx { dv := box_dyn_sig(ds_idx, dv, Ast::expr_span(fe.ast, cd.default_expr))!; }
-      }
-      store_val(ptr, dv)!;
-    }
-    let _e: ValId = ProcBuilder::end_if(mut_of(fe.pb), tok)!;
-    return Val { id: none_vid(), ty: cd.ty, addr: ptr, is_place: true, diverged: false };
+    let dv = eval_e(cd.default_expr, some_ty(cd.ty))!; Scope::pop_scope(mut_of(fe.scope));
+    if !dv.diverged { store_val(ptr, box_if_dyn(cd.ty, dv, Ast::expr_span(fe.ast, cd.default_expr))!)!; }
+    let _e = ProcBuilder::end_if(mut_of(fe.pb), tok)!; return val_place(ptr, cd.ty);
   };
 
   let emit_eff_unwind_check = func() @{ fe } !{ OomErr } {
     if !fe.has_eff_data { return; }
-    if fe.handled_effs.len() > 0 { return; }
-    let base: ValId = ProcBuilder::sym_data(mut_of(fe.pb), fe.eff_data)!;
-    let tag: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Bits(64), base, 8)!;
-    let z64: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), 0)!;
-    let ab: ValId = ProcBuilder::binop(mut_of(fe.pb), Op::Ne, Ty::Bits(64), tag, z64)!;
-    let tok: IfToken = ProcBuilder::begin_if(mut_of(fe.pb), ab, Ty::Void)!;
-    if fe.cur_sret.is_some() or (ir_ty(fe.cur_ret) == Ty::Void) {
-      ProcBuilder::emit_ret(mut_of(fe.pb), none_vid())!;
-    } else {
-      let ret_ir: Ty = ir_ty(fe.cur_ret);
-      let zret: ValId = ProcBuilder::const_bits(mut_of(fe.pb), ret_ir, 0)!;
-      ProcBuilder::emit_ret(mut_of(fe.pb), zret)!;
-    }
-    let _e: ValId = ProcBuilder::end_if(mut_of(fe.pb), tok)!;
+    let base = ProcBuilder::sym_data(mut_of(fe.pb), fe.eff_data)!;
+    let ab = ProcBuilder::binop(
+      mut_of(fe.pb), Op::Ne, Ty::Bits(64), ld_ir(Ty::Bits(64), base, 8)!, cbits(Ty::Bits(64), 0)!,
+    )!;
+    let tok = ProcBuilder::begin_if(mut_of(fe.pb), ab, Ty::Void)!;
+    if fe.handle_toks.len() > 0 {
+      ProcBuilder::emit_break(mut_of(fe.pb), fe.handle_toks.get(fe.handle_toks.len() - 1), none_vid())!;
+    } else { emit_ret_zero()!; }
+    let _e = ProcBuilder::end_if(mut_of(fe.pb), tok)!;
   };
 
   let emit_coro_step_fn = func(target_fid: FnId, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
-    let tfi: FnInfo = fe.fns.get(target_fid.idx as u64);
-    let mut ptys: Vec(Ty) = Vec(Ty)::new();
-    ptys.push(Ty::Addr)!;
-    let pid: ProcId = IrBuilder::declare_extern(mut_of(fe.ib), "__coro_step", "__coro_step", reloc(ptys), Ty::Bits(64))!;
-    let mut pr_mut = fe.ib.ir.procs.get_mut(pid.id);
-    pr_mut.is_extern := false;
-
-    // Save current proc builder & local state
-    let saved_pb: ProcBuilder::Self = ProcBuilder {
-      proc: Proc {
-        name: fe.pb.proc.name, link_name: fe.pb.proc.link_name,
-        is_extern: fe.pb.proc.is_extern, is_pure: fe.pb.proc.is_pure,
-        ret_ty: fe.pb.proc.ret_ty, params: fe.pb.proc.params.take(),
-        insts: fe.pb.proc.insts.take(), call_args: fe.pb.proc.call_args.take(),
-        axioms: fe.pb.proc.axioms.take(), meta: fe.pb.proc.meta.take(),
-        val_count: fe.pb.proc.val_count,
-      },
+    let tfi = fe.fns.get(target_fid.idx as u64);
+    let mut ptys: Vec(Ty) = Vec(Ty)::new(); ptys.push(Ty::Addr)!;
+    let pid = IrBuilder::declare_extern(
+      mut_of(fe.ib), "__coro_step", "__coro_step", reloc(ptys), Ty::Bits(64),
+    )!;
+    let mut pr_mut = fe.ib.ir.procs.get_mut(pid.id); pr_mut.is_extern := false;
+    let saved_pb = ProcBuilder {
+      proc: take_pb_proc(fe.pb.proc.is_extern, fe.pb.proc.is_pure),
       next_val: fe.pb.next_val, next_label: fe.pb.next_label,
     };
-    let saved_locals: Vec(LocalInfo) = fe.locals.take();
-    let saved_ret: TypeId = fe.cur_ret;
-    let saved_sret: Option(ValId) = fe.cur_sret;
-
-    let mut ptys2: Vec(Ty) = Vec(Ty)::new();
-    ptys2.push(Ty::Addr)!;
+    let saved_locals = fe.locals.take(); let saved_ret = fe.cur_ret; let saved_sret = fe.cur_sret;
+    let mut ptys2: Vec(Ty) = Vec(Ty)::new(); ptys2.push(Ty::Addr)!;
     fe.pb := ProcBuilder::new("__coro_step", reloc(ptys2), Ty::Bits(64));
     fe.locals := Vec(LocalInfo)::with_alloc(fe.alloc);
-    fe.cur_ret := fe.t_u64;
-    fe.cur_sret := Option(ValId)::none();
-    Scope::push_scope(mut_of(fe.scope))!;
+    fe.cur_ret := fe.t_u64; fe.cur_sret := Option(ValId)::none(); Scope::push_scope(mut_of(fe.scope))!;
 
-    let frame: ValId = ProcBuilder::param(ref_of(fe.pb), 0);
-    // Bind target param 0 to frame + 56 (CoroHdr.param0)
+    let frame = ProcBuilder::param(ref_of(fe.pb), 0);
     if tfi.params.len >= 1 {
-      let p0: FnParamInfo = fe.fn_params.get(tfi.params.start as u64);
-      let p0_slot: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), frame, 56)!;
-      let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
-      fe.locals.push(LocalInfo {
-        name: p0.name, ty: p0.ty, slot: p0_slot, drop_flag: none_vid(),
-        is_mut: false, is_param: true, depth: fe.scope.depth, loop_depth: 0,
-        slot_state: 0, abort_ok: false,
-      })!;
-      Scope::define(mut_of(fe.scope), p0.name, SymKind::Local(lid), false)!;
+      let p0 = fe.fn_params.get(tfi.params.start as u64);
+      push_local(p0.name, p0.ty, poff_v(frame, 56)!, false, true)!;
     }
-
-    // Collect top-level statements & pre-allocate frame slots [64..] for all Let locals
     let mut stmts: Vec(StmtId) = Vec(StmtId)::with_alloc(fe.alloc);
-    let mut perf_idxs: Vec(u64) = Vec(u64)::with_alloc(fe.alloc);
-    let mut foff: u64 = 64;
+    let mut perf_idxs: Vec(u64) = Vec(u64)::with_alloc(fe.alloc); let mut foff: u64 = 64;
     if let Block(blk) = Ast::expr_at(fe.ast, tfi.body_expr) {
       loop (i: u32 = 0) {
         if i >= blk.stmts.len { break; }
-        let sid = fe.ast.stmt_lists.get((blk.stmts.start + i) as u64);
-        stmts.push(sid)!;
+        let sid = fe.ast.stmt_lists.get((blk.stmts.start + i) as u64); stmts.push(sid)!;
         if let Let(ls) = Ast::stmt_at(fe.ast, sid) {
           let lt: TypeId = match ls.ty { Some(te) => resolve_type(te)!, None => fe.t_u64 };
-          let lslot: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), frame, foff)!;
-          let lsz: u64 = ty_size(lt) as u64;
+          let lsz = ty_size(lt) as u64;
+          push_local(span_str(ls.name), lt, poff_v(frame, foff)!, ls.is_mut, false)!;
           foff := foff + (if lsz < 8 { 8 } else { (lsz + 7) & (~(7 as u64)) });
-          let lnm: Slice(u8) = span_str(ls.name);
-          let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
-          fe.locals.push(LocalInfo {
-            name: lnm, ty: lt, slot: lslot, drop_flag: none_vid(),
-            is_mut: ls.is_mut, is_param: false, depth: fe.scope.depth, loop_depth: 0,
-            slot_state: 0, abort_ok: false,
-          })!;
-          Scope::define(mut_of(fe.scope), lnm, SymKind::Local(lid), false)!;
-          if let Perform(_) = Ast::expr_at(fe.ast, ls.init) {
-            perf_idxs.push(stmts.len() - 1)!;
-          }
+          if let Perform(_) = Ast::expr_at(fe.ast, ls.init) { perf_idxs.push(stmts.len() - 1)!; }
         } else if let Expr(e) = Ast::stmt_at(fe.ast, sid) {
           if let Perform(_) = Ast::expr_at(fe.ast, e) { perf_idxs.push(stmts.len() - 1)!; }
         }
         continue (i + 1);
       };
     }
-
-    let cur_st: ValId = ProcBuilder::load(mut_of(fe.pb), Ty::Bits(64), frame, 8)!;
-    let mut tok: SwitchToken = ProcBuilder::begin_switch(mut_of(fe.pb), cur_st, Ty::Bits(64), Ty::Void)!;
-    let n_states: u64 = perf_idxs.len() + 1;
+    let mut tok = ProcBuilder::begin_switch(
+      mut_of(fe.pb), ld_ir(Ty::Bits(64), frame, 8)!, Ty::Bits(64), Ty::Void,
+    )!;
     let stmt_cb = fe.stmt_cb;
     loop (st_i: u64 = 0) {
-      if st_i >= n_states { break; }
+      if st_i >= (perf_idxs.len() + 1) { break; }
       ProcBuilder::emit_case(mut_of(fe.pb), mut_of(tok), st_i)!;
       let start_s: u64 = if st_i == 0 { 0 } else { perf_idxs.get(st_i - 1) + 1 };
       let end_s: u64 = if st_i < perf_idxs.len() { perf_idxs.get(st_i) } else { stmts.len() };
-      // If resuming from previous perform, store CoroHdr.resume_val (frame + 8) into its target local
       if st_i > 0 {
-        let psid = stmts.get(perf_idxs.get(st_i - 1));
-        if let Let(ls) = Ast::stmt_at(fe.ast, psid) {
-          if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(ls.name)) {
-            if let Local(lid) = sym.kind {
-              let li = fe.locals.get(lid.idx as u64);
-              let rv_ptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), frame, 8)!;
-              let rv: ValId = ProcBuilder::load(mut_of(fe.pb), ir_ty(li.ty), rv_ptr, 8)!;
-              ProcBuilder::store(mut_of(fe.pb), ir_ty(li.ty), rv, li.slot, 8)!;
-            }
+        if let Let(ls) = Ast::stmt_at(fe.ast, stmts.get(perf_idxs.get(st_i - 1))) {
+          if let Some(li) = lookup_local(span_str(ls.name)) {
+            st_ir(ir_ty(li.ty), ld_ir(ir_ty(li.ty), poff_v(frame, 8)!, 8)!, li.slot, 8)!;
           }
         }
       }
-      // Execute statements in [start_s .. end_s)
       loop (si: u64 = start_s) {
         if si >= end_s { break; }
         let sid = stmts.get(si);
         if let Let(ls) = Ast::stmt_at(fe.ast, sid) {
-          if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(ls.name)) {
-            if let Local(lid) = sym.kind {
-              let li = fe.locals.get(lid.idx as u64);
-              let iv: Val = eval_e(ls.init, some_ty(li.ty))!;
-              store_val(li.slot, iv)!;
-            }
+          if let Some(li) = lookup_local(span_str(ls.name)) {
+            store_val(li.slot, eval_e(ls.init, some_ty(li.ty))!)!;
           }
-        } else {
-          let _d: bool = stmt_cb(sid)!;
-        }
+        } else { let _d = stmt_cb(sid)!; }
         continue (si + 1);
       };
       if st_i < perf_idxs.len() {
-        // Suspend at perform statement
-        let psid = stmts.get(perf_idxs.get(st_i));
-        let pexpr: ExprId = match Ast::stmt_at(fe.ast, psid) {
-          Let(ls) => ls.init,
-          Expr(e) => e,
-          _ => ExprId { idx: 0 },
+        let pexpr: ExprId = match Ast::stmt_at(fe.ast, stmts.get(perf_idxs.get(st_i))) {
+          Let(ls) => ls.init, Expr(e) => e, _ => ExprId { idx: 0 },
         };
         if let Perform(pe) = Ast::expr_at(fe.ast, pexpr) {
           if pe.args.len >= 1 {
-            let av: Val = eval_e(fe.ast.expr_lists.get(pe.args.start as u64), some_ty(fe.t_u64))!;
-            let a0_ptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), frame, 24)!;
-            ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), load_val(av)!, a0_ptr, 8)!;
+            let av = eval_e(fe.ast.expr_lists.get(pe.args.start as u64), some_ty(fe.t_u64))!;
+            st_ir(Ty::Bits(64), load_val(av)!, poff_v(frame, 24)!, 8)!;
           }
         }
-        let nxt_st: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), st_i + 1)!;
-        ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), nxt_st, frame, 8)!;
-        let one: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), 1)!;
-        ProcBuilder::emit_ret(mut_of(fe.pb), one)!;
+        st_ir(Ty::Bits(64), cbits(Ty::Bits(64), st_i + 1)!, frame, 8)!;
+        ProcBuilder::emit_ret(mut_of(fe.pb), cbits(Ty::Bits(64), 1)!)!;
       } else {
-        let z0: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), 0)!;
-        ProcBuilder::store(mut_of(fe.pb), Ty::Bits(64), z0, frame, 8)!;
-        ProcBuilder::emit_ret(mut_of(fe.pb), z0)!;
+        let z0 = cbits(Ty::Bits(64), 0)!;
+        st_ir(Ty::Bits(64), z0, frame, 8)!; ProcBuilder::emit_ret(mut_of(fe.pb), z0)!;
       }
       continue (st_i + 1);
     };
     ProcBuilder::emit_default(mut_of(fe.pb), mut_of(tok))!;
-    let zd: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), 0)!;
-    ProcBuilder::emit_ret(mut_of(fe.pb), zd)!;
-    let _sw: ValId = ProcBuilder::end_switch(mut_of(fe.pb), tok)!;
-
-    let finished: Proc = Proc {
-      name: fe.pb.proc.name, link_name: fe.pb.proc.link_name,
-      is_extern: false, is_pure: false,
-      ret_ty: fe.pb.proc.ret_ty, params: fe.pb.proc.params.take(),
-      insts: fe.pb.proc.insts.take(), call_args: fe.pb.proc.call_args.take(),
-      axioms: fe.pb.proc.axioms.take(), meta: fe.pb.proc.meta.take(),
-      val_count: fe.pb.proc.val_count,
-    };
-    fe.ib.ir.procs.set(pid.id, reloc(finished));
-    Scope::pop_scope(mut_of(fe.scope));
-    fe.pb := reloc(saved_pb);
-    fe.locals := reloc(saved_locals);
-    fe.cur_ret := saved_ret;
-    fe.cur_sret := saved_sret;
+    ProcBuilder::emit_ret(mut_of(fe.pb), cbits(Ty::Bits(64), 0)!)!;
+    let _sw = ProcBuilder::end_switch(mut_of(fe.pb), tok)!;
+    fe.ib.ir.procs.set(pid.id, take_pb_proc(false, false)); Scope::pop_scope(mut_of(fe.scope));
+    fe.pb := reloc(saved_pb); fe.locals := reloc(saved_locals);
+    fe.cur_ret := saved_ret; fe.cur_sret := saved_sret;
     return val_of(ProcBuilder::sym_proc(mut_of(fe.pb), pid)!, fe.t_raw);
   };
 
   let emit_func_lit = func(fne: FuncExpr, sp: Span, want: Option(TypeId)) @{ fe } !{ OomErr, FeFail } -> Val {
-    let want_cl: bool = fne.has_captures or match want {
+    let want_cl = fne.has_captures or match want {
       Some(wt) => match ty_at(wt) { FnPtr(fpi) => fe.fn_ptrs.get(fpi as u64).is_closure, _ => false },
       None => false,
     };
-    let mut env_ty: TypeId = void_tid();
-    let mut env_ptr: ValId = ProcBuilder::const_bits(mut_of(fe.pb), Ty::Addr, 0)!;
+    let mut env_ty = void_tid(); let mut env_ptr = cbits(Ty::Addr, 0)!;
     if want_cl and (fne.captures.len > 0) {
       let mut fts: Vec(FieldInfo) = Vec(FieldInfo)::with_alloc(fe.alloc);
       let mut cap_vals: Vec(Val) = Vec(Val)::with_alloc(fe.alloc);
-      let mut off: u32 = 0;
-      let mut max_a: u32 = 1;
+      let mut off: u32 = 0; let mut max_a: u32 = 1;
       loop (ci: u32 = 0) {
         if ci >= fne.captures.len { break; }
-        let cap: CaptureItem = fe.ast.captures.get((fne.captures.start + ci) as u64);
-        let cnm: Slice(u8) = span_str(cap.name);
+        let cap = fe.ast.captures.get((fne.captures.start + ci) as u64); let cnm = span_str(cap.name);
         let Some(sym) = Scope::lookup(ref_of(fe.scope), cnm) else { fail(FeErrKind::UnknownIdent, cap.name)!; };
         let Local(lid) = sym.kind else { fail(FeErrKind::Unsupported, cap.name)!; };
-        let li: LocalInfo = fe.locals.get(lid.idx as u64);
-        let ft: TypeId = match cap.mode {
-          Val => li.ty,
-          Ref => mk_ref(li.ty)!,
-          Mut => mk_mut(li.ty)!,
-        };
-        let a: u32 = ty_align(ft);
-        if a > max_a { max_a := a; }
+        let li = fe.locals.get(lid.idx as u64);
+        let ft: TypeId = match cap.mode { Val => li.ty, Ref => mk_ref(li.ty)!, Mut => mk_mut(li.ty)! };
+        let a = ty_align(ft); if a > max_a { max_a := a; }
         if a > 1 { off := (off + a - 1) & (~(a - 1)); }
-        fts.push(FieldInfo { name: cnm, ty: ft, offset: off, has_def: false, def_expr: ExprId { idx: 0 } })!;
-        let cv: Val = match cap.mode {
-          Val => val_place(li.slot, li.ty),
-          Ref => val_of(li.slot, ft),
-          Mut => val_of(li.slot, ft),
-        };
-        cap_vals.push(cv)!;
-        off := off + ty_size(ft);
-        continue (ci + 1);
+        let by_ref: bool = match cap.mode { Val => false, Ref | Mut => true };
+        let fi = FieldInfo { name: cnm, ty: ft, offset: off, has_def: by_ref, def_expr: ExprId { idx: 0 } };
+        fts.push(fi)!; cap_vals.push(if by_ref { val_of(li.slot, ft) } else { val_place(li.slot, li.ty) })!;
+        off := off + ty_size(ft); continue (ci + 1);
       };
       let fstart: u32 = fe.fields.len() as u32;
       loop (fi: u64 = 0) { if fi >= fts.len() { break; } fe.fields.push(fts.get(fi))!; continue (fi + 1); };
-      let esz: u32 = if max_a > 1 { (off + max_a - 1) & (~(max_a - 1)) } else { off };
+      let esz: u64 = if max_a > 1 { (off + max_a - 1) & (~(max_a - 1)) } else { off };
       let sidx: u32 = fe.structs.len() as u32;
       fe.structs.push(StructInfo {
-        name: "__cl_env", fields: Range { start: fstart, len: fts.len() as u32 },
-        size: esz, align: max_a, is_tuple: false, is_slice: false, is_mut_slice: false,
-        no_reloc: false, drop_fn: Option(FnId)::none(), def_mod: fe.cur_mod,
+        name: "__cl_env", fields: Range { start: fstart, len: fts.len() as u32 }, size: esz, align: max_a,
+        is_tuple: false, is_slice: false, is_mut_slice: false, no_reloc: false,
+        drop_fn: Option(FnId)::none(), def_mod: fe.cur_mod,
       })!;
-      env_ty := intern_ty(TyKind::Struct(sidx))!;
-      env_ptr := alloc_local_slot(env_ty)!;
+      env_ty := intern_ty(TyKind::Struct(sidx))!; env_ptr := alloc_local_slot(env_ty)!;
       loop (ci: u64 = 0) {
         if ci >= cap_vals.len() { break; }
-        let fptr: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), env_ptr, fts.get(ci).offset as u64)!;
-        store_val(fptr, cap_vals.get(ci))!;
-        continue (ci + 1);
+        store_val(poff_v(env_ptr, fts.get(ci).offset as u64)!, cap_vals.get(ci))!; continue (ci + 1);
       };
     }
-
     let mut ptmp: Vec(FnParamInfo) = Vec(FnParamInfo)::with_alloc(fe.alloc);
-    if want_cl {
-      ptmp.push(FnParamInfo { name: "__env", ty: fe.t_raw, noalias: false })!;
-    }
+    if want_cl { ptmp.push(FnParamInfo { name: "__env", ty: fe.t_raw, noalias: false })!; }
     loop (pi: u32 = 0) {
       if pi >= fne.params.len { break; }
-      let p: Param = fe.ast.params.get((fne.params.start + pi) as u64);
+      let p = fe.ast.params.get((fne.params.start + pi) as u64);
       ptmp.push(FnParamInfo { name: span_str(p.name), ty: resolve_type(p.ty)!, noalias: p.noalias })!;
       continue (pi + 1);
     };
     let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
     let pstart: u32 = fe.fn_params.len() as u32;
     loop (pi: u64 = 0) { if pi >= ptmp.len() { break; } fe.fn_params.push(ptmp.get(pi))!; continue (pi + 1); };
-    let eff_r: Range = resolve_eff_list(fne.effects)!;
-    let cstart: u32 = fe.fn_ctxs.len() as u32;
+    let eff_r = resolve_eff_list(fne.effects)!; let cstart: u32 = fe.fn_ctxs.len() as u32;
     loop (ci: u32 = 0) {
       if ci >= fne.contexts.len { break; }
       let cb = fe.ast.ctx_binds.get((fne.contexts.start + ci) as u64);
@@ -740,44 +586,42 @@ pub {
         else if let CtxRow(cr) = csym.kind {
           loop (ri: u32 = 0) {
             if ri >= cr.len { break; }
-            fe.fn_ctxs.push(fe.fn_ctxs.get((cr.start + ri) as u64))!;
-            continue (ri + 1);
+            fe.fn_ctxs.push(fe.fn_ctxs.get((cr.start + ri) as u64))!; continue (ri + 1);
           };
         }
       }
       continue (ci + 1);
     };
-    let fid: FnId = FnId { idx: fe.fns.len() as u32 };
-    fe.fn_eff_ranges.push(eff_r)!;
-    fe.fn_ctx_ranges.push(Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart })!;
+    let ctx_r = Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart };
+    let fid = FnId { idx: fe.fns.len() as u32 };
+    fe.fn_eff_ranges.push(eff_r)!; fe.fn_ctx_ranges.push(ctx_r)!;
     fe.fns.push(FnInfo {
-      name: "__anon_fn", link_name: "__anon_fn",
-      params: Range { start: pstart, len: ptmp.len() as u32 }, ret: rt,
-      is_extern: false, is_export: false, is_generic: false, compiled: false,
-      open_effs: (fne.effects.len == 0) and (!fne.effects_closed),
-      decl_id: DeclId { idx: 0 }, body_expr: fne.body, mod_idx: fe.cur_mod,
-      proc_id: ProcId { id: 0 }, sret_bytes: 0, closure_env_ty: env_ty,
+      name: "__anon_fn", link_name: "__anon_fn", params: Range { start: pstart, len: ptmp.len() as u32 },
+      ret: rt, is_extern: false, is_export: false, is_generic: false, compiled: false,
+      open_effs: (fne.effects.len == 0) and (!fne.effects_closed), decl_id: DeclId { idx: 0 },
+      body_expr: fne.body, mod_idx: fe.cur_mod, proc_id: ProcId { id: 0 }, sret_bytes: 0,
+      closure_env_ty: env_ty,
     })!;
-    let dcb = fe.decl_proc_cb;
-    dcb(fid)!;
-    let fn_vid: ValId = ProcBuilder::sym_proc(mut_of(fe.pb), fe.fns.get(fid.idx as u64).proc_id)!;
+    let dcb = fe.decl_proc_cb; dcb(fid)!;
+    let fn_vid = ProcBuilder::sym_proc(mut_of(fe.pb), fe.fns.get(fid.idx as u64).proc_id)!;
     if want_cl {
       let cl_ty: TypeId = match want {
         Some(wt) => wt,
         None => {
           let tstart: u32 = fe.tid_lists.len() as u32;
-          loop (pi: u64 = 1) { if pi >= ptmp.len() { break; } fe.tid_lists.push(ptmp.get(pi).ty)!; continue (pi + 1); };
+          loop (pi: u64 = 1) {
+            if pi >= ptmp.len() { break; } fe.tid_lists.push(ptmp.get(pi).ty)!; continue (pi + 1);
+          };
           let fpi: u32 = fe.fn_ptrs.len() as u32;
           fe.fn_ptrs.push(FnPtrInfo {
             params: Range { start: tstart, len: (ptmp.len() as u32) - 1 }, ret: rt,
-            effs: eff_r, ctxs: Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart }, is_closure: true,
+            effs: eff_r, ctxs: ctx_r, is_closure: true,
           })!;
           intern_ty(TyKind::FnPtr(fpi))!
         },
       };
-      let cl_slot: ValId = ProcBuilder::alloca(mut_of(fe.pb), Ty::Bits(128), 8)!;
-      ProcBuilder::store(mut_of(fe.pb), Ty::Addr, env_ptr, cl_slot, 8)!;
-      ProcBuilder::store(mut_of(fe.pb), Ty::Addr, fn_vid, ProcBuilder::ptr_off(mut_of(fe.pb), cl_slot, 8)!, 8)!;
+      let cl_slot = ProcBuilder::alloca(mut_of(fe.pb), Ty::Bits(8), 16)!;
+      st_ir(Ty::Addr, env_ptr, cl_slot, 8)!; st_ir(Ty::Addr, fn_vid, poff_v(cl_slot, 8)!, 8)!;
       return val_of(cl_slot, cl_ty);
     }
     return val_of(fn_vid, intern_ty(TyKind::Fn(fid.idx))!);
