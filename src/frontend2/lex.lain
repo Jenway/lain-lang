@@ -1,0 +1,235 @@
+// Frontend2 L1: Source spans, token kinds, and flat paired TokenTree scanner.
+
+let diag = import("std::diag");
+use import("std::collections")::{ Vec };
+use import("std::err")::{ Fail };
+use import("std::mem")::{ RawAllocSig, OomErr };
+use import("std::str")::{ eq, sub, is_space, is_digit, is_hex_digit, is_ident_start, is_ident_cont };
+
+pub {
+  let SourceId = struct { idx: u32 };
+
+  let Span = module {
+    pub {
+      let Self = struct { src: SourceId, start: u32, end: u32 };
+
+      let make = func(src: SourceId, start: u32, end: u32) -> Self {
+        return Self { src: src, start: start, end: end };
+      };
+
+      let empty = func(src: SourceId, at: u32) -> Self {
+        return Self { src: src, start: at, end: at };
+      };
+
+      let merge = func(a: Self, b: Self) -> Self {
+        let lo: u32 = if a.start < b.start { a.start } else { b.start };
+        let hi: u32 = if a.end > b.end { a.end } else { b.end };
+        return Self { src: a.src, start: lo, end: hi };
+      };
+
+      let slice = func(sp: Self, text: Slice(u8)) -> Slice(u8) {
+        return sub(text, sp.start as u64, sp.end as u64);
+      };
+    };
+  };
+
+  let LexErr = enum {
+    UnterminatedStr(Span),
+    UnterminatedChar(Span),
+    UnterminatedComment(Span),
+    UnmatchedClose(Span),
+    UnclosedGroup(Span),
+  };
+
+  let LexFail = Fail(LexErr);
+
+  // Two-character operator codes (>= 128); single-char operators use their ASCII byte.
+  let OP_EQ: u8 = 128;
+  let OP_NE: u8 = 129;
+  let OP_LE: u8 = 130;
+  let OP_GE: u8 = 131;
+  let OP_SHL: u8 = 132;
+  let OP_SHR: u8 = 133;
+  let OP_ARROW: u8 = 134;
+  let OP_FAT_ARROW: u8 = 135;
+  let OP_COLON2: u8 = 136;
+  let OP_DOT2: u8 = 137;
+  let OP_PIPE: u8 = 138;
+  let OP_COLONEQ: u8 = 139;
+
+  let Delim = enum { Root, Paren, Bracket, Brace };
+
+  let TokKind = enum {
+    Ident,
+    IntLit,
+    FloatLit,
+    StrLit,
+    CharLit,
+    Punct(u8),
+    Open(Delim),
+    Close(Delim),
+  };
+
+  let Tok = struct { kind: TokKind, span: Span, pair: u32 };
+
+  let TokenStream = module {
+    pub {
+      let Self = struct { src: SourceId, toks: Vec(Tok), end_pos: u32 };
+
+      let empty = func(src: SourceId, alloc: dyn RawAllocSig) -> Self {
+        return Self { src: src, toks: Vec(Tok)::with_alloc(alloc), end_pos: 0 };
+      };
+
+      let deinit = func(ts: Mut(Self)) { ts.toks.drop(); };
+      let len = func(ts: Ref(Self)) -> u32 { return ts.toks.len() as u32; };
+      let at = func(ts: Ref(Self), i: u32) -> Tok { return ts.toks.get(i as u64); };
+
+      let next_after = func(ts: Ref(Self), i: u32) -> u32 {
+        let t: Tok = ts.toks.get(i as u64);
+        return match t.kind { Open(_) => t.pair + (1 as u32), _ => i + (1 as u32) };
+      };
+
+      let text_of = func(ts: Ref(Self), text: Slice(u8), i: u32) -> Slice(u8) {
+        return Span::slice(ts.toks.get(i as u64).span, text);
+      };
+
+      let text_eq = func(ts: Ref(Self), text: Slice(u8), i: u32, lit: Slice(u8)) -> bool {
+        return eq(text_of(ts, text, i), lit);
+      };
+    };
+  };
+
+  let lex = func(src: SourceId, text: Slice(u8), alloc: dyn RawAllocSig)
+    !{ OomErr, LexFail } -> TokenStream::Self
+  {
+    let n: u64 = text.len;
+    let total_len: u32 = n as u32;
+    let mut toks: Vec(Tok) = Vec(Tok)::with_alloc(alloc);
+    let mut opens: Vec(u32) = Vec(u32)::with_alloc(alloc);
+
+    loop (i: u64 = 0) {
+      if i >= n { break; }
+      let ch: u8 = text[i];
+      let nxt: u8 = if (i + 1) < n { text[i + 1] } else { 0 as u8 };
+      let pos: u32 = i as u32;
+
+      if is_space(ch) {
+        continue (i + 1);
+      } else if (ch == 47) and (nxt == 47) {
+        let end_i: u64 = loop (j: u64 = i + 2) {
+          if (j >= n) or (text[j] == 10) { break (j); }
+          continue (j + 1);
+        };
+        continue (end_i);
+      } else if (ch == 47) and (nxt == 42) {
+        let end_i: u64 = loop (j: u64 = i + 2) {
+          if j >= n { break (j); }
+          if (text[j] == 42) and ((j + 1) < n) and (text[j + 1] == 47) { break (j); }
+          continue (j + 1);
+        };
+        if end_i >= n {
+          diag::emit_pos("syntax", "UnterminatedComment", pos as u64);
+          perform LexFail::fail(LexErr::UnterminatedComment(Span::make(src, pos, total_len)));
+        }
+        continue (end_i + 2);
+      } else if is_ident_start(ch) {
+        let end_i: u64 = loop (j: u64 = i + 1) {
+          if (j >= n) or !is_ident_cont(text[j]) { break (j); }
+          continue (j + 1);
+        };
+        toks.push(Tok { kind: TokKind::Ident, span: Span::make(src, pos, end_i as u32), pair: 0 });
+        continue (end_i);
+      } else if is_digit(ch) {
+        let hex: bool = (ch == 48) and ((nxt == 120) or (nxt == 88));
+        let j0: u64 = if hex { i + 2 } else { i + 1 };
+        let j1: u64 = loop (j: u64 = j0) {
+          if j >= n { break (j); }
+          let c: u8 = text[j];
+          if !(is_digit(c) or (c == 95) or (hex and is_hex_digit(c))) { break (j); }
+          continue (j + 1);
+        };
+        let is_flt: bool = (!hex) and ((j1 + 1) < n) and (text[j1] == 46) and is_digit(text[j1 + 1]);
+        let j2: u64 = if is_flt {
+          loop (j: u64 = j1 + 2) {
+            if j >= n { break (j); }
+            let c: u8 = text[j];
+            if !(is_digit(c) or (c == 95)) { break (j); }
+            continue (j + 1);
+          }
+        } else { j1 };
+        let kind: TokKind = if is_flt { TokKind::FloatLit } else { TokKind::IntLit };
+        toks.push(Tok { kind: kind, span: Span::make(src, pos, j2 as u32), pair: 0 });
+        continue (j2);
+      } else if (ch == 34) or (ch == 39) {
+        let end_i: u64 = loop (j: u64 = i + 1) {
+          if j >= n { break (j); }
+          if text[j] == ch { break (j); }
+          continue (if text[j] == 92 { j + 2 } else { j + 1 });
+        };
+        if end_i >= n {
+          let msg: Slice(u8) = if ch == 34 { "UnterminatedStr" } else { "UnterminatedChar" };
+          diag::emit_pos("syntax", msg, pos as u64);
+          let sp_u: Span = Span::make(src, pos, total_len);
+          perform LexFail::fail(if ch == 34 { LexErr::UnterminatedStr(sp_u) } else { LexErr::UnterminatedChar(sp_u) });
+        }
+        let kind: TokKind = if ch == 34 { TokKind::StrLit } else { TokKind::CharLit };
+        toks.push(Tok { kind: kind, span: Span::make(src, pos, (end_i + 1) as u32), pair: 0 });
+        continue (end_i + 1);
+      } else if (ch == 40) or (ch == 91) or (ch == 123) {
+        let d: Delim = if ch == 40 { Delim::Paren } else if ch == 91 { Delim::Bracket } else { Delim::Brace };
+        opens.push(toks.len() as u32);
+        toks.push(Tok { kind: TokKind::Open(d), span: Span::make(src, pos, pos + (1 as u32)), pair: 0 });
+        continue (i + 1);
+      } else if (ch == 41) or (ch == 93) or (ch == 125) {
+        let d: Delim = if ch == 41 { Delim::Paren } else if ch == 93 { Delim::Bracket } else { Delim::Brace };
+        if opens.len() == 0 {
+          diag::emit_pos("syntax", "UnmatchedClose", (pos + (1 as u32)) as u64);
+          perform LexFail::fail(LexErr::UnmatchedClose(Span::empty(src, pos + (1 as u32))));
+        }
+        let oi: u32 = opens.pop().unwrap_or(0);
+        let ot: Mut(Tok) = toks.get_mut(oi as u64);
+        let ok: bool = match ot.kind { Open(od) => od == d, _ => false };
+        if !ok {
+          diag::emit_pos("syntax", "UnmatchedClose", (pos + (1 as u32)) as u64);
+          perform LexFail::fail(LexErr::UnmatchedClose(Span::make(src, ot.span.start, pos + (1 as u32))));
+        }
+        let ci: u32 = toks.len() as u32;
+        ot.pair := ci;
+        toks.push(Tok { kind: TokKind::Close(d), span: Span::make(src, pos, pos + (1 as u32)), pair: oi });
+        continue (i + 1);
+      } else {
+        let two: u8 = two_char_op(ch, nxt);
+        if two != 0 {
+          toks.push(Tok { kind: TokKind::Punct(two), span: Span::make(src, pos, pos + (2 as u32)), pair: 0 });
+          continue (i + 2);
+        }
+        toks.push(Tok { kind: TokKind::Punct(ch), span: Span::make(src, pos, pos + (1 as u32)), pair: 0 });
+        continue (i + 1);
+      }
+    };
+
+    if opens.len() > 0 {
+      let osp: Span = toks.get(opens.get(opens.len() - 1) as u64).span;
+      diag::emit_pos("syntax", "UnclosedGroup", osp.start as u64);
+      perform LexFail::fail(LexErr::UnclosedGroup(Span::empty(src, osp.start)));
+    }
+    opens.drop();
+    return TokenStream::Self { src: src, toks: reloc(toks), end_pos: total_len };
+  };
+};
+
+let two_char_op = func(a: u8, b: u8) -> u8 {
+  if (a == 61) and (b == 61) { return OP_EQ; }
+  if (a == 33) and (b == 61) { return OP_NE; }
+  if (a == 60) and (b == 61) { return OP_LE; }
+  if (a == 62) and (b == 61) { return OP_GE; }
+  if (a == 60) and (b == 60) { return OP_SHL; }
+  if (a == 62) and (b == 62) { return OP_SHR; }
+  if (a == 45) and (b == 62) { return OP_ARROW; }
+  if (a == 61) and (b == 62) { return OP_FAT_ARROW; }
+  if (a == 58) and (b == 58) { return OP_COLON2; }
+  if (a == 58) and (b == 61) { return OP_COLONEQ; }
+  if (a == 46) and (b == 46) { return OP_DOT2; }
+  if (a == 124) and (b == 62) { return OP_PIPE; }
+  return 0 as u8;
+};

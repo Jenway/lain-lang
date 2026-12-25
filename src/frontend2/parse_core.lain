@@ -1,0 +1,327 @@
+// Frontend2 L2a: Parser state, @{ ps } context, token cursor, AST builders, attrs & patterns.
+
+let diag = import("std::diag");
+use import("std::collections")::{ Vec };
+use import("std::err")::{ Fail };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq, sub };
+use import("frontend2::lex")::{
+  SourceId, Span, Delim, TokKind, Tok, TokenStream,
+  OP_EQ, OP_NE, OP_LE, OP_GE, OP_SHL, OP_SHR, OP_COLON2,
+};
+use import("frontend2::ast")::{
+  DeclId, StmtId, ExprId, PatId, IdRange, BinOp, LitKind, BlockExpr,
+  Expr, VariantPat, Pattern, Stmt, Decl, Ast,
+};
+
+pub {
+  let ParseErr = enum {
+    UnexpectedToken(Span),
+    UnexpectedEof(Span),
+    ExpectedIdent(Span),
+    ExpectedPunct(Span),
+    InvalidExpr(Span),
+  };
+
+  let ParseFail = Fail(ParseErr);
+  let OpHit = struct { ok: bool, op: BinOp, prec: u32 };
+  let FnTail = struct { ret: Option(ExprId), effects: IdRange, effects_closed: bool };
+  let ExtAttr = struct { link: Span, lib: Span, abi: Span };
+
+  let ParserState = struct {
+    ts: Ref(TokenStream::Self),
+    text: Slice(u8),
+    src: SourceId,
+    out: Mut(Ast::Self),
+    pos: u32,
+    end: u32,
+    frames: Vec(u32),
+    decl_buf: Vec(DeclId),
+    expr_buf: Vec(ExprId),
+    last: Span,
+    no_struct: bool,
+    no_call_wits: bool,
+    expr_cb: Fn(() -> ExprId @{ ps } !{ OomErr, ParseFail }),
+    unary_cb: Fn(() -> ExprId @{ ps } !{ OomErr, ParseFail }),
+  };
+
+  #[ctx(param)] context ps: Mut(ParserState) = null_ref(Mut(ParserState));
+
+  let rng = func(a: u32, b: u32) -> IdRange { return IdRange { start: a, len: b - a }; };
+  let no_rng = func() -> IdRange { return IdRange { start: 0, len: 0 }; };
+  let some_e = func(e: ExprId) -> Option(ExprId) { return Option(ExprId)::some(e); };
+  let no_e = func() -> Option(ExprId) { return Option(ExprId)::none(); };
+  let some_sp = func(s: Span) -> Option(Span) { return Option(Span)::some(s); };
+  let no_sp = func() -> Option(Span) { return Option(Span)::none(); };
+
+  let lit_opt = func(k: TokKind) -> Option(LitKind) {
+    return match k {
+      IntLit => Option(LitKind)::some(LitKind::Int),
+      FloatLit => Option(LitKind)::some(LitKind::Float),
+      StrLit => Option(LitKind)::some(LitKind::Str),
+      CharLit => Option(LitKind)::some(LitKind::Char),
+      _ => Option(LitKind)::none(),
+    };
+  };
+
+  let tok_at = func(id: u32) @{ ps } -> Tok { return TokenStream::at(ps.ts, id); };
+  let span_at = func(id: u32) @{ ps } -> Span {
+    let t: Tok = tok_at(id);
+    return match t.kind { Open(_) => Span::merge(t.span, tok_at(t.pair).span), _ => t.span };
+  };
+  let text_at = func(id: u32) @{ ps } -> Slice(u8) { return TokenStream::text_of(ps.ts, ps.text, id); };
+  let expr_of = func(id: ExprId) @{ ps } -> Expr { return ps.out.exprs.get(id.idx as u64); };
+  let expr_sp = func(id: ExprId) @{ ps } -> Span { return ps.out.expr_spans.get(id.idx as u64); };
+  let has_more = func() @{ ps } -> bool { return ps.pos < ps.end; };
+  let peek_opt = func(k: u32) @{ ps } -> Option(u32) {
+    let idx: u64 = (ps.pos as u64) + (k as u64);
+    return if idx >= (ps.end as u64) { Option(u32)::none() } else { Option(u32)::some(ps.pos + k) };
+  };
+  let cur_sp = func() @{ ps } -> Span {
+    return match peek_opt(0) {
+      Some(id) => span_at(id),
+      None => Span::empty(ps.src, if ps.end > 0 { span_at(ps.end - 1).end } else { 0 }),
+    };
+  };
+  let punct_at = func(k: u32, b: u8) @{ ps } -> bool {
+    return match peek_opt(k) { Some(id) => match tok_at(id).kind { Punct(c) => c == b, _ => false }, None => false };
+  };
+  let group_at = func(k: u32, d: Delim) @{ ps } -> bool {
+    return match peek_opt(k) { Some(id) => match tok_at(id).kind { Open(od) => od == d, _ => false }, None => false };
+  };
+  let ident_at = func(k: u32) @{ ps } -> bool {
+    return match peek_opt(k) { Some(id) => match tok_at(id).kind { Ident => true, _ => false }, None => false };
+  };
+  let int_at = func(k: u32) @{ ps } -> bool {
+    return match peek_opt(k) { Some(id) => match tok_at(id).kind { IntLit => true, _ => false }, None => false };
+  };
+  let cur_punct = func(b: u8) @{ ps } -> bool { return punct_at(0, b); };
+  let cur_group = func(d: Delim) @{ ps } -> bool { return group_at(0, d); };
+  let cur_kw = func(w: Slice(u8)) @{ ps } -> bool { return ident_at(0) and eq(text_at(ps.pos), w); };
+  let kw_at = func(k: u32, w: Slice(u8)) @{ ps } -> bool { return ident_at(k) and eq(text_at(ps.pos + k), w); };
+  let sigil_grp = func(b: u8) @{ ps } -> bool { return cur_punct(b) and group_at(1, Delim::Brace); };
+  let cur_word = func() @{ ps } -> Slice(u8) { return if ident_at(0) { text_at(ps.pos) } else { sub(ps.text, 0, 0) }; };
+
+  let bump = func() @{ ps } {
+    ps.last := span_at(ps.pos);
+    ps.pos := TokenStream::next_after(ps.ts, ps.pos);
+  };
+  let bump_sp = func() @{ ps } -> Span { bump(); return ps.last; };
+  let want_punct = func(b: u8) @{ ps } -> bool { if cur_punct(b) { bump(); return true; } return false; };
+  let want_kw = func(w: Slice(u8)) @{ ps } -> bool { if cur_kw(w) { bump(); return true; } return false; };
+
+  let fail_k = func(kind: Slice(u8), err: ParseErr, sp: Span) @{ ps } !{ ParseFail } -> Never {
+    diag::emit_span("parse", kind, ps.text, sp.start as u64);
+    perform ParseFail::fail(err);
+  };
+  let fail_tok = func(sp: Span) @{ ps } !{ ParseFail } -> Never { fail_k("UnexpectedToken", ParseErr::UnexpectedToken(sp), sp)!; };
+  let fail_eof = func(sp: Span) @{ ps } !{ ParseFail } -> Never { fail_k("UnexpectedEof", ParseErr::UnexpectedEof(sp), sp)!; };
+  let fail_ident = func(sp: Span) @{ ps } !{ ParseFail } -> Never { fail_k("ExpectedIdent", ParseErr::ExpectedIdent(sp), sp)!; };
+  let fail_punct = func(sp: Span) @{ ps } !{ ParseFail } -> Never { fail_k("ExpectedPunct", ParseErr::ExpectedPunct(sp), sp)!; };
+  let fail_expr = func(sp: Span) @{ ps } !{ ParseFail } -> Never { fail_k("InvalidExpr", ParseErr::InvalidExpr(sp), sp)!; };
+
+  let peek_id = func() @{ ps } !{ ParseFail } -> u32 {
+    let Some(id) = peek_opt(0) else { fail_eof(cur_sp())!; };
+    return id;
+  };
+  let push_grp = func(id: u32) @{ ps } !{ OomErr, ParseFail } {
+    let t: Tok = tok_at(id);
+    if match t.kind { Open(_) => false, _ => true } { fail_tok(span_at(id))!; }
+    ps.frames.push(ps.end)!;
+    ps.pos := id + 1;
+    ps.end := t.pair;
+  };
+  let leave_grp = func() @{ ps } {
+    ps.pos := ps.end + 1;
+    ps.end := ps.frames.pop().unwrap_or(0);
+  };
+  let enter_grp = func(d: Delim) @{ ps } !{ OomErr, ParseFail } {
+    let id: u32 = peek_id()!;
+    if let Open(od) = tok_at(id).kind {
+      if od == d { push_grp(id)!; return; }
+    }
+    fail_tok(span_at(id))!;
+  };
+  let expect_comma_end = func() @{ ps } !{ ParseFail } {
+    if (!want_punct(44)) and has_more() { fail_tok(cur_sp())!; }
+  };
+  let expect_ident = func() @{ ps } !{ ParseFail } -> Span {
+    let id: u32 = peek_id()!;
+    if !ident_at(0) { fail_ident(span_at(id))!; }
+    return bump_sp();
+  };
+  let expect_kw = func(w: Slice(u8)) @{ ps } !{ ParseFail } {
+    if !want_kw(w) { fail_tok(cur_sp())!; }
+  };
+  let expect_punct = func(b: u8) @{ ps } !{ ParseFail } {
+    let id: u32 = peek_id()!;
+    let ok: bool = match tok_at(id).kind { Punct(c) => c == b, _ => false };
+    if !ok { fail_punct(span_at(id))!; }
+    bump();
+  };
+
+  let add_e = func(e: Expr, sp: Span) @{ ps } !{ OomErr } -> ExprId {
+    ps.out.exprs.push(e)!;
+    ps.out.expr_spans.push(sp)!;
+    return ExprId { idx: (ps.out.exprs.len() as u32) - 1 };
+  };
+  let add_e_to = func(sp: Span, e: Expr) @{ ps } !{ OomErr } -> ExprId {
+    return add_e(e, Span::merge(sp, ps.last))!;
+  };
+  let add_pat = func(p: Pattern, sp: Span) @{ ps } !{ OomErr } -> PatId {
+    ps.out.pats.push(p)!;
+    ps.out.pat_spans.push(sp)!;
+    return PatId { idx: (ps.out.pats.len() as u32) - 1 };
+  };
+  let add_st = func(s: Stmt, sp: Span) @{ ps } !{ OomErr } -> StmtId {
+    ps.out.stmts.push(s)!;
+    ps.out.stmt_spans.push(sp)!;
+    return StmtId { idx: (ps.out.stmts.len() as u32) - 1 };
+  };
+  let add_st_to = func(sp: Span, s: Stmt) @{ ps } !{ OomErr } -> StmtId {
+    return add_st(s, Span::merge(sp, ps.last))!;
+  };
+  let add_decl = func(d: Decl, sp: Span) @{ ps } !{ OomErr } -> DeclId {
+    ps.out.decls.push(d)!;
+    ps.out.decl_spans.push(sp)!;
+    return DeclId { idx: (ps.out.decls.len() as u32) - 1 };
+  };
+  let empty_blk = func(sp: Span) @{ ps } !{ OomErr } -> ExprId {
+    return add_e(Expr::Block(BlockExpr { stmts: no_rng(), tail: no_e() }), sp)!;
+  };
+  let flush_ebuf = func(base: u64) @{ ps } !{ OomErr } -> IdRange {
+    let start: u32 = ps.out.expr_lists.len() as u32;
+    let n: u64 = ps.expr_buf.len();
+    loop (i: u64 = base) {
+      if i >= n { break; }
+      ps.out.expr_lists.push(ps.expr_buf.get(i))!;
+      continue (i + 1);
+    };
+    ps.expr_buf.truncate(base);
+    return rng(start, ps.out.expr_lists.len() as u32);
+  };
+
+  let parse_colon_path = func(first: Option(Span)) @{ ps } !{ OomErr, ParseFail } -> IdRange {
+    let start: u32 = ps.out.path_segs.len() as u32;
+    ps.out.path_segs.push(if let Some(f) = first { f } else { expect_ident()! })!;
+    loop {
+      if !(cur_punct(OP_COLON2) and (!group_at(1, Delim::Brace))) { break; }
+      bump();
+      ps.out.path_segs.push(expect_ident()!)!;
+    };
+    return rng(start, ps.out.path_segs.len() as u32);
+  };
+  let single_path = func(sp: Span) @{ ps } !{ OomErr } -> IdRange {
+    let start: u32 = ps.out.path_segs.len() as u32;
+    ps.out.path_segs.push(sp)!;
+    return rng(start, ps.out.path_segs.len() as u32);
+  };
+  let parse_ident_list = func(d: Delim) @{ ps } !{ OomErr, ParseFail } -> IdRange {
+    let start: u32 = ps.out.path_segs.len() as u32;
+    enter_grp(d)!;
+    loop {
+      if !has_more() { break; }
+      ps.out.path_segs.push(expect_ident()!)!;
+      expect_comma_end()!;
+    };
+    leave_grp();
+    return rng(start, ps.out.path_segs.len() as u32);
+  };
+
+  let parse_attrs = func() @{ ps } !{ ParseFail } -> u8 {
+    let mut af: u8 = 0;
+    loop {
+      if !cur_punct(35) { break; }
+      if (!group_at(1, Delim::Bracket)) or (!ident_at(2)) {
+        let bsp: Span = cur_sp();
+        bump();
+        if cur_group(Delim::Bracket) { bump(); }
+        fail_k("BadAttribute", ParseErr::UnexpectedToken(bsp), bsp)!;
+      }
+      let an: Slice(u8) = text_at(ps.pos + 2);
+      if eq(an, "noalias") { af := af | 1; bump(); bump(); }
+      else if eq(an, "no_reloc") { af := af | 2; bump(); bump(); }
+      else if eq(an, "export") { af := af | 16; bump(); bump(); }
+      else if eq(an, "ctx") {
+        if !(group_at(3, Delim::Paren) and ident_at(4)) {
+          let bsp2: Span = span_at(ps.pos + 2);
+          bump(); bump();
+          fail_k("BadAttribute", ParseErr::UnexpectedToken(bsp2), bsp2)!;
+        }
+        let ms: Slice(u8) = text_at(ps.pos + 4);
+        if eq(ms, "param") { af := af | 4; bump(); bump(); }
+        else if eq(ms, "tls") { af := af | 8; bump(); bump(); }
+        else {
+          let msp: Span = span_at(ps.pos + 4);
+          bump(); bump();
+          fail_k("UnknownAttribute", ParseErr::UnexpectedToken(msp), msp)!;
+        }
+      } else {
+        let usp: Span = span_at(ps.pos + 2);
+        bump(); bump();
+        fail_k("UnknownAttribute", ParseErr::UnexpectedToken(usp), usp)!;
+      }
+    };
+    return af;
+  };
+
+  let op_at = func() @{ ps } -> OpHit {
+    let Some(id) = peek_opt(0) else { return OpHit { ok: false, op: BinOp::Add, prec: 0 }; };
+    return match tok_at(id).kind {
+      Ident => {
+        let w: Slice(u8) = text_at(id);
+        if eq(w, "and") { OpHit { ok: true, op: BinOp::And, prec: 2 } }
+        else if eq(w, "or") { OpHit { ok: true, op: BinOp::Or, prec: 1 } }
+        else { OpHit { ok: false, op: BinOp::Add, prec: 0 } }
+      },
+      Punct(c) => {
+        if c == OP_SHL { OpHit { ok: true, op: BinOp::Shl, prec: 7 } }
+        else if c == OP_SHR { OpHit { ok: true, op: BinOp::Shr, prec: 7 } }
+        else if c == OP_EQ { OpHit { ok: true, op: BinOp::Eq, prec: 3 } }
+        else if c == OP_NE { OpHit { ok: true, op: BinOp::Ne, prec: 3 } }
+        else if c == OP_LE { OpHit { ok: true, op: BinOp::Le, prec: 3 } }
+        else if c == OP_GE { OpHit { ok: true, op: BinOp::Ge, prec: 3 } }
+        else if c == 60 { OpHit { ok: true, op: BinOp::Lt, prec: 3 } }
+        else if c == 62 { OpHit { ok: true, op: BinOp::Gt, prec: 3 } }
+        else if c == 124 { OpHit { ok: true, op: BinOp::BitOr, prec: 4 } }
+        else if c == 94 { OpHit { ok: true, op: BinOp::BitXor, prec: 5 } }
+        else if c == 38 { OpHit { ok: true, op: BinOp::BitAnd, prec: 6 } }
+        else if c == 43 { OpHit { ok: true, op: BinOp::Add, prec: 8 } }
+        else if c == 45 { OpHit { ok: true, op: BinOp::Sub, prec: 8 } }
+        else if c == 42 { OpHit { ok: true, op: BinOp::Mul, prec: 9 } }
+        else if c == 47 { OpHit { ok: true, op: BinOp::Div, prec: 9 } }
+        else if c == 37 { OpHit { ok: true, op: BinOp::Rem, prec: 9 } }
+        else { OpHit { ok: false, op: BinOp::Add, prec: 0 } }
+      },
+      _ => OpHit { ok: false, op: BinOp::Add, prec: 0 },
+    };
+  };
+
+  let parse_pat = func() @{ ps } !{ OomErr, ParseFail } -> PatId {
+    let id: u32 = peek_id()!;
+    let k: TokKind = tok_at(id).kind;
+    let sp: Span = span_at(id);
+    if ident_at(0) {
+      let w: Slice(u8) = text_at(id);
+      if eq(w, "_") or eq(w, "true") or eq(w, "false") {
+        bump();
+        return add_pat(if eq(w, "_") { Pattern::Wildcard } else { Pattern::Lit(LitKind::Bool(eq(w, "true"))) }, sp)!;
+      }
+      let path: IdRange = parse_colon_path(no_sp())!;
+      let arg: Option(PatId) = if cur_group(Delim::Paren) {
+        enter_grp(Delim::Paren)!;
+        let inner: PatId = parse_pat()!;
+        if has_more() { fail_tok(cur_sp())!; }
+        leave_grp();
+        Option(PatId)::some(inner)
+      } else { Option(PatId)::none() };
+      if (path.len == 1) and arg.is_none() { return add_pat(Pattern::Ident(ps.out.path_segs.get(path.start as u64)), sp)!; }
+      return add_pat(Pattern::Variant(VariantPat { path: path, arg: arg }), Span::merge(sp, ps.last))!;
+    }
+    if want_punct(38) { return parse_pat()!; }
+    let Some(lk) = lit_opt(k) else { fail_tok(sp)!; };
+    bump();
+    return add_pat(Pattern::Lit(lk), sp)!;
+  };
+};
