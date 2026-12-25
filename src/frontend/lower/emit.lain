@@ -1,3 +1,4 @@
+use import("frontend::lower::coro_analysis")::{ CoroSlot, CoroIv, hir_opt_has_perform, hir_stmt_has_perform, hir_has_perform, coro_mark_stmt, coro_mark_expr, coro_slot_conflicts, coro_pick_slot };
 use import("std::collections")::{ Vec };
 
 let mem = import("std::mem");
@@ -1302,19 +1303,6 @@ let finish_proc = func(ctx: Mut(Ctx)) -> Proc {
 
 let new_emit_ctx = func(hir: Ref(HirModule), span: Span, name: Slice(u8), ptys: TyVec, rt: Ty, sret_sz: u64, eff_data: DataId, resume_pids: Ref(Vec(u32)), local_base: u32) !{ OomErr } -> Ctx { Ctx { hir: hir, span: span, pb: ProcBuilder::new(name, reloc(ptys), rt), slots: ValVec::new(), flags: ValVec::new(), drops: DropTracker::new(), loops: LoopEntryVec::new(), cur_sret: Option(ValId)::none(), cur_sret_bytes: sret_sz, eff_data: eff_data, resume_pids: resume_pids, local_base: local_base, is_coro: false, handle_depth: 0, coro_frame: none_val(), coro_frame_bytes: 64, coro_next_state: 1, coro_loop_tok: LoopToken { label: 0, loop_pc: 0, res: none_val() }, coro_sw_tok: SwitchToken { switch_pc: 0, prev_arm_pc: 0, default_pc: 0, res: none_val() }, coro_loops: Vec(CoroLoopEntry)::new(), coro_procs: ref_of(Vec(CoroProcEntry)::new()), abort_blocks: Vec(AbortEntry)::new(), param_ctxs: Vec(ParamCtxEntry)::new(), do_unwind: true, unwind_active: false, unwind_tok: LoopToken { label: 0, loop_pc: 0, res: none_val() } } };
 
-let hir_opt_has_perform = func(hir: Ref(HirModule), opt_expr: Option(HirExprId)) -> bool { match opt_expr { Some(e) => hir_has_perform(hir, e), None => false } };
-
-let hir_stmt_has_perform = func(hir: Ref(HirModule), sid: HirStmtId) -> bool { match hir.stmt_at(sid) { Let(l) => hir_has_perform(hir, l.init), Assign(a) => hir_has_perform(hir, a.val), Expr(e) => hir_has_perform(hir, e), Return(o) => hir_opt_has_perform(hir, o), _ => false, } };
-
-let hir_has_perform = func(hir: Ref(HirModule), eid: HirExprId) -> bool {
-  match hir.expr_at(eid).kind {
-    Perform(_) => true,
-    Block(b) => {
-      let i_end = b.stmts.len; let mut i = 0 as u32; loop { if i >= i_end { break; } if hir_stmt_has_perform(hir, hir.stmt_in(b.stmts, i)) { return true } i := i + 1; };
-      hir_opt_has_perform(hir, b.tail) },
-    If(fi) => hir_has_perform(hir, fi.cond) or hir_has_perform(hir, fi.then_block) or hir_opt_has_perform(hir, fi.else_expr), _ => false,
-} };
-
 let emit_coro_goto = func(ctx: Mut(Ctx), target: u64) !{ OomErr } {
   ctx.pb.store(Ty::Bits { 64 }, c64(ctx, target), ctx.coro_frame, 8);
   ctx.pb.emit_continue(ctx.coro_loop_tok) };
@@ -1346,107 +1334,6 @@ let emit_coro_branch = func(ctx: Mut(Ctx), cond: ValId, then_st: u64, else_st: u
   ctx.pb.begin_else(mut_of(itok));
   emit_coro_goto(ctx, else_st);
   let _t: ValId = ctx.pb.end_if(itok) };
-
-let coro_mark_stmt = func(hir: Ref(HirModule), sid: HirStmtId, lbase: u32, def_s: Mut(Vec(u32)), last_s: Mut(Vec(u32)), spans: Mut(Vec(bool)), susp_cnt: Mut(u32), in_susp_loop: bool) {
-  match hir.stmt_at(sid) {
-    Let(l) => {
-      coro_mark_expr(hir, l.init, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-      if l.local.idx >= lbase {
-        let li: u64 = (l.local.idx - lbase) as u64;
-        if li < def_s.len() { def_s.set(li, deref(susp_cnt)); }
-      }
-    },
-    Assign(a) => {
-      coro_mark_expr(hir, a.target, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-      coro_mark_expr(hir, a.val, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-    },
-    Expr(e) => coro_mark_expr(hir, e, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop),
-    Return(o) => { if let Some(e) = o { coro_mark_expr(hir, e, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop) } },
-    OnAbort(eh) => coro_mark_expr(hir, eh, lbase, def_s, last_s, spans, susp_cnt, true),
-    _ => {},
-  };
-};
-
-let coro_mark_expr = func(hir: Ref(HirModule), eid: HirExprId, lbase: u32, def_s: Mut(Vec(u32)), last_s: Mut(Vec(u32)), spans: Mut(Vec(bool)), susp_cnt: Mut(u32), in_susp_loop: bool) {
-  match hir.expr_at(eid).kind {
-    Local(lid) => {
-      if lid.idx >= lbase {
-        let li: u64 = (lid.idx - lbase) as u64;
-        if li < last_s.len() {
-          let sc: u32 = deref(susp_cnt);
-          if sc > last_s.get(li) { last_s.set(li, sc); }
-          if in_susp_loop { spans.set(li, true); }
-        }
-      }
-    },
-    AddrOf(inner) => {
-      if let Local(lid) = hir.expr_at(inner).kind {
-        if lid.idx >= lbase {
-          let li: u64 = (lid.idx - lbase) as u64;
-          if li < spans.len() { spans.set(li, true); }
-        }
-      }
-      coro_mark_expr(hir, inner, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-    },
-    Perform(p) => {
-      let ai_end = p.args.len; let mut ai = 0 as u32; loop { if ai >= ai_end { break; } coro_mark_expr(hir, hir.expr_in(p.args, ai), lbase, def_s, last_s, spans, susp_cnt, in_susp_loop); ai := ai + 1; };
-      deref(susp_cnt) := deref(susp_cnt) + (1 as u32);
-    },
-    Block(b) => {
-      let si_end = b.stmts.len; let mut si = 0 as u32; loop { if si >= si_end { break; } coro_mark_stmt(hir, hir.stmt_in(b.stmts, si), lbase, def_s, last_s, spans, susp_cnt, in_susp_loop); si := si + 1; };
-      if let Some(te) = b.tail { coro_mark_expr(hir, te, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop); }
-    },
-    If(fi) => {
-      coro_mark_expr(hir, fi.cond, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-      coro_mark_expr(hir, fi.then_block, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-      if let Some(eb) = fi.else_expr { coro_mark_expr(hir, eb, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop); }
-    },
-    Call(cl) => {
-      coro_mark_expr(hir, cl.callee, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-      let ai_end = cl.args.len; let mut ai = 0 as u32; loop { if ai >= ai_end { break; } coro_mark_expr(hir, hir.expr_in(cl.args, ai), lbase, def_s, last_s, spans, susp_cnt, in_susp_loop); ai := ai + 1; };
-    },
-    Unary(u) => coro_mark_expr(hir, u.operand, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop),
-    Binary(b) => {
-      coro_mark_expr(hir, b.lhs, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-      coro_mark_expr(hir, b.rhs, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop);
-    },
-    Field(fl) => coro_mark_expr(hir, fl.base, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop),
-    Cast(cs) => coro_mark_expr(hir, cs.expr, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop),
-    Reloc(ri) => coro_mark_expr(hir, ri, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop),
-    Deref(di) => coro_mark_expr(hir, di, lbase, def_s, last_s, spans, susp_cnt, in_susp_loop),
-    _ => {},
-  };
-};
-
-let CoroSlot = struct { off: u64, size: u64 };
-
-let CoroIv = struct { slot_idx: u64, start_s: u32, end_s: u32 };
-
-let coro_slot_conflicts = func(c_ivs: Ref(Vec(CoroIv)), slot: u64, iv_s: u32, iv_e: u32) -> bool {
-  let ii_end = c_ivs.len();
-  let mut ii: u64 = 0;
-  loop {
-    if ii >= ii_end { break; }
- 
-    let iv: CoroIv = c_ivs.get(ii);
-    if iv.slot_idx != slot { ii := ii + 1; continue };
-    if !((iv.end_s <= iv_s) or (iv_e <= iv.start_s)) { return true };
-    ii := ii + 1;
-  };
-  false };
-
-let coro_pick_slot = func(c_slots: Ref(Vec(CoroSlot)), c_ivs: Ref(Vec(CoroIv)), bytes: u64, iv_s: u32, iv_e: u32) -> i64 {
-  let si_end = c_slots.len();
-  let mut si: u64 = 0;
-  loop {
-    if si >= si_end { break; }
- 
-    if c_slots.get(si).size < bytes { si := si + 1; continue };
-    if !coro_slot_conflicts(c_ivs, si, iv_s, iv_e) { return si as i64 };
-    si := si + 1;
-  };
-  return -1;
-};
 
 let lower_coro_fn_proc = func(hir: Ref(HirModule), fn_def: HirFn, eff_data: DataId, resume_pids: Ref(Vec(u32)), coro_procs: Ref(Vec(CoroProcEntry)), out_bytes: Mut(u64)) !{ OomErr, LowerFail } -> Proc {
   let ctx_val: Ctx = new_emit_ctx(hir, fn_def.span, "__coro_step", TyVec::filled(1, Ty::Addr), Ty::Bits { 64 }, 0, eff_data, resume_pids, fn_def.locals.start);

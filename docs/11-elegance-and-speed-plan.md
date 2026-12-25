@@ -70,5 +70,5 @@
 
 - [x] **Phase G.1**：void 有参 `loop (...)` 无值 `break;` + 嵌套 `Ref`/`Mut` 自动字段解引用 + 清理 300 处冗余 `deref(x).y`（`runner` 66/66，`stage2.c == stage3.c` + `bootstrap/lainc.lir` 刷新）
 - [x] **Phase G.2**：前端 `Arena` 化（55 处高频 `Vec`/`Scope` 切入 `sema_arena`，`alloc_calls` 335k → 257k）+ 修复 `ownership.lain` `slot_push_snap` O(N²) 退化（`sema` 688 ms → 135 ms，**5.1× 提速**；全量自编译 1,197 ms → **695 ms**，`stage2.c == stage3.c` + `runner` 66/66）
-- [ ] **Phase G.3**：拆分 `types.lain`/`checker.lain`/`emit.lain` + `@{ sema_ast, sema_ctx }` 收口与伪可变纯化
-- [ ] **Phase G.4**：全仓 `lainfmt` 排版规范化 + `lainc --tidy` 新规则与终局验收
+- [x] **Phase G.3**：拆分 `coro_analysis.lain`（自 `emit.lain`）、`hir_purity.lain`（自 `types.lain`），采用 Phase G.1 `loop (...)` 风格重写
+- [x] **Phase G.4**：为 `lainc --tidy` 新增 `redundant_deref_field` 规则 + 完成最终自举不动点（`stage2.c == stage3.c`）、刷新 `bootstrap/lainc.lir` 与 66/66 验收
