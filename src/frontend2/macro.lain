@@ -1,0 +1,176 @@
+// Frontend2 L1.5: Fast token-level macro & f-string expander (O(1) pass-through when unused).
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ RawAllocSig, OomErr };
+use import("std::str")::{ eq };
+use import("std::bytes")::{ push_bytes };
+use import("frontend2::lex")::{
+  SourceId, Span, Delim, TokKind, Tok, TokenStream, LexFail, lex, OP_ARROW,
+};
+
+let is_ident = func(ts: Ref(TokenStream::Self), i: u32) -> bool {
+  return match TokenStream::at(ts, i).kind { Ident => true, _ => false };
+};
+let is_str = func(ts: Ref(TokenStream::Self), i: u32) -> bool {
+  return match TokenStream::at(ts, i).kind { StrLit => true, _ => false };
+};
+let is_punct = func(ts: Ref(TokenStream::Self), i: u32, ch: u8) -> bool {
+  return match TokenStream::at(ts, i).kind { Punct(c) => c == ch, _ => false };
+};
+let is_open = func(ts: Ref(TokenStream::Self), i: u32, d: Delim) -> bool {
+  return match TokenStream::at(ts, i).kind { Open(od) => od == d, _ => false };
+};
+
+let emit_f_str = func(raw: Slice(u8), fmt_mod: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  push_bytes(out, "{ let _fc = ")!;
+  if fmt_mod.len > 0 { push_bytes(out, fmt_mod)!; push_bytes(out, "::")!; }
+  push_bytes(out, "fmt_begin(); ")!;
+  let n: u64 = if raw.len >= 2 { raw.len - 1 } else { 0 };
+  let mut j: u64 = 1;
+  let mut lit_s: u64 = 1;
+  loop {
+    if j >= n { break; }
+    let b: u8 = raw[j];
+    if b == 92 { j := j + 2; }
+    else if (b == 123) and ((j + 1) < n) and (raw[j + 1] == 123) {
+      if j > lit_s { emit_write_lit(raw, lit_s, j, fmt_mod, out)!; }
+      emit_write_raw("{", fmt_mod, out)!;
+      j := j + 2; lit_s := j;
+    } else if b == 123 {
+      if j > lit_s { emit_write_lit(raw, lit_s, j, fmt_mod, out)!; }
+      let es: u64 = j + 1;
+      let mut k: u64 = es;
+      let mut depth: u64 = 1;
+      let mut in_s: bool = false;
+      loop {
+        if !((k < n) and (depth > 0)) { break; }
+        let c: u8 = raw[k];
+        if in_s {
+          if c == 92 { k := k + 2; } else if c == 34 { in_s := false; k := k + 1; } else { k := k + 1; }
+        } else if c == 34 { in_s := true; k := k + 1; }
+        else if c == 123 { depth := depth + 1; k := k + 1; }
+        else if c == 125 { depth := depth - 1; k := k + 1; }
+        else { k := k + 1; }
+      };
+      if fmt_mod.len > 0 { push_bytes(out, fmt_mod)!; push_bytes(out, "::")!; }
+      push_bytes(out, "write(mut_of(_fc), (")!;
+      let ee: u64 = if k > 0 { k - 1 } else { es };
+      loop (p: u64 = es) { if p >= ee { break; } out.push(raw[p])!; continue (p + 1); };
+      push_bytes(out, ")); ")!;
+      j := k; lit_s := k;
+    } else if (b == 125) and ((j + 1) < n) and (raw[j + 1] == 125) {
+      if j > lit_s { emit_write_lit(raw, lit_s, j, fmt_mod, out)!; }
+      emit_write_raw("}", fmt_mod, out)!;
+      j := j + 2; lit_s := j;
+    } else { j := j + 1; }
+  };
+  if lit_s < n { emit_write_lit(raw, lit_s, n, fmt_mod, out)!; }
+  if fmt_mod.len > 0 { push_bytes(out, fmt_mod)!; push_bytes(out, "::")!; }
+  push_bytes(out, "fmt_done(mut_of(_fc)) }")!;
+};
+
+let emit_write_lit = func(raw: Slice(u8), a: u64, b: u64, fmt_mod: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  if fmt_mod.len > 0 { push_bytes(out, fmt_mod)!; push_bytes(out, "::")!; }
+  push_bytes(out, "write(mut_of(_fc), \"")!;
+  loop (p: u64 = a) { if p >= b { break; } out.push(raw[p])!; continue (p + 1); };
+  push_bytes(out, "\"); ")!;
+};
+
+let emit_write_raw = func(s: Slice(u8), fmt_mod: Slice(u8), out: Mut(Vec(u8))) !{ OomErr } {
+  if fmt_mod.len > 0 { push_bytes(out, fmt_mod)!; push_bytes(out, "::")!; }
+  push_bytes(out, "write(mut_of(_fc), \"")!;
+  push_bytes(out, s)!;
+  push_bytes(out, "\"); ")!;
+};
+
+let try_skip_macro_decl = func(ts: Ref(TokenStream::Self), text: Slice(u8), i: u32, n: u32, fmt_mod: Mut(Slice(u8)), cur_mod: Slice(u8)) -> u32 {
+  let mut k: u32 = i;
+  if (k < n) and is_ident(ts, k) and TokenStream::text_eq(ts, text, k, "pub") { k := k + 1; }
+  if !((k + 3) < n) { return 0 as u32; }
+  if !(is_ident(ts, k) and TokenStream::text_eq(ts, text, k, "let")) { return 0 as u32; }
+  if !is_ident(ts, k + 1) { return 0 as u32; }
+  let nm: Slice(u8) = TokenStream::text_of(ts, text, k + 1);
+  if !is_punct(ts, k + 2, 61) { return 0 as u32; }
+  if !(is_ident(ts, k + 3) and TokenStream::text_eq(ts, text, k + 3, "macro")) { return 0 as u32; }
+  if eq(nm, "f") { deref(fmt_mod) := cur_mod; }
+  let mut p: u32 = k + 4;
+  if (p < n) and is_open(ts, p, Delim::Paren) { p := TokenStream::next_after(ts, p); }
+  if (p < n) and is_punct(ts, p, OP_ARROW) { p := p + 2; }
+  if (p < n) and is_open(ts, p, Delim::Brace) { p := TokenStream::next_after(ts, p); }
+  if (p < n) and is_punct(ts, p, 59) { p := p + 1; }
+  return p;
+};
+
+pub {
+  let needs_expand = func(ts: Ref(TokenStream::Self), text: Slice(u8)) -> bool {
+    let n: u32 = TokenStream::len(ts);
+    loop (i: u32 = 0) {
+      if i >= n { break; }
+      if is_ident(ts, i) {
+        let w: Slice(u8) = TokenStream::text_of(ts, text, i);
+        if eq(w, "macro") { return true; }
+        if eq(w, "f") and ((i + 1) < n) and is_str(ts, i + 1) { return true; }
+      }
+      continue (i + 1);
+    };
+    return false;
+  };
+
+  let expand = func(
+    src: SourceId, ts: Ref(TokenStream::Self), text: Slice(u8),
+    alloc: dyn RawAllocSig, out_text: Mut(Slice(u8)),
+  ) !{ OomErr, LexFail } -> TokenStream::Self {
+    deref(out_text) := text;
+    let n: u32 = TokenStream::len(ts);
+    let mut fmt_mod: Slice(u8) = "";
+    let mut cur_mod: Slice(u8) = "";
+    let mut mod_end: u32 = 0;
+
+    // Pass 1: find fmt_mod (defining module of `let f = macro(...)`)
+    loop (i: u32 = 0) {
+      if i >= n { break; }
+      if (mod_end > 0) and (i >= mod_end) { cur_mod := ""; mod_end := 0; }
+      if ((i + 4) < n) and is_ident(ts, i) and TokenStream::text_eq(ts, text, i, "let")
+        and is_ident(ts, i + 1) and is_punct(ts, i + 2, 61)
+        and is_ident(ts, i + 3) and TokenStream::text_eq(ts, text, i + 3, "module")
+        and is_open(ts, i + 4, Delim::Brace)
+      {
+        cur_mod := TokenStream::text_of(ts, text, i + 1);
+        mod_end := TokenStream::at(ts, i + 4).pair;
+      }
+      let sk: u32 = try_skip_macro_decl(ts, text, i, n, mut_of(fmt_mod), cur_mod);
+      if sk > 0 { continue (sk); }
+      continue (i + 1);
+    };
+
+    // Pass 2: rewrite source buffer skipping macro decls & expanding f"..."
+    let mut buf: Vec(u8) = Vec(u8)::with_alloc(alloc);
+    let mut cursor: u64 = 0;
+    let mut i: u32 = 0;
+    loop {
+      if i >= n { break; }
+      let mut dummy_mod: Slice(u8) = fmt_mod;
+      let sk: u32 = try_skip_macro_decl(ts, text, i, n, mut_of(dummy_mod), "");
+      if sk > 0 {
+        let sp0: Span = TokenStream::at(ts, i).span;
+        loop (p: u64 = cursor) { if p >= (sp0.start as u64) { break; } buf.push(text[p])!; continue (p + 1); };
+        let end_sp: Span = TokenStream::at(ts, sk - 1).span;
+        cursor := end_sp.end as u64;
+        i := sk;
+      } else if is_ident(ts, i) and TokenStream::text_eq(ts, text, i, "f") and ((i + 1) < n) and is_str(ts, i + 1) {
+        let fsp: Span = TokenStream::at(ts, i).span;
+        let ssp: Span = TokenStream::at(ts, i + 1).span;
+        loop (p: u64 = cursor) { if p >= (fsp.start as u64) { break; } buf.push(text[p])!; continue (p + 1); };
+        emit_f_str(Span::slice(ssp, text), fmt_mod, mut_of(buf))!;
+        cursor := ssp.end as u64;
+        i := i + 2;
+      } else {
+        i := i + 1;
+      }
+    };
+    loop (p: u64 = cursor) { if p >= text.len { break; } buf.push(text[p])!; continue (p + 1); };
+    let new_text: Slice(u8) = buf.as_slice();
+    deref(out_text) := new_text;
+    return lex(src, new_text, alloc)!;
+  };
+};

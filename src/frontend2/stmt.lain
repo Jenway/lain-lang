@@ -6,7 +6,7 @@ use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend2::lex")::{ Span };
 use import("frontend2::ast")::{
-  Ast, Expr, ExprId, Stmt, StmtId, BlockExpr, LetStmt, TupleLetStmt,
+  Ast, Expr, ExprId, Stmt, StmtId, BlockExpr, IfExpr, LetStmt, TupleLetStmt,
   AssignStmt, ParAssignStmt, BreakStmt, ContinueStmt, IdRange,
 };
 use import("kernel::target")::{ Os };
@@ -22,12 +22,15 @@ use import("frontend2::types")::{
   ty_at, ty_size, is_agg, ir_ty, assign_compat, load_val, store_val,
   alloc_local_slot, resolve_type,
 };
-use import("frontend2::resolve")::{ seed_builtins, populate_root };
+use import("frontend2::resolve")::{ seed_builtins, populate_root, populate_module_body, declare_proc_for_fn, push_mod_chain };
 use import("frontend2::expr")::{ check_expr };
 use import("frontend2::call")::{ check_call };
 use import("frontend2::ownership")::{
   slot_init, slot_use_val, slot_check_overwrite, emit_scope_drops,
 };
+use import("frontend2::dyn_sig")::{ resolve_dyn_sig, dyn_sig_of_ty, box_dyn_sig };
+use import("frontend2::inst")::{ instantiate_generic, instantiate_generic_fn };
+use import("frontend2::eval")::{ eval_ct_u64, eval_ct_bool };
 
 let check_assign_target = func(target: ExprId, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
   match Ast::expr_at(fe.ast, target) {
@@ -68,6 +71,22 @@ let find_loop_frame = func(lbl: Option(Span), sp: Span) @{ fe } !{ FeFail } -> u
   fail(FeErrKind::UnknownIdent, lsp)!;
 };
 
+let check_comptime_if = func(ci: IfExpr) @{ fe } !{ OomErr, FeFail } -> bool {
+  let cond_v: bool = eval_ct_bool(ci.cond)!;
+  if cond_v {
+    let v: Val = check_expr(ci.then_block, no_ty())!;
+    return v.diverged;
+  }
+  if let Some(ee) = ci.else_expr {
+    if let If(nested) = Ast::expr_at(fe.ast, ee) {
+      return check_comptime_if(nested)!;
+    }
+    let v: Val = check_expr(ee, no_ty())!;
+    return v.diverged;
+  }
+  return false;
+};
+
 let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
   let sp: Span = Ast::stmt_span(fe.ast, sid);
   return match Ast::stmt_at(fe.ast, sid) {
@@ -80,12 +99,34 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
       }
       let iv: Val = check_expr(ls.init, want)!;
       if iv.diverged { return true; }
+      let mut store_v: Val = iv;
       let ty: TypeId = match want {
-        Some(wt) => { if !assign_compat(wt, iv.ty) { fail(FeErrKind::TypeMismatch, sp)!; } wt },
+        Some(wt) => {
+          if let Some(ds_idx) = dyn_sig_of_ty(wt) {
+            if iv.ty.idx != wt.idx { store_v := box_dyn_sig(ds_idx, iv, sp)!; }
+            wt
+          } else {
+            if let FnPtr(_) = ty_at(wt) {
+              if let Fn(fidx) = ty_at(iv.ty) {
+                if (fidx as u64) < fe.fn_ctx_ranges.len() {
+                  let cr = fe.fn_ctx_ranges.get(fidx as u64);
+                  loop (ci: u32 = 0) {
+                    if ci >= cr.len { break; }
+                    let cidx: u32 = fe.fn_ctxs.get((cr.start + ci) as u64);
+                    if fe.ctxs.get(cidx as u64).abi_mode == 1 { fail(FeErrKind::TypeMismatch, sp)!; }
+                    continue (ci + 1);
+                  };
+                }
+              }
+            }
+            if !assign_compat(wt, iv.ty) { fail(FeErrKind::TypeMismatch, sp)!; }
+            wt
+          }
+        },
         None => iv.ty,
       };
       let slot: ValId = alloc_local_slot(ty)!;
-      store_val(slot, iv)!;
+      store_val(slot, store_v)!;
       let nm: Slice(u8) = span_str(ls.name);
       let lid: LocalId = LocalId { idx: fe.locals.len() as u32 };
       fe.locals.push(LocalInfo {
@@ -230,6 +271,7 @@ let check_stmt = func(sid: StmtId) @{ fe } !{ OomErr, FeFail } -> bool {
       fe.abort_scope := fe.abort_scope - 1;
       false
     },
+    ComptimeIf(ci) => check_comptime_if(ci)!,
     _ => false,
   };
 };
@@ -283,15 +325,7 @@ let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
   Scope::push_scope(mut_of(fe.scope))!;
   let prev_mod: u32 = fe.cur_mod;
   fe.cur_mod := fi.mod_idx;
-  if fi.mod_idx > 0 {
-    let m = fe.mods.get(fi.mod_idx as u64);
-    loop (si: u32 = 0) {
-      if si >= m.syms_len { break; }
-      let e = fe.mod_syms.get((m.syms_start + si) as u64);
-      Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!;
-      continue (si + 1);
-    };
-  }
+  push_mod_chain(fi.mod_idx)!;
   let mut pidx: u64 = if agg_ret { 1 } else { 0 };
   loop (i: u32 = 0) {
     if i >= fi.params.len { break; }
@@ -320,6 +354,8 @@ let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
   };
 
   let eff_base: u64 = fe.cur_effs.len();
+  let prev_open: bool = fe.open_effs;
+  fe.open_effs := fi.open_effs;
   if (fid.idx as u64) < fe.fn_eff_ranges.len() {
     let er = fe.fn_eff_ranges.get(fid.idx as u64);
     loop (ei: u32 = 0) {
@@ -329,6 +365,7 @@ let compile_fn_body = func(fid: FnId) @{ fe } !{ OomErr, FeFail } {
     };
   }
   let bv: Val = check_expr(fi.body_expr, some_ty(fi.ret))!;
+  fe.open_effs := prev_open;
   fe.cur_effs.truncate(eff_base);
   if !bv.diverged {
     if let Some(sret) = fe.cur_sret {
@@ -361,13 +398,18 @@ pub {
   let compile_to_ir = func(ast: Ref(Ast::Self), text: Slice(u8), target_os: Os, alloc: dyn RawAllocSig)
     !{ OomErr, FeFail } -> IrModule
   {
-    let mut st: FeCtx = new_fe_ctx(ast, text, target_os, alloc, check_expr, check_call, check_stmt, check_block);
+    let mut st: FeCtx = new_fe_ctx(
+      ast, text, target_os, alloc,
+      check_expr, check_call, check_stmt, check_block,
+      resolve_dyn_sig, populate_module_body, instantiate_generic,
+      instantiate_generic_fn, declare_proc_for_fn, eval_ct_u64,
+    );
     @{ fe: mut_of(st) } {
       seed_builtins()!;
       populate_root()!;
-      let n: u64 = fe.fns.len();
+      // Demand-driven loop: compiling a body may instantiate new generic fns!
       loop (i: u64 = 0) {
-        if i >= n { break; }
+        if i >= fe.fns.len() { break; }
         compile_fn_body(FnId { idx: i as u32 })!;
         continue (i + 1);
       };

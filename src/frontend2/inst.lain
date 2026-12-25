@@ -1,0 +1,357 @@
+// Frontend2 L3h: Unified generic instantiation & witness resolution (Fn/Type/Module/Effect).
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{ Ast, DeclId, Expr, ExprId, Stmt, FuncExpr, Param, IdRange };
+use import("kernel::ir::builder")::{ ProcId };
+use import("frontend2::state")::{
+  TypeId, FnId, Range, FeErrKind, FeFail, CtVal, ModInfo, FnInfo, FnParamInfo,
+  GenericDef, GenericInst, SymKind, SymEntry, HashIndex, Scope, fe, fail, span_str, no_rng,
+};
+use import("frontend2::types")::{ resolve_type };
+use import("frontend2::eval")::{ eval_ct, ct_bind };
+use import("frontend2::row")::{ register_effect, resolve_eff_list };
+
+let is_meta_ty_name = func(w: Slice(u8)) -> bool {
+  return eq(w, "Type") or eq(w, "Module") or eq(w, "Sig")
+    or eq(w, "Effect") or eq(w, "EffectRow") or eq(w, "ContextRow");
+};
+
+let ct_key = func(v: CtVal) -> u64 {
+  return match v {
+    Void => 1,
+    Bool(b) => if b { 2 } else { 3 },
+    Int(n) => (1 << 56) ^ n,
+    Float(bits) => (2 << 56) ^ bits,
+    Type(t) => (3 << 56) | (t.idx as u64),
+    Mod(m) => (4 << 56) | (m as u64),
+    Sig(s) => (5 << 56) | (s as u64),
+    Eff(e) => (6 << 56) | (e as u64),
+    _ => 7,
+  };
+};
+
+let extract_ret_expr = func(body: ExprId) @{ fe } -> ExprId {
+  let Block(blk) = Ast::expr_at(fe.ast, body) else { return body; };
+  if let Some(te) = blk.tail { return te; }
+  if blk.stmts.len > 0 {
+    let last_sid = fe.ast.stmt_lists.get((blk.stmts.start + blk.stmts.len - 1) as u64);
+    if let Return(opt_re) = Ast::stmt_at(fe.ast, last_sid) {
+      if let Some(re) = opt_re { return re; }
+    }
+  }
+  return body;
+};
+
+let push_mod_parents = func(midx: u32) @{ fe } !{ OomErr } {
+  if midx == 0 { return; }
+  let mut chain: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
+  let mut cur: i32 = midx as i32;
+  loop {
+    if cur <= 0 { break; }
+    chain.push(cur as u32)!;
+    cur := fe.mods.get(cur as u64).parent;
+  };
+  let mut ci: u64 = chain.len();
+  loop {
+    if ci == 0 { break; }
+    ci := ci - 1;
+    let m: ModInfo = fe.mods.get(chain.get(ci) as u64);
+    loop (si: u32 = 0) {
+      if si >= m.syms_len { break; }
+      let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
+      Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!;
+      continue (si + 1);
+    };
+  };
+};
+
+pub {
+  let is_generic_func = func(fne: FuncExpr) @{ fe } -> bool {
+    if fne.witnesses.len > 0 { return true; }
+    if let Some(re) = fne.ret_ty {
+      if let Ident(isp) = Ast::expr_at(fe.ast, re) {
+        if is_meta_ty_name(span_str(isp)) { return true; }
+      }
+    }
+    loop (i: u32 = 0) {
+      if i >= fne.params.len { break; }
+      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
+      if let Ident(isp) = Ast::expr_at(fe.ast, p.ty) {
+        if is_meta_ty_name(span_str(isp)) { return true; }
+      }
+      continue (i + 1);
+    };
+    return false;
+  };
+
+  let register_generic = func(name: Slice(u8), did: DeclId, fexpr: ExprId, is_pub: bool) @{ fe } !{ OomErr } -> u32 {
+    let gidx: u32 = fe.generics.len() as u32;
+    fe.generics.push(GenericDef {
+      name: name, decl_id: did, func_expr: fexpr, mod_idx: fe.cur_mod, is_pub: is_pub,
+    })!;
+    Scope::define(mut_of(fe.scope), name, SymKind::GenericFn(gidx), is_pub)!;
+    return gidx;
+  };
+
+  let hash_inst = func(gidx: u32, args: Slice(CtVal)) -> u64 {
+    let mut h: u64 = 14695981039346656037 ^ ((gidx as u64) + 1);
+    loop (i: u64 = 0) {
+      if i >= args.len { break; }
+      h := (h ^ ct_key(args[i])) * 1099511628211;
+      continue (i + 1);
+    };
+    return if h == 0 { 1 } else { h };
+  };
+
+  let instantiate_generic = func(gidx: u32, arg_exprs: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> CtVal {
+    let gd: GenericDef = fe.generics.get(gidx as u64);
+    let Func(fne) = Ast::expr_at(fe.ast, gd.func_expr) else { fail(FeErrKind::Unsupported, sp)!; };
+    let mut args: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
+    loop (i: u32 = 0) {
+      if i >= arg_exprs.len { break; }
+      args.push(eval_ct(fe.ast.expr_lists.get((arg_exprs.start + i) as u64))!)!;
+      continue (i + 1);
+    };
+    let key: u64 = hash_inst(gidx, args.as_slice());
+    if let Some(iidx) = HashIndex::get(ref_of(fe.inst_idx), key) {
+      return fe.insts.get(iidx as u64).res;
+    }
+
+    let prev_mod: u32 = fe.cur_mod;
+    fe.cur_mod := gd.mod_idx;
+    Scope::push_scope(mut_of(fe.scope))!;
+    push_mod_parents(gd.mod_idx)!;
+    // Bind generic params
+    let gp_start: u64 = fe.scope.entries.len();
+    loop (i: u32 = 0) {
+      if (i >= fne.params.len) or ((i as u64) >= args.len()) { break; }
+      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
+      let pnm: Slice(u8) = span_str(p.name);
+      let arg_v: CtVal = args.get(i as u64);
+      match arg_v {
+        Type(tid) => Scope::define(mut_of(fe.scope), pnm, SymKind::Type(tid), false)!,
+        Mod(midx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Mod(midx), false)!,
+        Sig(sidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Sig(sidx), false)!,
+        Eff(eidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Eff(eidx), false)!,
+        _ => ct_bind(pnm, arg_v)!,
+      }
+      continue (i + 1);
+    };
+    let gp_end: u64 = fe.scope.entries.len();
+
+    let ret_e: ExprId = extract_ret_expr(fne.body);
+    let res: CtVal = match Ast::expr_at(fe.ast, ret_e) {
+      Call(rcl) => {
+        let mut sub_g: Option(u32) = Option(u32)::none();
+        match Ast::expr_at(fe.ast, rcl.callee) {
+          Ident(isp) => {
+            if let Some(s) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+              if let GenericFn(gi) = s.kind { sub_g := Option(u32)::some(gi); }
+            }
+          },
+          Field(fx) => {
+            if let Ident(bsp) = Ast::expr_at(fe.ast, fx.base) {
+              if let Some(bs) = Scope::lookup(ref_of(fe.scope), span_str(bsp)) {
+                if let Mod(midx) = bs.kind {
+                  let m = fe.mods.get(midx as u64);
+                  let fnm: Slice(u8) = span_str(fx.field);
+                  loop (si: u32 = 0) {
+                    if si >= m.syms_len { break; }
+                    let e = fe.mod_syms.get((m.syms_start + si) as u64);
+                    if eq(e.name, fnm) {
+                      if let GenericFn(gi) = e.kind { sub_g := Option(u32)::some(gi); }
+                      break;
+                    }
+                    continue (si + 1);
+                  };
+                }
+              }
+            }
+          },
+          _ => {},
+        }
+        if let Some(sgi) = sub_g {
+          let r: CtVal = instantiate_generic(sgi, rcl.args, sp)!;
+          let iidx: u32 = fe.insts.len() as u32;
+          fe.insts.push(GenericInst { gidx: gidx, res: r })!;
+          HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+          r
+        } else {
+          let tid: TypeId = resolve_type(ret_e)!;
+          let r: CtVal = CtVal::Type(tid);
+          let iidx: u32 = fe.insts.len() as u32;
+          fe.insts.push(GenericInst { gidx: gidx, res: r })!;
+          HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+          r
+        }
+      },
+      ModuleLit(mdecls) => {
+        let midx: u32 = fe.mods.len() as u32;
+        fe.mods.push(ModInfo { name: gd.name, parent: gd.mod_idx as i32, decls: mdecls, syms_start: 0, syms_len: 0 })!;
+        let r: CtVal = CtVal::Mod(midx);
+        let iidx: u32 = fe.insts.len() as u32;
+        fe.insts.push(GenericInst { gidx: gidx, res: r })!;
+        HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+        let pop_cb = fe.pop_mod_cb;
+        pop_cb(midx, mdecls)!;
+        // Append generic param bindings into instantiated module's syms for method bodies
+        loop (gi: u64 = gp_start) {
+          if gi >= gp_end { break; }
+          fe.mod_syms.push(fe.scope.entries.get(gi))!;
+          continue (gi + 1);
+        };
+        let mut mm: Mut(ModInfo) = fe.mods.get_mut(midx as u64);
+        mm.syms_len := mm.syms_len + ((gp_end - gp_start) as u32);
+        r
+      },
+      EffectLit(ops) => {
+        let eidx: u32 = register_effect(gd.name, ops, false)!;
+        let r: CtVal = CtVal::Eff(eidx);
+        let iidx: u32 = fe.insts.len() as u32;
+        fe.insts.push(GenericInst { gidx: gidx, res: r })!;
+        HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+        r
+      },
+      _ => {
+        let tid: TypeId = resolve_type(ret_e)!;
+        let r: CtVal = CtVal::Type(tid);
+        let iidx: u32 = fe.insts.len() as u32;
+        fe.insts.push(GenericInst { gidx: gidx, res: r })!;
+        HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+        r
+      },
+    };
+    Scope::pop_scope(mut_of(fe.scope));
+    fe.cur_mod := prev_mod;
+    return res;
+  };
+
+  let is_meta_param = func(p: Param) @{ fe } -> bool {
+    return match Ast::expr_at(fe.ast, p.ty) {
+      Ident(isp) => is_meta_ty_name(span_str(isp)),
+      _ => false,
+    };
+  };
+
+  let instantiate_generic_fn = func(gidx: u32, arg_exprs: IdRange, sp: Span) @{ fe } !{ OomErr, FeFail } -> FnId {
+    let gd: GenericDef = fe.generics.get(gidx as u64);
+    let Func(fne) = Ast::expr_at(fe.ast, gd.func_expr) else { fail(FeErrKind::Unsupported, sp)!; };
+    let mut ct_args: Vec(CtVal) = Vec(CtVal)::with_alloc(fe.alloc);
+    loop (i: u32 = 0) {
+      if (i >= fne.params.len) or (i >= arg_exprs.len) { break; }
+      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
+      if is_meta_param(p) {
+        ct_args.push(eval_ct(fe.ast.expr_lists.get((arg_exprs.start + i) as u64))!)!;
+      }
+      continue (i + 1);
+    };
+    let key: u64 = hash_inst(gidx, ct_args.as_slice()) ^ 0x5a5a5a5a;
+    if let Some(iidx) = HashIndex::get(ref_of(fe.inst_idx), key) {
+      if let Fn(fid) = fe.insts.get(iidx as u64).res { return fid; }
+    }
+
+    let prev_mod: u32 = fe.cur_mod;
+    fe.cur_mod := gd.mod_idx;
+    Scope::push_scope(mut_of(fe.scope))!;
+    push_mod_parents(gd.mod_idx)!;
+    let s0: u64 = fe.scope.entries.len();
+    let mut ci: u64 = 0;
+    loop (i: u32 = 0) {
+      if i >= fne.params.len { break; }
+      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
+      if is_meta_param(p) and (ci < ct_args.len()) {
+        let pnm: Slice(u8) = span_str(p.name);
+        let av: CtVal = ct_args.get(ci);
+        ci := ci + 1;
+        match av {
+          Type(tid) => Scope::define(mut_of(fe.scope), pnm, SymKind::Type(tid), false)!,
+          Mod(midx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Mod(midx), false)!,
+          Sig(sidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Sig(sidx), false)!,
+          Eff(eidx) => Scope::define(mut_of(fe.scope), pnm, SymKind::Eff(eidx), false)!,
+          _ => ct_bind(pnm, av)!,
+        }
+      }
+      continue (i + 1);
+    };
+
+    // Bind witnesses (?{ P: Type } inferred from arg or ?{ W: Sig = Default })
+    loop (wi: u32 = 0) {
+      if wi >= fne.witnesses.len { break; }
+      let wp = fe.ast.witnesses.get((fne.witnesses.start + wi) as u64);
+      let wnm: Slice(u8) = span_str(wp.name);
+      if wnm.len > 0 {
+        let is_ty_w: bool = match Ast::expr_at(fe.ast, wp.sig_expr) {
+          Ident(isp) => eq(span_str(isp), "Type"),
+          _ => false,
+        };
+        if is_ty_w {
+          Scope::define(mut_of(fe.scope), wnm, SymKind::Type(fe.t_raw), false)!;
+        } else if let Some(def_e) = wp.default_expr {
+          let dv: CtVal = eval_ct(def_e)!;
+          match dv {
+            Mod(m) => Scope::define(mut_of(fe.scope), wnm, SymKind::Mod(m), false)!,
+            Type(t) => Scope::define(mut_of(fe.scope), wnm, SymKind::Type(t), false)!,
+            _ => {},
+          }
+        }
+      }
+      continue (wi + 1);
+    };
+
+    // Synthetic module holding gd.mod_idx syms + ct_args for compile_fn_body
+    let env_m: u32 = fe.mods.len() as u32;
+    let mstart: u32 = fe.mod_syms.len() as u32;
+    if gd.mod_idx > 0 {
+      let gm: ModInfo = fe.mods.get(gd.mod_idx as u64);
+      loop (si: u32 = 0) {
+        if si >= gm.syms_len { break; }
+        fe.mod_syms.push(fe.mod_syms.get((gm.syms_start + si) as u64))!;
+        continue (si + 1);
+      };
+    }
+    loop (si: u64 = s0) {
+      if si >= fe.scope.entries.len() { break; }
+      fe.mod_syms.push(fe.scope.entries.get(si))!;
+      continue (si + 1);
+    };
+    fe.mods.push(ModInfo {
+      name: gd.name, parent: gd.mod_idx as i32, decls: IdRange { start: 0, len: 0 },
+      syms_start: mstart, syms_len: (fe.mod_syms.len() as u32) - mstart,
+    })!;
+
+    let pstart: u32 = fe.fn_params.len() as u32;
+    loop (i: u32 = 0) {
+      if i >= fne.params.len { break; }
+      let p: Param = fe.ast.params.get((fne.params.start + i) as u64);
+      if !is_meta_param(p) {
+        fe.fn_params.push(FnParamInfo { name: span_str(p.name), ty: resolve_type(p.ty)!, noalias: p.noalias })!;
+      }
+      continue (i + 1);
+    };
+    let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
+    let eff_r: Range = resolve_eff_list(fne.effects)!;
+    let fid: FnId = FnId { idx: fe.fns.len() as u32 };
+    fe.fn_eff_ranges.push(eff_r)!;
+    fe.fn_ctx_ranges.push(no_rng())!;
+    fe.fns.push(FnInfo {
+      name: gd.name, link_name: gd.name,
+      params: Range { start: pstart, len: (fe.fn_params.len() as u32) - pstart }, ret: rt,
+      is_extern: false, is_export: false, is_generic: false, compiled: false,
+      open_effs: (fne.effects.len == 0) and (!fne.effects_closed),
+      decl_id: gd.decl_id, body_expr: fne.body, mod_idx: env_m,
+      proc_id: ProcId { id: 0 }, sret_bytes: 0,
+    })!;
+    let dcb = fe.decl_proc_cb;
+    dcb(fid)!;
+    let iidx: u32 = fe.insts.len() as u32;
+    fe.insts.push(GenericInst { gidx: gidx, res: CtVal::Fn(fid) })!;
+    HashIndex::set(mut_of(fe.inst_idx), key, iidx)!;
+    Scope::pop_scope(mut_of(fe.scope));
+    fe.cur_mod := prev_mod;
+    return fid;
+  };
+};

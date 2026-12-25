@@ -22,8 +22,9 @@ use import("frontend2::state")::{
 use import("frontend2::types")::{
   ty_at, ty_size, ty_align, is_agg, ir_ty, is_int_ty, is_signed_ty,
   is_float_ty, is_ptr_ty, strip_refs, assign_compat, load_val, store_val,
-  alloc_local_slot, mk_array, mk_tuple_ty, resolve_type, parse_u64_lit,
+  alloc_local_slot, mk_array, mk_tuple_ty, resolve_type, parse_u64_lit, intern_ty,
 };
+use import("frontend2::row")::{ resolve_eff_list };
 use import("frontend2::resolve")::{ mod_lookup, resolve_path };
 use import("frontend2::ownership")::{
   slot_use_val, slot_reloc, slot_push_snap, slot_restore_snap, slot_join_snap,
@@ -126,6 +127,17 @@ let emit_lit = func(lk: LitKind, sp: Span, want: Option(TypeId)) @{ fe } !{ OomE
   };
 };
 
+let ensure_global_data = func(gidx: u32) @{ fe } !{ OomErr } -> DataId {
+  let gi = fe.globals.get(gidx as u64);
+  if gi.data_id.id != 0 { return gi.data_id; }
+  let sz: u64 = if gi.size == 0 { 8 } else { gi.size as u64 };
+  let bytes: Vec(u8) = Vec(u8)::filled(sz, 0 as u8);
+  let did: DataId = IrBuilder::add_data(mut_of(fe.ib), gi.name, true, 8, reloc(bytes))!;
+  let mut gm = fe.globals.get_mut(gidx as u64);
+  gm.data_id := did;
+  return did;
+};
+
 let emit_sym = func(sym: SymEntry, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
   return match sym.kind {
     Local(lid) => {
@@ -137,14 +149,21 @@ let emit_sym = func(sym: SymEntry, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val 
       if gi.has_val {
         val_of(ProcBuilder::const_bits(mut_of(fe.pb), ir_ty(gi.ty), gi.const_val)!, gi.ty)
       } else {
-        val_void()
+        let did: DataId = ensure_global_data(gidx)!;
+        val_place(ProcBuilder::sym_data(mut_of(fe.pb), did)!, gi.ty)
       }
     },
     Fn(fid) => {
       let fi = fe.fns.get(fid.idx as u64);
-      val_of(ProcBuilder::sym_proc(mut_of(fe.pb), fi.proc_id)!, fe.t_raw)
+      let fty: TypeId = intern_ty(TyKind::Fn(fid.idx))!;
+      val_of(ProcBuilder::sym_proc(mut_of(fe.pb), fi.proc_id)!, fty)
     },
     Ctx(cidx) => emit_ctx_read(cidx)!,
+    CtVar(idx) => match fe.ct_vars.get(idx as u64).val {
+      Int(n) => val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(64), n)!, fe.t_u64),
+      Bool(b) => val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Bits(1), if b { 1 } else { 0 })!, fe.t_bool),
+      _ => fail(FeErrKind::UnknownIdent, sp)!,
+    },
     _ => fail(FeErrKind::UnknownIdent, sp)!,
   };
 };
@@ -593,6 +612,27 @@ pub {
       Perform(pe) => emit_perform(pe, sp)!,
       Handle(he) => emit_handle(he, sp, want)!,
       ContextBlock(cb) => emit_ctx_block(cb, sp, want)!,
+      Func(fne) => {
+        let eff_r = resolve_eff_list(fne.effects)!;
+        let saved_effs: Vec(u32) = fe.cur_effs.take();
+        let mut next_effs: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
+        loop (ei: u32 = 0) {
+          if ei >= eff_r.len { break; }
+          next_effs.push(fe.fn_effs.get((eff_r.start + ei) as u64))!;
+          continue (ei + 1);
+        };
+        fe.cur_effs := reloc(next_effs);
+        let saved_h: Vec(u32) = fe.handled_effs.take();
+        fe.handled_effs := Vec(u32)::with_alloc(fe.alloc);
+        let saved_open: bool = fe.open_effs;
+        fe.open_effs := (fne.effects.len == 0) and (!fne.effects_closed);
+        let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
+        let _bv: Val = check_expr(fne.body, some_ty(rt))!;
+        fe.open_effs := saved_open;
+        fe.cur_effs := reloc(saved_effs);
+        fe.handled_effs := reloc(saved_h);
+        val_of(ProcBuilder::const_bits(mut_of(fe.pb), Ty::Addr, 0)!, fe.t_raw)
+      },
       StructLit(sl) => emit_struct_lit(sl, sp)!,
       If(ie) => emit_if(ie, sp, want)!,
       Match(me) => emit_match(me, sp, want)!,

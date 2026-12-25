@@ -55,6 +55,7 @@ pub {
     Mod(u32),
     Sig(u32),
     Eff(u32),
+    Fn(FnId),
     EffRow(Range),
     CtxRow(Range),
   };
@@ -89,6 +90,7 @@ pub {
     name: Slice(u8), link_name: Slice(u8),
     params: Range, ret: TypeId,
     is_extern: bool, is_export: bool, is_generic: bool, compiled: bool,
+    open_effs: bool,
     decl_id: DeclId, body_expr: ExprId, mod_idx: u32,
     proc_id: ProcId, sret_bytes: u64,
   };
@@ -110,6 +112,19 @@ pub {
     name: Slice(u8), ty: TypeId, default_expr: ExprId,
     abi_mode: u8, data_id: DataId, has_data: bool,
   };
+
+  let SigDefInfo = struct { name: Slice(u8), fields: IdRange, mod_idx: u32 };
+  let DynMethodInfo = struct {
+    name: Slice(u8), needs_mut: bool, params: Range, ret: TypeId,
+  };
+  let DynSigInfo = struct {
+    sig_idx: u32, struct_tid: TypeId, methods: Range, needs_mut: bool,
+  };
+  let CtVarEntry = struct { name: Slice(u8), val: CtVal };
+  let GenericDef = struct {
+    name: Slice(u8), decl_id: DeclId, func_expr: ExprId, mod_idx: u32, is_pub: bool,
+  };
+  let GenericInst = struct { gidx: u32, res: CtVal };
 
   let ModInfo = struct { name: Slice(u8), parent: i32, decls: IdRange, syms_start: u32, syms_len: u32 };
 
@@ -314,19 +329,37 @@ pub {
     eff_ops: Vec(EffOpInfo),
     ctxs: Vec(CtxDefInfo),
     cur_effs: Vec(u32),
+    open_effs: bool,
     handled_effs: Vec(u32),
     fn_eff_ranges: Vec(Range),
     fn_effs: Vec(u32),
+    fn_ctx_ranges: Vec(Range),
+    fn_ctxs: Vec(u32),
     eff_data: DataId,
     has_eff_data: bool,
     ctx_vals: Vec(ValId),
     ctx_ids: Vec(u32),
+
+    // Generics, NbE, Sig & dyn Sig (M4)
+    sigs: Vec(SigDefInfo),
+    dyn_sigs: Vec(DynSigInfo),
+    dyn_methods: Vec(DynMethodInfo),
+    ct_vars: Vec(CtVarEntry),
+    generics: Vec(GenericDef),
+    insts: Vec(GenericInst),
+    inst_idx: HashIndex::Self,
 
     // Mutual recursion callbacks
     expr_cb: Fn((ExprId, Option(TypeId)) -> Val @{ fe } !{ OomErr, FeFail }),
     call_cb: Fn((ExprId, Option(TypeId)) -> Val @{ fe } !{ OomErr, FeFail }),
     stmt_cb: Fn((StmtId) -> bool @{ fe } !{ OomErr, FeFail }),
     blk_cb: Fn((ExprId, Option(TypeId)) -> Val @{ fe } !{ OomErr, FeFail }),
+    dyn_cb: Fn((ExprId, Span) -> TypeId @{ fe } !{ OomErr, FeFail }),
+    pop_mod_cb: Fn((u32, IdRange) -> () @{ fe } !{ OomErr, FeFail }),
+    inst_cb: Fn((u32, IdRange, Span) -> CtVal @{ fe } !{ OomErr, FeFail }),
+    inst_fn_cb: Fn((u32, IdRange, Span) -> FnId @{ fe } !{ OomErr, FeFail }),
+    decl_proc_cb: Fn((FnId) -> () @{ fe } !{ OomErr }),
+    eval_u64_cb: Fn((ExprId) -> u64 @{ fe } !{ OomErr, FeFail }),
   };
 
   #[ctx(param)] context fe: Mut(FeCtx) = null_ref(Mut(FeCtx));
@@ -368,6 +401,12 @@ pub {
     call_cb: Fn((ExprId, Option(TypeId)) -> Val @{ fe } !{ OomErr, FeFail }),
     stmt_cb: Fn((StmtId) -> bool @{ fe } !{ OomErr, FeFail }),
     blk_cb: Fn((ExprId, Option(TypeId)) -> Val @{ fe } !{ OomErr, FeFail }),
+    dyn_cb: Fn((ExprId, Span) -> TypeId @{ fe } !{ OomErr, FeFail }),
+    pop_mod_cb: Fn((u32, IdRange) -> () @{ fe } !{ OomErr, FeFail }),
+    inst_cb: Fn((u32, IdRange, Span) -> CtVal @{ fe } !{ OomErr, FeFail }),
+    inst_fn_cb: Fn((u32, IdRange, Span) -> FnId @{ fe } !{ OomErr, FeFail }),
+    decl_proc_cb: Fn((FnId) -> () @{ fe } !{ OomErr }),
+    eval_u64_cb: Fn((ExprId) -> u64 @{ fe } !{ OomErr, FeFail }),
   ) -> FeCtx {
     return FeCtx {
       ast: ast, src: StringView::from_bytes(text), target_os: target_os, alloc: a,
@@ -389,11 +428,18 @@ pub {
       cur_ret: void_tid(), cur_sret: Option(ValId)::none(), cur_sret_bytes: 0,
       str_count: 0, val_buf: Vec(ValId)::with_alloc(a),
       effs: Vec(EffDefInfo)::with_alloc(a), eff_ops: Vec(EffOpInfo)::with_alloc(a),
-      ctxs: Vec(CtxDefInfo)::with_alloc(a), cur_effs: Vec(u32)::with_alloc(a),
+      ctxs: Vec(CtxDefInfo)::with_alloc(a), cur_effs: Vec(u32)::with_alloc(a), open_effs: false,
       handled_effs: Vec(u32)::with_alloc(a), fn_eff_ranges: Vec(Range)::with_alloc(a),
-      fn_effs: Vec(u32)::with_alloc(a), eff_data: DataId { id: 0 }, has_eff_data: false,
+      fn_effs: Vec(u32)::with_alloc(a), fn_ctx_ranges: Vec(Range)::with_alloc(a),
+      fn_ctxs: Vec(u32)::with_alloc(a), eff_data: DataId { id: 0 }, has_eff_data: false,
       ctx_vals: Vec(ValId)::with_alloc(a), ctx_ids: Vec(u32)::with_alloc(a),
-      expr_cb: expr_cb, call_cb: call_cb, stmt_cb: stmt_cb, blk_cb: blk_cb,
+      sigs: Vec(SigDefInfo)::with_alloc(a), dyn_sigs: Vec(DynSigInfo)::with_alloc(a),
+      dyn_methods: Vec(DynMethodInfo)::with_alloc(a), ct_vars: Vec(CtVarEntry)::with_alloc(a),
+      generics: Vec(GenericDef)::with_alloc(a), insts: Vec(GenericInst)::with_alloc(a),
+      inst_idx: HashIndex::with_alloc(a),
+      expr_cb: expr_cb, call_cb: call_cb, stmt_cb: stmt_cb, blk_cb: blk_cb, dyn_cb: dyn_cb,
+      pop_mod_cb: pop_mod_cb, inst_cb: inst_cb, inst_fn_cb: inst_fn_cb,
+      decl_proc_cb: decl_proc_cb, eval_u64_cb: eval_u64_cb,
     };
   };
 };

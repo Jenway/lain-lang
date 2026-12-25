@@ -19,6 +19,9 @@ use import("frontend2::types")::{
   ty_size, ty_align, is_agg, ir_ty, parse_u64_lit, intern_ty, ty_at,
 };
 use import("frontend2::row")::{ register_effect, register_context, resolve_eff_list };
+use import("frontend2::dyn_sig")::{ register_sig };
+use import("frontend2::inst")::{ is_generic_func, register_generic, instantiate_generic };
+use import("frontend2::eval")::{ eval_ct_bool };
 
 pub {
   let BI_REF_OF: u32 = 1;
@@ -41,6 +44,7 @@ pub {
   let BI_CTZ: u32 = 18;
   let BI_BITCAST: u32 = 19;
   let BI_UNPACK: u32 = 20;
+  let BI_TARGET_OS: u32 = 21;
 
   let seed_builtins = func() @{ fe } !{ OomErr } {
     seed_prim_types()!;
@@ -50,6 +54,7 @@ pub {
     Scope::define(sc, "Never", SymKind::Type(fe.t_never), true)!;
     Scope::define(sc, "Type", SymKind::Type(fe.t_meta), true)!;
     Scope::define(sc, "RawPtr", SymKind::Type(fe.t_raw), true)!;
+    Scope::define(sc, "rawptr", SymKind::Type(fe.t_raw), true)!;
     Scope::define(sc, "i8", SymKind::Type(fe.t_i8), true)!;
     Scope::define(sc, "i16", SymKind::Type(fe.t_i16), true)!;
     Scope::define(sc, "i32", SymKind::Type(fe.t_i32), true)!;
@@ -60,6 +65,16 @@ pub {
     Scope::define(sc, "u64", SymKind::Type(fe.t_u64), true)!;
     Scope::define(sc, "f32", SymKind::Type(fe.t_f32), true)!;
     Scope::define(sc, "f64", SymKind::Type(fe.t_f64), true)!;
+    Scope::define(sc, "usize", SymKind::Type(fe.t_u64), true)!;
+    Scope::define(sc, "isize", SymKind::Type(fe.t_i64), true)!;
+    Scope::define(sc, "c_size", SymKind::Type(fe.t_u64), true)!;
+    Scope::define(sc, "c_int", SymKind::Type(fe.t_i32), true)!;
+    Scope::define(sc, "c_uint", SymKind::Type(fe.t_u32), true)!;
+    Scope::define(sc, "c_long", SymKind::Type(fe.t_i64), true)!;
+    Scope::define(sc, "c_ulong", SymKind::Type(fe.t_u64), true)!;
+    Scope::define(sc, "c_short", SymKind::Type(fe.t_i16), true)!;
+    Scope::define(sc, "c_ushort", SymKind::Type(fe.t_u16), true)!;
+    Scope::define(sc, "c_char", SymKind::Type(fe.t_i8), true)!;
 
     Scope::define(sc, "ref_of", SymKind::Builtin(BI_REF_OF), true)!;
     Scope::define(sc, "mut_of", SymKind::Builtin(BI_MUT_OF), true)!;
@@ -81,6 +96,30 @@ pub {
     Scope::define(sc, "ctz", SymKind::Builtin(BI_CTZ), true)!;
     Scope::define(sc, "bitcast", SymKind::Builtin(BI_BITCAST), true)!;
     Scope::define(sc, "unpack", SymKind::Builtin(BI_UNPACK), true)!;
+    Scope::define(sc, "target_os", SymKind::Builtin(BI_TARGET_OS), true)!;
+  };
+
+  let push_mod_chain = func(midx: u32) @{ fe } !{ OomErr } {
+    if midx == 0 { return; }
+    let mut chain: Vec(u32) = Vec(u32)::with_alloc(fe.alloc);
+    let mut cur: i32 = midx as i32;
+    loop {
+      if cur <= 0 { break; }
+      chain.push(cur as u32)!;
+      cur := fe.mods.get(cur as u64).parent;
+    };
+    let mut ci: u64 = chain.len();
+    loop {
+      if ci == 0 { break; }
+      ci := ci - 1;
+      let m: ModInfo = fe.mods.get(chain.get(ci) as u64);
+      loop (si: u32 = 0) {
+        if si >= m.syms_len { break; }
+        let e: SymEntry = fe.mod_syms.get((m.syms_start + si) as u64);
+        Scope::define(mut_of(fe.scope), e.name, e.kind, e.is_pub)!;
+        continue (si + 1);
+      };
+    };
   };
 
   let mod_lookup = func(midx: u32, name: Slice(u8)) @{ fe } -> Option(SymEntry) {
@@ -135,6 +174,40 @@ pub {
     }
   };
 
+  let populate_module_body = func(midx: u32, mdecls: IdRange) @{ fe } !{ OomErr, FeFail } {
+    let prev_mod: u32 = fe.cur_mod;
+    fe.cur_mod := midx;
+    Scope::push_scope(mut_of(fe.scope))!;
+    let s0: u64 = fe.scope.entries.len();
+    collect_decls_pass1(mdecls, false)!;
+    collect_decls_pass2(mdecls, false)!;
+    if let Some(self_sym) = Scope::lookup(ref_of(fe.scope), "Self") {
+      if let Type(stid) = self_sym.kind {
+        if let Struct(sidx) = ty_at(stid) {
+          if let Some(drop_sym) = Scope::lookup(ref_of(fe.scope), "drop") {
+            if let Fn(dfid) = drop_sym.kind {
+              let mut sm = fe.structs.get_mut(sidx as u64);
+              sm.drop_fn := Option(FnId)::some(dfid);
+              sm.def_mod := midx;
+              fe.ty_caps.set(stid.idx as u64, 0 as u8);
+            }
+          }
+        }
+      }
+    }
+    let mstart: u32 = fe.mod_syms.len() as u32;
+    loop (si: u64 = s0) {
+      if si >= fe.scope.entries.len() { break; }
+      fe.mod_syms.push(fe.scope.entries.get(si))!;
+      continue (si + 1);
+    };
+    let mut mm: Mut(ModInfo) = fe.mods.get_mut(midx as u64);
+    mm.syms_start := mstart;
+    mm.syms_len := (fe.mod_syms.len() as u32) - mstart;
+    Scope::pop_scope(mut_of(fe.scope));
+    fe.cur_mod := prev_mod;
+  };
+
   let populate_root = func() @{ fe } !{ OomErr, FeFail } {
     let root_m: u32 = fe.mods.len() as u32;
     fe.mods.push(ModInfo { name: "", parent: (0 as i32) - (1 as i32), decls: fe.ast.top_decls, syms_start: 0, syms_len: 0 })!;
@@ -170,11 +243,28 @@ let collect_decls_pass1 = func(decls: IdRange, pub_ctx: bool) @{ fe } !{ OomErr,
           EffectLit(ops) => {
             let _eidx: u32 = register_effect(nm, ops, is_p)!;
           },
+          SigLit(fields) => {
+            let _sidx: u32 = register_sig(nm, fields, is_p)!;
+          },
+          Ident(isp) => {
+            if ld.ty.is_none() {
+              if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
+                match sym.kind {
+                  Mod(midx) => Scope::define(mut_of(fe.scope), nm, SymKind::Mod(midx), is_p)!,
+                  Type(tid) => Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), is_p)!,
+                  _ => {},
+                }
+              }
+            }
+          },
           _ => {},
         }
       },
-      Context(cd) => {
-        let _cidx: u32 = register_context(cd, cd.is_pub or pub_ctx)!;
+      Use(ud) => register_use_decl(ud, ud.is_pub or pub_ctx)!,
+      ComptimeIf(ci) => {
+        let cond_v: bool = eval_ct_bool(ci.cond)!;
+        if cond_v { collect_decls_pass1(ci.then_decls, pub_ctx)!; }
+        else { collect_decls_pass1(ci.else_decls, pub_ctx)!; }
       },
       _ => {},
     }
@@ -190,7 +280,13 @@ let collect_decls_pass2 = func(decls: IdRange, pub_ctx: bool) @{ fe } !{ OomErr,
       PubBlock(inner) => collect_decls_pass2(inner, true)!,
       Let(ld) => register_let_decl(did, ld, ld.is_pub or pub_ctx)!,
       Extern(ed) => register_extern_decl(did, ed, ed.is_pub or pub_ctx)!,
+      Context(cd) => { let _cidx: u32 = register_context(cd, cd.is_pub or pub_ctx)!; },
       Use(ud) => register_use_decl(ud, ud.is_pub or pub_ctx)!,
+      ComptimeIf(ci) => {
+        let cond_v: bool = eval_ct_bool(ci.cond)!;
+        if cond_v { collect_decls_pass2(ci.then_decls, pub_ctx)!; }
+        else { collect_decls_pass2(ci.else_decls, pub_ctx)!; }
+      },
       _ => {},
     }
     continue (i + 1);
@@ -201,6 +297,10 @@ let register_let_decl = func(did: DeclId, ld: LetDecl, is_pub: bool) @{ fe } !{ 
   let nm: Slice(u8) = span_str(ld.name);
   match Ast::expr_at(fe.ast, ld.init) {
     Func(fne) => {
+      if is_generic_func(fne) {
+        let _gi: u32 = register_generic(nm, did, ld.init, is_pub)!;
+        return;
+      }
       let pstart: u32 = fe.fn_params.len() as u32;
       loop (pi: u32 = 0) {
         if pi >= fne.params.len { break; }
@@ -211,56 +311,88 @@ let register_let_decl = func(did: DeclId, ld: LetDecl, is_pub: bool) @{ fe } !{ 
       };
       let rt: TypeId = match fne.ret_ty { Some(re) => resolve_type(re)!, None => fe.t_void };
       let eff_r: Range = resolve_eff_list(fne.effects)!;
+      let cstart: u32 = fe.fn_ctxs.len() as u32;
+      loop (ci: u32 = 0) {
+        if ci >= fne.contexts.len { break; }
+        let cb = fe.ast.ctx_binds.get((fne.contexts.start + ci) as u64);
+        if let Some(csym) = Scope::lookup(ref_of(fe.scope), span_str(cb.name)) {
+          if let Ctx(cidx) = csym.kind { fe.fn_ctxs.push(cidx)!; }
+        }
+        continue (ci + 1);
+      };
       let fid: FnId = FnId { idx: fe.fns.len() as u32 };
       fe.fn_eff_ranges.push(eff_r)!;
+      fe.fn_ctx_ranges.push(Range { start: cstart, len: (fe.fn_ctxs.len() as u32) - cstart })!;
+      let is_open_e: bool = (fne.effects.len == 0) and (!fne.effects_closed) and (!eq(nm, "main")) and (!ld.is_export);
       fe.fns.push(FnInfo {
         name: nm, link_name: nm,
         params: Range { start: pstart, len: fne.params.len }, ret: rt,
         is_extern: false, is_export: ld.is_export, is_generic: false, compiled: false,
+        open_effs: is_open_e,
         decl_id: did, body_expr: fne.body, mod_idx: fe.cur_mod,
         proc_id: ProcId { id: 0 }, sret_bytes: 0,
       })!;
       declare_proc_for_fn(fid)!;
       Scope::define(mut_of(fe.scope), nm, SymKind::Fn(fid), is_pub)!;
     },
-    Struct(_) | Enum(_) | EffectLit(_) => {},
+    Struct(_) | Enum(_) | EffectLit(_) | SigLit(_) => {},
     ModuleLit(mdecls) => {
       if let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) {
         if let Mod(midx) = sym.kind {
-          let prev_mod: u32 = fe.cur_mod;
-          fe.cur_mod := midx;
-          Scope::push_scope(mut_of(fe.scope))!;
-          let s0: u64 = fe.scope.entries.len();
-          collect_decls_pass1(mdecls, false)!;
-          collect_decls_pass2(mdecls, false)!;
-          // Bind module drop method onto Self struct if both exist
-          if let Some(self_sym) = Scope::lookup(ref_of(fe.scope), "Self") {
-            if let Type(stid) = self_sym.kind {
-              if let Struct(sidx) = ty_at(stid) {
-                if let Some(drop_sym) = Scope::lookup(ref_of(fe.scope), "drop") {
-                  if let Fn(dfid) = drop_sym.kind {
-                    let mut sm = fe.structs.get_mut(sidx as u64);
-                    sm.drop_fn := Option(FnId)::some(dfid);
-                    sm.def_mod := midx;
-                    fe.ty_caps.set(stid.idx as u64, 0 as u8);
+          populate_module_body(midx, mdecls)!;
+        }
+      }
+    },
+    Call(cl) => {
+      // Type constructor alias: let WinHeap = Opaque(HeapTag); let Bytes = Slice(u8);
+      if let Ident(csp) = Ast::expr_at(fe.ast, cl.callee) {
+        let cname: Slice(u8) = span_str(csp);
+        if eq(cname, "Ref") or eq(cname, "Mut") or eq(cname, "Uninit") or eq(cname, "Opaque")
+          or eq(cname, "Slice") or eq(cname, "MutSlice") or eq(cname, "Array") or eq(cname, "Simd")
+        {
+          let tid: TypeId = resolve_type(ld.init)!;
+          Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), is_pub)!;
+          return;
+        }
+        if let Some(csym) = Scope::lookup(ref_of(fe.scope), cname) {
+          if let GenericFn(gidx) = csym.kind {
+            let cv = instantiate_generic(gidx, cl.args, Ast::expr_span(fe.ast, ld.init))!;
+            match cv {
+              Mod(m) => Scope::define(mut_of(fe.scope), nm, SymKind::Mod(m), is_pub)!,
+              Type(t) => Scope::define(mut_of(fe.scope), nm, SymKind::Type(t), is_pub)!,
+              Eff(e) => Scope::define(mut_of(fe.scope), nm, SymKind::Eff(e), is_pub)!,
+              _ => {},
+            }
+            return;
+          }
+        }
+      } else if let Field(fx) = Ast::expr_at(fe.ast, cl.callee) {
+        if let Ident(bsp) = Ast::expr_at(fe.ast, fx.base) {
+          if let Some(bsym) = Scope::lookup(ref_of(fe.scope), span_str(bsp)) {
+            if let Mod(midx) = bsym.kind {
+              if let Some(ms) = mod_lookup(midx, span_str(fx.field)) {
+                if let GenericFn(gidx) = ms.kind {
+                  let cv = instantiate_generic(gidx, cl.args, Ast::expr_span(fe.ast, ld.init))!;
+                  match cv {
+                    Mod(m) => Scope::define(mut_of(fe.scope), nm, SymKind::Mod(m), is_pub)!,
+                    Type(t) => Scope::define(mut_of(fe.scope), nm, SymKind::Type(t), is_pub)!,
+                    Eff(e) => Scope::define(mut_of(fe.scope), nm, SymKind::Eff(e), is_pub)!,
+                    _ => {},
                   }
+                  return;
                 }
               }
             }
           }
-          let mstart: u32 = fe.mod_syms.len() as u32;
-          loop (si: u64 = s0) {
-            if si >= fe.scope.entries.len() { break; }
-            fe.mod_syms.push(fe.scope.entries.get(si))!;
-            continue (si + 1);
-          };
-          let mut mm: Mut(ModInfo) = fe.mods.get_mut(midx as u64);
-          mm.syms_start := mstart;
-          mm.syms_len := (fe.mod_syms.len() as u32) - mstart;
-          Scope::pop_scope(mut_of(fe.scope));
-          fe.cur_mod := prev_mod;
         }
       }
+      let ty: TypeId = match ld.ty { Some(te) => resolve_type(te)!, None => fe.t_u64 };
+      let gidx: u32 = fe.globals.len() as u32;
+      fe.globals.push(GlobalInfo {
+        name: nm, ty: ty, data_id: DataId { id: 0 }, size: ty_size(ty),
+        has_val: false, const_val: 0, decl_id: did, mod_idx: fe.cur_mod,
+      })!;
+      Scope::define(mut_of(fe.scope), nm, SymKind::Const(gidx), is_pub)!;
     },
     _ => {
       // Constant or type alias
@@ -270,6 +402,9 @@ let register_let_decl = func(did: DeclId, ld: LetDecl, is_pub: bool) @{ fe } !{ 
           if let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) {
             if let Type(tid) = sym.kind {
               Scope::define(mut_of(fe.scope), nm, SymKind::Type(tid), is_pub)!;
+              is_ty_alias := true;
+            } else if let Mod(midx) = sym.kind {
+              Scope::define(mut_of(fe.scope), nm, SymKind::Mod(midx), is_pub)!;
               is_ty_alias := true;
             }
           }
@@ -305,10 +440,12 @@ let register_extern_decl = func(did: DeclId, ed: ExternDecl, is_pub: bool) @{ fe
   let eff_r: Range = resolve_eff_list(ed.effects)!;
   let fid: FnId = FnId { idx: fe.fns.len() as u32 };
   fe.fn_eff_ranges.push(eff_r)!;
+  fe.fn_ctx_ranges.push(no_rng())!;
   fe.fns.push(FnInfo {
     name: nm, link_name: lnk,
     params: Range { start: pstart, len: ed.params.len }, ret: rt,
     is_extern: true, is_export: false, is_generic: false, compiled: true,
+    open_effs: false,
     decl_id: did, body_expr: ExprId { idx: 0 }, mod_idx: fe.cur_mod,
     proc_id: ProcId { id: 0 }, sret_bytes: 0,
   })!;

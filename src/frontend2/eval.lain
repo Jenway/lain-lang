@@ -1,0 +1,141 @@
+// Frontend2 L3f: NbE compile-time evaluator (CtVal), reflection & comptime if/for.
+
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{
+  Ast, Expr, ExprId, UnOp, BinOp, LitKind, CallExpr,
+};
+use import("frontend2::state")::{
+  TypeId, FeErrKind, FeFail, CtVal, CtVarEntry, SymKind, Scope, fe, fail, span_str,
+};
+use import("frontend2::types")::{
+  ty_at, ty_size, ty_align, is_int_ty, is_float_ty, resolve_type, parse_u64_lit,
+};
+
+pub {
+  let ct_bind = func(name: Slice(u8), v: CtVal) @{ fe } !{ OomErr } {
+    let idx: u32 = fe.ct_vars.len() as u32;
+    fe.ct_vars.push(CtVarEntry { name: name, val: v })!;
+    Scope::define(mut_of(fe.scope), name, SymKind::CtVar(idx), false)!;
+  };
+
+  let ct_as_u64 = func(v: CtVal, sp: Span) @{ fe } !{ FeFail } -> u64 {
+    return match v {
+      Int(n) => n,
+      Bool(b) => if b { 1 } else { 0 },
+      _ => fail(FeErrKind::TypeMismatch, sp)!,
+    };
+  };
+
+  let ct_as_bool = func(v: CtVal, sp: Span) @{ fe } !{ FeFail } -> bool {
+    return match v {
+      Bool(b) => b,
+      Int(n) => n != 0,
+      _ => fail(FeErrKind::TypeMismatch, sp)!,
+    };
+  };
+
+  let eval_ct = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> CtVal {
+    let sp: Span = Ast::expr_span(fe.ast, eid);
+    return match Ast::expr_at(fe.ast, eid) {
+      Lit(lk) => match lk {
+        Int => CtVal::Int(parse_u64_lit(sp)),
+        Bool(b) => CtVal::Bool(b),
+        Str => CtVal::Str(span_str(sp)),
+        _ => CtVal::Void,
+      },
+      Ident(isp) => {
+        let nm: Slice(u8) = span_str(isp);
+        let Some(sym) = Scope::lookup(ref_of(fe.scope), nm) else { fail(FeErrKind::UnknownIdent, isp)!; };
+        match sym.kind {
+          CtVar(idx) => fe.ct_vars.get(idx as u64).val,
+          Const(gidx) => CtVal::Int(fe.globals.get(gidx as u64).const_val),
+          Type(tid) => CtVal::Type(tid),
+          Mod(midx) => CtVal::Mod(midx),
+          Sig(sidx) => CtVal::Sig(sidx),
+          Eff(eidx) => CtVal::Eff(eidx),
+          _ => fail(FeErrKind::Unsupported, isp)!,
+        }
+      },
+      Unary(u) => {
+        let v: CtVal = eval_ct(u.operand)!;
+        match u.op {
+          Neg => CtVal::Int(0 - ct_as_u64(v, sp)!),
+          Not => CtVal::Bool(!ct_as_bool(v, sp)!),
+          BitNot => CtVal::Int(~ct_as_u64(v, sp)!),
+        }
+      },
+      Binary(b) => {
+        let lv: CtVal = eval_ct(b.lhs)!;
+        let rv: CtVal = eval_ct(b.rhs)!;
+        if (b.op == BinOp::And) or (b.op == BinOp::Or) {
+          let lb: bool = ct_as_bool(lv, sp)!;
+          let rb: bool = ct_as_bool(rv, sp)!;
+          return CtVal::Bool(if b.op == BinOp::And { lb and rb } else { lb or rb });
+        }
+        let a: u64 = ct_as_u64(lv, sp)!;
+        let c: u64 = ct_as_u64(rv, sp)!;
+        match b.op {
+          Add => CtVal::Int(a + c), Sub => CtVal::Int(a - c),
+          Mul => CtVal::Int(a * c), Div => CtVal::Int(if c == 0 { 0 } else { a / c }),
+          Rem => CtVal::Int(if c == 0 { 0 } else { a % c }),
+          BitAnd => CtVal::Int(a & c), BitOr => CtVal::Int(a | c), BitXor => CtVal::Int(a ^ c),
+          Shl => CtVal::Int(a << c), Shr => CtVal::Int(a >> c),
+          Eq => CtVal::Bool(a == c), Ne => CtVal::Bool(a != c),
+          Lt => CtVal::Bool(a < c), Le => CtVal::Bool(a <= c),
+          Gt => CtVal::Bool(a > c), Ge => CtVal::Bool(a >= c),
+          _ => CtVal::Bool(false),
+        }
+      },
+      Cast(c) => eval_ct(c.expr)!,
+      Call(cl) => eval_ct_call(eid, cl, sp)!,
+      _ => CtVal::Type(resolve_type(eid)!),
+    };
+  };
+
+  let eval_ct_u64 = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> u64 {
+    return ct_as_u64(eval_ct(eid)!, Ast::expr_span(fe.ast, eid))!;
+  };
+
+  let eval_ct_bool = func(eid: ExprId) @{ fe } !{ OomErr, FeFail } -> bool {
+    return ct_as_bool(eval_ct(eid)!, Ast::expr_span(fe.ast, eid))!;
+  };
+};
+
+let eval_ct_call = func(eid: ExprId, cl: CallExpr, sp: Span) @{ fe } !{ OomErr, FeFail } -> CtVal {
+  let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) {
+    Ident(isp) => span_str(isp),
+    _ => "",
+  };
+  if eq(cname, "size_of") and (cl.args.len == 1) {
+    return CtVal::Int(ty_size(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!) as u64);
+  }
+  if eq(cname, "align_of") and (cl.args.len == 1) {
+    return CtVal::Int(ty_align(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!) as u64);
+  }
+  if eq(cname, "is_ref") and (cl.args.len == 1) {
+    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+    return CtVal::Bool(match ty_at(t) { Ref(_) => true, _ => false });
+  }
+  if eq(cname, "is_mut") and (cl.args.len == 1) {
+    let t: TypeId = resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!;
+    return CtVal::Bool(match ty_at(t) { Mut(_) => true, _ => false });
+  }
+  if eq(cname, "is_int") and (cl.args.len == 1) {
+    return CtVal::Bool(is_int_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!));
+  }
+  if eq(cname, "is_float") and (cl.args.len == 1) {
+    return CtVal::Bool(is_float_ty(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!));
+  }
+  if eq(cname, "type_id") and (cl.args.len == 1) {
+    return CtVal::Int(resolve_type(fe.ast.expr_lists.get(cl.args.start as u64))!.idx as u64);
+  }
+  if eq(cname, "is_vm") { return CtVal::Bool(match fe.target_os { LainVm => true, _ => false }); }
+  if eq(cname, "is_windows") { return CtVal::Bool(match fe.target_os { Windows => true, _ => false }); }
+  if eq(cname, "is_linux") { return CtVal::Bool(match fe.target_os { Linux => true, _ => false }); }
+  if eq(cname, "is_macos") { return CtVal::Bool(match fe.target_os { Macos => true, _ => false }); }
+  if eq(cname, "is_wasm") or eq(cname, "is_wasm32") { return CtVal::Bool(match fe.target_os { Wasm => true, _ => false }); }
+  return CtVal::Type(resolve_type(eid)!);
+};

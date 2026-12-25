@@ -1,0 +1,193 @@
+// Frontend2 L3g: dyn Sig object-safety checking, fat-pointer layout & vtable dispatch.
+
+use import("std::collections")::{ Vec };
+use import("std::mem")::{ OomErr };
+use import("std::option")::{ Option };
+use import("std::str")::{ eq };
+use import("frontend2::lex")::{ Span };
+use import("frontend2::ast")::{ Ast, Expr, ExprId, FieldDef, FuncExpr, Param, IdRange };
+use import("kernel::ir::model")::{ Ty };
+use import("kernel::ir::builder")::{ ValId, DataId, ProcBuilder, IrBuilder };
+use import("frontend2::state")::{
+  TypeId, FnId, Range, FeErrKind, FeFail, Val, TyKind, FieldInfo, StructInfo,
+  SigDefInfo, DynMethodInfo, DynSigInfo, SymKind, Scope, fe, fail, span_str,
+  val_of,
+};
+use import("frontend2::types")::{ intern_ty, resolve_type, ty_at, strip_refs, load_val, alloc_local_slot };
+
+let expr_mentions_self = func(eid: ExprId) @{ fe } -> bool {
+  return match Ast::expr_at(fe.ast, eid) {
+    Ident(isp) => eq(span_str(isp), "Self"),
+    Call(cl) => {
+      if expr_mentions_self(cl.callee) { return true; }
+      loop (i: u32 = 0) {
+        if i >= cl.args.len { break; }
+        if expr_mentions_self(fe.ast.expr_lists.get((cl.args.start + i) as u64)) { return true; }
+        continue (i + 1);
+      };
+      false
+    },
+    Tuple(r) => {
+      loop (i: u32 = 0) {
+        if i >= r.len { break; }
+        if expr_mentions_self(fe.ast.expr_lists.get((r.start + i) as u64)) { return true; }
+        continue (i + 1);
+      };
+      false
+    },
+    _ => false,
+  };
+};
+
+// Returns 1 for Ref(Self), 2 for Mut(Self), 0 otherwise.
+let classify_self_recv = func(eid: ExprId) @{ fe } -> u8 {
+  let Call(cl) = Ast::expr_at(fe.ast, eid) else { return 0 as u8; };
+  if cl.args.len != 1 { return 0 as u8; }
+  let cname: Slice(u8) = match Ast::expr_at(fe.ast, cl.callee) {
+    Ident(isp) => span_str(isp),
+    _ => "",
+  };
+  let is_self_arg: bool = match Ast::expr_at(fe.ast, fe.ast.expr_lists.get(cl.args.start as u64)) {
+    Ident(isp) => eq(span_str(isp), "Self"),
+    _ => false,
+  };
+  if !is_self_arg { return 0 as u8; }
+  if eq(cname, "Ref") { return 1 as u8; }
+  if eq(cname, "Mut") { return 2 as u8; }
+  return 0 as u8;
+};
+
+pub {
+  let register_sig = func(name: Slice(u8), fields: IdRange, is_pub: bool) @{ fe } !{ OomErr } -> u32 {
+    let sidx: u32 = fe.sigs.len() as u32;
+    fe.sigs.push(SigDefInfo { name: name, fields: fields, mod_idx: fe.cur_mod })!;
+    Scope::define(mut_of(fe.scope), name, SymKind::Sig(sidx), is_pub)!;
+    return sidx;
+  };
+
+  let resolve_dyn_sig = func(sig_expr: ExprId, sp: Span) @{ fe } !{ OomErr, FeFail } -> TypeId {
+    let sig_idx: u32 = match Ast::expr_at(fe.ast, sig_expr) {
+      Ident(isp) => {
+        let Some(sym) = Scope::lookup(ref_of(fe.scope), span_str(isp)) else { fail(FeErrKind::UnknownType, isp)!; };
+        match sym.kind { Sig(si) => si, _ => fail(FeErrKind::UnknownType, isp)! }
+      },
+      _ => fail(FeErrKind::UnknownType, sp)!,
+    };
+    // Check cache
+    loop (i: u64 = 0) {
+      if i >= fe.dyn_sigs.len() { break; }
+      let ds: DynSigInfo = fe.dyn_sigs.get(i);
+      if ds.sig_idx == sig_idx { return ds.struct_tid; }
+      continue (i + 1);
+    };
+
+    let sd: SigDefInfo = fe.sigs.get(sig_idx as u64);
+    let mstart: u32 = fe.dyn_methods.len() as u32;
+    let mut needs_mut: bool = false;
+
+    loop (i: u32 = 0) {
+      if i >= sd.fields.len { break; }
+      let fd: FieldDef = fe.ast.fields.get((sd.fields.start + i) as u64);
+      let fnm: Slice(u8) = span_str(fd.name);
+      if eq(fnm, "Self") { continue (i + 1); }
+
+      let Func(fne) = Ast::expr_at(fe.ast, fd.ty) else {
+        fail(FeErrKind::DynSigUnsupportedAssocMember, fd.span)!;
+      };
+      if fne.effects.len > 0 { fail(FeErrKind::DynSigMethodMustBePure, fd.span)!; }
+      if fne.contexts.len > 0 { fail(FeErrKind::DynSigMethodContextUnsupported, fd.span)!; }
+      if fne.params.len == 0 { fail(FeErrKind::DynSigMethodFirstParamSelf, fd.span)!; }
+
+      let p0: Param = fe.ast.params.get(fne.params.start as u64);
+      let recv: u8 = classify_self_recv(p0.ty);
+      if recv == 0 { fail(FeErrKind::DynSigMethodFirstParamSelf, p0.span)!; }
+      if recv == 2 { needs_mut := true; }
+
+      let pstart: u32 = fe.tid_lists.len() as u32;
+      loop (pi: u32 = 1) {
+        if pi >= fne.params.len { break; }
+        let pp: Param = fe.ast.params.get((fne.params.start + pi) as u64);
+        if expr_mentions_self(pp.ty) { fail(FeErrKind::DynSigMethodSelfNotSupported, pp.span)!; }
+        fe.tid_lists.push(resolve_type(pp.ty)!)!;
+        continue (pi + 1);
+      };
+      let rt: TypeId = match fne.ret_ty {
+        Some(re) => {
+          if expr_mentions_self(re) { fail(FeErrKind::DynSigMethodSelfNotSupported, fd.span)!; }
+          resolve_type(re)!
+        },
+        None => fe.t_void,
+      };
+      fe.dyn_methods.push(DynMethodInfo {
+        name: fnm, needs_mut: recv == 2,
+        params: Range { start: pstart, len: fne.params.len - 1 }, ret: rt,
+      })!;
+      continue (i + 1);
+    };
+
+    // 16-byte fat pointer struct: { data: RawPtr, vtable: RawPtr }
+    let fstart: u32 = fe.fields.len() as u32;
+    fe.fields.push(FieldInfo { name: "__data", ty: fe.t_raw, offset: 0, has_def: false, def_expr: ExprId { idx: 0 } })!;
+    fe.fields.push(FieldInfo { name: "__vtable", ty: fe.t_raw, offset: 8, has_def: false, def_expr: ExprId { idx: 0 } })!;
+    let sidx: u32 = fe.structs.len() as u32;
+    fe.structs.push(StructInfo {
+      name: sd.name, fields: Range { start: fstart, len: 2 }, size: 16, align: 8,
+      is_tuple: false, is_slice: false, is_mut_slice: false, no_reloc: false,
+      drop_fn: Option(FnId)::none(), def_mod: sd.mod_idx,
+    })!;
+    let stid: TypeId = intern_ty(TyKind::Struct(sidx))!;
+    fe.dyn_sigs.push(DynSigInfo {
+      sig_idx: sig_idx, struct_tid: stid,
+      methods: Range { start: mstart, len: (fe.dyn_methods.len() as u32) - mstart },
+      needs_mut: needs_mut,
+    })!;
+    return stid;
+  };
+
+  let dyn_sig_of_ty = func(t: TypeId) @{ fe } -> Option(u32) {
+    loop (i: u64 = 0) {
+      if i >= fe.dyn_sigs.len() { break; }
+      if fe.dyn_sigs.get(i).struct_tid.idx == t.idx { return Option(u32)::some(i as u32); }
+      continue (i + 1);
+    };
+    return Option(u32)::none();
+  };
+
+  let box_dyn_sig = func(ds_idx: u32, src: Val, sp: Span) @{ fe } !{ OomErr, FeFail } -> Val {
+    let ds: DynSigInfo = fe.dyn_sigs.get(ds_idx as u64);
+    if ds.needs_mut {
+      if let Ref(_) = ty_at(src.ty) { fail(FeErrKind::DynSigNeedsMutSelf, sp)!; }
+    }
+    let inner: TypeId = strip_refs(src.ty);
+    let Struct(sidx) = ty_at(inner) else { fail(FeErrKind::TypeMismatch, sp)!; };
+    let si: StructInfo = fe.structs.get(sidx as u64);
+    let mlen: u64 = ds.methods.len as u64;
+    let vt_bytes: Vec(u8) = Vec(u8)::filled(if mlen == 0 { 8 } else { mlen * 8 }, 0 as u8);
+    let vt_did: DataId = IrBuilder::add_data(mut_of(fe.ib), "__dyn_vt", true, 8, reloc(vt_bytes))!;
+    let vt_ptr: ValId = ProcBuilder::sym_data(mut_of(fe.pb), vt_did)!;
+    let m = fe.mods.get(si.def_mod as u64);
+    loop (mi: u32 = 0) {
+      if mi >= ds.methods.len { break; }
+      let dm: DynMethodInfo = fe.dyn_methods.get((ds.methods.start + mi) as u64);
+      let mut hit_fn: Option(FnId) = Option(FnId)::none();
+      loop (si2: u32 = 0) {
+        if si2 >= m.syms_len { break; }
+        let e = fe.mod_syms.get((m.syms_start + si2) as u64);
+        if eq(e.name, dm.name) {
+          if let Fn(fid) = e.kind { hit_fn := Option(FnId)::some(fid); break; }
+        }
+        continue (si2 + 1);
+      };
+      if let Some(fid) = hit_fn {
+        let fptr: ValId = ProcBuilder::sym_proc(mut_of(fe.pb), fe.fns.get(fid.idx as u64).proc_id)!;
+        let slot_p: ValId = ProcBuilder::ptr_off(mut_of(fe.pb), vt_ptr, (mi as u64) * 8)!;
+        ProcBuilder::store(mut_of(fe.pb), Ty::Addr, fptr, slot_p, 8)!;
+      }
+      continue (mi + 1);
+    };
+    let fat: ValId = alloc_local_slot(ds.struct_tid)!;
+    ProcBuilder::store(mut_of(fe.pb), Ty::Addr, load_val(src)!, fat, 8)!;
+    ProcBuilder::store(mut_of(fe.pb), Ty::Addr, vt_ptr, ProcBuilder::ptr_off(mut_of(fe.pb), fat, 8)!, 8)!;
+    return val_of(fat, ds.struct_tid);
+  };
+};
