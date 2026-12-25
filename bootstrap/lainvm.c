@@ -28,8 +28,11 @@ enum {
   OP_SWITCH = 75, OP_CASE = 76, OP_DEFAULT = 77, OP_END_SWITCH = 78,
   OP_YIELD = 80, OP_BREAK = 81, OP_CONTINUE = 82, OP_RETURN = 83,
   OP_UNREACHABLE = 84, OP_ASSUME = 85, OP_TRAP = 86,
-  OP_VEC_SPLAT = 90, OP_VEC_LOAD = 91, OP_VEC_EQ_MASK = 92,
-  OP_VEC_AND = 93, OP_VEC_OR = 94, OP_VEC_XOR = 95
+  OP_VEC_SPLAT = 90, OP_VEC_LOAD = 91, OP_VEC_STORE = 92,
+  OP_VEC_EXTRACT = 93, OP_VEC_INSERT = 94, OP_VEC_ADD = 95,
+  OP_VEC_SUB = 96, OP_VEC_MUL = 97, OP_VEC_DIV = 98,
+  OP_VEC_FMA = 99, OP_VEC_BIT = 100, OP_VEC_CMP = 101,
+  OP_VEC_SELECT = 102, OP_VEC_REDUCE = 103
 };
 
 enum {
@@ -911,7 +914,7 @@ static int jit_proc_eligible(Proc *pr) {
     Inst *ins = &pr->insts[pc];
     if (ins->ty_tag == 3) return 0;
     if (ins->op == OP_YIELD || ins->op == OP_PARAM ||
-        (ins->op >= OP_VEC_SPLAT && ins->op <= OP_VEC_XOR)) return 0;
+        (ins->op >= OP_VEC_SPLAT && ins->op <= OP_VEC_REDUCE)) return 0;
     if ((ins->op == OP_CALL || ins->op == OP_CALL_INDIRECT) && ins->c > 32) return 0;
   }
   return 1;
@@ -1593,8 +1596,11 @@ static uint64_t vm_call(Module *m, uint32_t pid, uint64_t *args, Vec128 *vargs, 
     [OP_SWITCH] = &&L_SWITCH, [OP_CASE] = &&L_CASE, [OP_DEFAULT] = &&L_CASE, [OP_END_SWITCH] = &&L_END_SWITCH,
     [OP_YIELD] = &&L_YIELD, [OP_BREAK] = &&L_BREAK, [OP_CONTINUE] = &&L_CONTINUE, [OP_RETURN] = &&L_RETURN,
     [OP_UNREACHABLE] = &&L_TRAP, [OP_ASSUME] = &&L_ASSUME, [OP_TRAP] = &&L_TRAP,
-    [OP_VEC_SPLAT] = &&L_VEC_SPLAT, [OP_VEC_LOAD] = &&L_VEC_LOAD, [OP_VEC_EQ_MASK] = &&L_VEC_EQ_MASK,
-    [OP_VEC_AND] = &&L_VEC_AND, [OP_VEC_OR] = &&L_VEC_OR, [OP_VEC_XOR] = &&L_VEC_XOR
+    [OP_VEC_SPLAT] = &&L_VEC_SPLAT, [OP_VEC_LOAD] = &&L_VEC_LOAD, [OP_VEC_STORE] = &&L_VEC_STORE,
+    [OP_VEC_EXTRACT] = &&L_VEC_NOP, [OP_VEC_INSERT] = &&L_VEC_NOP, [OP_VEC_ADD] = &&L_VEC_NOP,
+    [OP_VEC_SUB] = &&L_VEC_NOP, [OP_VEC_MUL] = &&L_VEC_NOP, [OP_VEC_DIV] = &&L_VEC_NOP,
+    [OP_VEC_FMA] = &&L_VEC_NOP, [OP_VEC_BIT] = &&L_VEC_BIT, [OP_VEC_CMP] = &&L_VEC_CMP,
+    [OP_VEC_SELECT] = &&L_VEC_NOP, [OP_VEC_REDUCE] = &&L_VEC_NOP
   };
   Inst *ins = &insts[0];
 #ifdef LAINVM_PROFILE
@@ -1662,15 +1668,28 @@ static uint64_t vm_call(Module *m, uint32_t pid, uint64_t *args, Vec128 *vargs, 
     memcpy(&v, (const void*)(uintptr_t)vals[ins->a], 16);
     vecs[ins->dst] = v; NEXT();
   }
-  L_VEC_EQ_MASK: {
-    uint8_t *pa = (uint8_t*)&vecs[ins->a], *pb = (uint8_t*)&vecs[ins->b];
-    uint64_t mk = 0;
-    for (int bi = 0; bi < 16; bi++) if (pa[bi] == pb[bi]) mk |= (1ULL << bi);
-    vals[ins->dst] = mk; NEXT();
+  L_VEC_STORE: {
+    memcpy((void*)(uintptr_t)vals[ins->a], &vecs[ins->b], 16);
+    NEXT();
   }
-  L_VEC_AND: vecs[ins->dst] = (Vec128){ vecs[ins->a].lo & vecs[ins->b].lo, vecs[ins->a].hi & vecs[ins->b].hi }; NEXT();
-  L_VEC_OR:  vecs[ins->dst] = (Vec128){ vecs[ins->a].lo | vecs[ins->b].lo, vecs[ins->a].hi | vecs[ins->b].hi }; NEXT();
-  L_VEC_XOR: vecs[ins->dst] = (Vec128){ vecs[ins->a].lo ^ vecs[ins->b].lo, vecs[ins->a].hi ^ vecs[ins->b].hi }; NEXT();
+  L_VEC_CMP: {
+    if (ins->aux == 6) {
+      uint8_t *pa = (uint8_t*)&vecs[ins->a], *pb = (uint8_t*)&vecs[ins->b];
+      uint64_t mk = 0;
+      for (int bi = 0; bi < 16; bi++) if (pa[bi] == pb[bi]) mk |= (1ULL << bi);
+      vals[ins->dst] = mk;
+    } else {
+      vecs[ins->dst] = (Vec128){ 0, 0 };
+    }
+    NEXT();
+  }
+  L_VEC_BIT: {
+    if (ins->aux == 0) vecs[ins->dst] = (Vec128){ vecs[ins->a].lo & vecs[ins->b].lo, vecs[ins->a].hi & vecs[ins->b].hi };
+    else if (ins->aux == 1) vecs[ins->dst] = (Vec128){ vecs[ins->a].lo | vecs[ins->b].lo, vecs[ins->a].hi | vecs[ins->b].hi };
+    else vecs[ins->dst] = (Vec128){ vecs[ins->a].lo ^ vecs[ins->b].lo, vecs[ins->a].hi ^ vecs[ins->b].hi };
+    NEXT();
+  }
+  L_VEC_NOP: vecs[ins->dst] = (Vec128){ 0, 0 }; NEXT();
   L_ALLOCA: {
     size_t nb = (size_t)(ins->imm * ty_bytes(ins->ty_tag, ins->ty_bits));
     if (nb == 0) nb = 8;
@@ -1900,15 +1919,30 @@ static uint64_t vm_call(Module *m, uint32_t pid, uint64_t *args, Vec128 *vargs, 
         memcpy(&v, (const void*)(uintptr_t)vals[ins->a], 16);
         vecs[ins->dst] = v; pc++; break;
       }
-      case OP_VEC_EQ_MASK: {
-        uint8_t *pa = (uint8_t*)&vecs[ins->a], *pb = (uint8_t*)&vecs[ins->b];
-        uint64_t mk = 0;
-        for (int bi = 0; bi < 16; bi++) if (pa[bi] == pb[bi]) mk |= (1ULL << bi);
-        vals[ins->dst] = mk; pc++; break;
+      case OP_VEC_STORE: {
+        memcpy((void*)(uintptr_t)vals[ins->a], &vecs[ins->b], 16);
+        pc++; break;
       }
-      case OP_VEC_AND: vecs[ins->dst] = (Vec128){ vecs[ins->a].lo & vecs[ins->b].lo, vecs[ins->a].hi & vecs[ins->b].hi }; pc++; break;
-      case OP_VEC_OR:  vecs[ins->dst] = (Vec128){ vecs[ins->a].lo | vecs[ins->b].lo, vecs[ins->a].hi | vecs[ins->b].hi }; pc++; break;
-      case OP_VEC_XOR: vecs[ins->dst] = (Vec128){ vecs[ins->a].lo ^ vecs[ins->b].lo, vecs[ins->a].hi ^ vecs[ins->b].hi }; pc++; break;
+      case OP_VEC_CMP: {
+        if (ins->aux == 6) {
+          uint8_t *pa = (uint8_t*)&vecs[ins->a], *pb = (uint8_t*)&vecs[ins->b];
+          uint64_t mk = 0;
+          for (int bi = 0; bi < 16; bi++) if (pa[bi] == pb[bi]) mk |= (1ULL << bi);
+          vals[ins->dst] = mk;
+        } else {
+          vecs[ins->dst] = (Vec128){ 0, 0 };
+        }
+        pc++; break;
+      }
+      case OP_VEC_BIT: {
+        if (ins->aux == 0) vecs[ins->dst] = (Vec128){ vecs[ins->a].lo & vecs[ins->b].lo, vecs[ins->a].hi & vecs[ins->b].hi };
+        else if (ins->aux == 1) vecs[ins->dst] = (Vec128){ vecs[ins->a].lo | vecs[ins->b].lo, vecs[ins->a].hi | vecs[ins->b].hi };
+        else vecs[ins->dst] = (Vec128){ vecs[ins->a].lo ^ vecs[ins->b].lo, vecs[ins->a].hi ^ vecs[ins->b].hi };
+        pc++; break;
+      }
+      case OP_VEC_EXTRACT: case OP_VEC_INSERT: case OP_VEC_ADD: case OP_VEC_SUB:
+      case OP_VEC_MUL: case OP_VEC_DIV: case OP_VEC_FMA: case OP_VEC_SELECT: case OP_VEC_REDUCE:
+        vecs[ins->dst] = (Vec128){ 0, 0 }; pc++; break;
       case OP_ALLOCA: {
         size_t nb = (size_t)(ins->imm * ty_bytes(ins->ty_tag, ins->ty_bits));
         if (nb == 0) nb = 8;
@@ -2122,8 +2156,11 @@ static const char *op_name(uint8_t op) {
     case OP_SWITCH: return "switch"; case OP_CASE: return "case"; case OP_DEFAULT: return "default"; case OP_END_SWITCH: return "end_switch";
     case OP_YIELD: return "yield"; case OP_BREAK: return "break"; case OP_CONTINUE: return "continue";
     case OP_RETURN: return "return"; case OP_UNREACHABLE: return "unreachable"; case OP_ASSUME: return "assume"; case OP_TRAP: return "trap";
-    case OP_VEC_SPLAT: return "vec_splat"; case OP_VEC_LOAD: return "vec_load"; case OP_VEC_EQ_MASK: return "vec_eq_mask";
-    case OP_VEC_AND: return "vec_and"; case OP_VEC_OR: return "vec_or"; case OP_VEC_XOR: return "vec_xor";
+    case OP_VEC_SPLAT: return "vec_splat"; case OP_VEC_LOAD: return "vec_load"; case OP_VEC_STORE: return "vec_store";
+    case OP_VEC_EXTRACT: return "vec_extract"; case OP_VEC_INSERT: return "vec_insert"; case OP_VEC_ADD: return "vec_add";
+    case OP_VEC_SUB: return "vec_sub"; case OP_VEC_MUL: return "vec_mul"; case OP_VEC_DIV: return "vec_div";
+    case OP_VEC_FMA: return "vec_fma"; case OP_VEC_BIT: return "vec_bit"; case OP_VEC_CMP: return "vec_cmp";
+    case OP_VEC_SELECT: return "vec_select"; case OP_VEC_REDUCE: return "vec_reduce";
     default: return "unknown";
   }
 }

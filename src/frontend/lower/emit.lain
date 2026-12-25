@@ -194,8 +194,22 @@ let param_tys = func(hir: Ref(HirModule), fn_def: HirFn, with_sret: bool) !{ Oom
   };
   reloc(out) };
 
+let float_bits_of = func(ty: Ty) -> u8 {
+  return match ty { Float(n) => n, _ => 0 as u8 };
+};
+
 let cast_value = func(ctx: Mut(Ctx), src: Ty, dst: Ty, signed: bool, val: ValId) !{ OomErr } -> ValId {
   if src == dst { return val }
+  let (sf, df) = (float_bits_of(src), float_bits_of(dst));
+  if (sf != (0 as u8)) or (df != (0 as u8)) {
+    let aux_v: u64 = if (sf == (0 as u8)) and (df == (32 as u8)) { if signed { 1 } else { 2 } }
+      else if (sf == (0 as u8)) and (df == (64 as u8)) { if signed { 3 } else { 4 } }
+      else if (sf == (32 as u8)) and (df == (0 as u8)) { if signed { 5 } else { 6 } }
+      else if (sf == (64 as u8)) and (df == (0 as u8)) { if signed { 7 } else { 8 } }
+      else if (sf == (32 as u8)) and (df == (64 as u8)) { 9 }
+      else { 10 };
+    return ctx.pb.emit_val(Op::Bitcast, dst, val.id, 0, 0, 0, aux_v);
+  }
   let (sw, dw) = (bits_of(src), bits_of(dst));
   ctx.pb.cast(if (sw == 0) or (dw == 0) { Op::Bitcast } else if dw > sw { if signed { Op::Sext } else { Op::Zext } } else if dw < sw { Op::Trunc } else { Op::Bitcast }, dst, val)
 };
@@ -535,7 +549,7 @@ let lower_expr = func(ctx: Mut(Ctx), eid: HirExprId) !{ OomErr, LowerFail } -> E
   let expr: HirExpr = ctx.hir.expr_at(eid);
   let rty: Ty = ty_of(ctx.hir, expr.ty);
   match expr.kind {
-    IntConst(v) => parse_val(ctx.pb.const_bits(rty, v as u64)),
+    IntConst(v) => parse_val(if float_bits_of(rty) != (0 as u8) { cast_value(ctx, Ty::Bits { 64 }, rty, true, c64(ctx, v as u64)) } else { ctx.pb.const_bits(rty, v as u64) }),
     BoolConst(bb) => parse_val(ctx.pb.const_bits(Ty::Bits { 1 }, if bb { 1 } else { 0 })),
     Local(lid) => parse_val(ctx.pb.load(rty, local_slot(ctx, lid), 8)),
     Fn(fid) => parse_val(ctx.pb.sym_proc(ProcId { id: fid.idx as u64 })),
@@ -709,14 +723,100 @@ let ctx_bind_leave = func(ctx: Mut(Ctx), sb: SavedCtxBind, vp: ValId) !{ OomErr,
   if sb.sz > 0 { ctx.pb.memcpy(vp, sb.old_val, sb.sz) } else { ctx.pb.store(sb.ty, sb.old_val, vp, 8) }
   ctx.pb.store(Ty::Bits { 8 }, sb.old_init, global_ptr(ctx, sb.ig), 1) };
 
+let vec_elem_bits = func(etag: u8) -> u64 {
+  return if etag == (0 as u8) { 8 } else if (etag == (1 as u8)) or (etag == (2 as u8)) or (etag == (5 as u8)) { 32 } else { 64 };
+};
+
+let vec_elem_ir_ty = func(etag: u8) -> Ty {
+  return if etag == (0 as u8) { Ty::Bits { 8 } }
+    else if (etag == (1 as u8)) or (etag == (2 as u8)) { Ty::Bits { 32 } }
+    else if (etag == (3 as u8)) or (etag == (4 as u8)) { Ty::Bits { 64 } }
+    else if etag == (5 as u8) { Ty::Float { 32 } }
+    else { Ty::Float { 64 } };
+};
+
 let lower_simd_op = func(ctx: Mut(Ctx), so: HirSimdOp) !{ OomErr, LowerFail } -> EmitOut {
-  let vt: Ty = Ty::Vec { 128 as u16 };
+  let vbits: u64 = vec_elem_bits(so.elem_tag) * (so.lanes as u64);
+  let vt: Ty = Ty::Vec { vbits as u16 };
+  let vdesc: u64 = ((so.elem_tag as u64) << 8) | (so.lanes as u64);
+  let ety: Ty = vec_elem_ir_ty(so.elem_tag);
   match so.kind {
-    SplatU8x16 => match lower_val(ctx, so.a) { Some(v) => parse_val(ctx.pb.emit_vec_splat(vt, v, 8)), None => diverge() },
-    LoadU8x16 => match lower_val(ctx, so.a) { Some(v) => parse_val(ctx.pb.emit_vec_load(vt, v, 16)), None => diverge() },
     CtzU32 => match lower_val(ctx, so.a) { Some(v) => parse_val(ctx.pb.emit_ctz(v)), None => diverge() },
-    _ => match lower_val(ctx, so.a) { Some(av) => match lower_val(ctx, so.b) { Some(bv) => if so.kind == SimdOpKind::EqMaskU8x16 { parse_val(ctx.pb.emit_vec_eq_mask(av, bv, 8)) } else { parse_val(ctx.pb.emit_vec_bin(if so.kind == SimdOpKind::AndU8x16 { Op::VecAnd } else if so.kind == SimdOpKind::OrU8x16 { Op::VecOr } else { Op::VecXor }, vt, av, bv)) }, None => diverge() }, None => diverge() },
-} };
+    VSplat => match lower_val(ctx, so.a) { Some(v) => parse_val(ctx.pb.emit_vec_splat(vt, v, vdesc)), None => diverge() },
+    VLoad => match lower_val(ctx, so.a) { Some(v) => parse_val(ctx.pb.emit_vec_load(vt, v, vdesc, so.align as u64)), None => diverge() },
+    VStore => match lower_val(ctx, so.a) {
+      Some(pv) => match lower_val(ctx, so.b) {
+        Some(vv) => { ctx.pb.emit_vec_store(vt, pv, vv, vdesc, so.align as u64); parse_val(none_val()) },
+        None => diverge()
+      },
+      None => diverge()
+    },
+    VExtract => match lower_val(ctx, so.a) {
+      Some(vv) => match lower_val(ctx, so.b) {
+        Some(lv) => parse_val(ctx.pb.emit_vec_extract(ety, vv, lv, vdesc)),
+        None => diverge()
+      },
+      None => diverge()
+    },
+    VInsert => match lower_val(ctx, so.a) {
+      Some(vv) => match lower_val(ctx, so.b) {
+        Some(sv) => match lower_val(ctx, so.c) {
+          Some(lv) => parse_val(ctx.pb.emit_vec_insert(vt, vv, sv, lv, vdesc)),
+          None => diverge()
+        },
+        None => diverge()
+      },
+      None => diverge()
+    },
+    VFma => match lower_val(ctx, so.a) {
+      Some(av) => match lower_val(ctx, so.b) {
+        Some(bv) => match lower_val(ctx, so.c) {
+          Some(cv) => parse_val(ctx.pb.emit_vec_tern(Op::VecFma, vt, av, bv, cv, vdesc)),
+          None => diverge()
+        },
+        None => diverge()
+      },
+      None => diverge()
+    },
+    VSelect => match lower_val(ctx, so.a) {
+      Some(mv) => match lower_val(ctx, so.b) {
+        Some(tv) => match lower_val(ctx, so.c) {
+          Some(fv) => parse_val(ctx.pb.emit_vec_tern(Op::VecSelect, vt, mv, tv, fv, vdesc)),
+          None => diverge()
+        },
+        None => diverge()
+      },
+      None => diverge()
+    },
+    VReduceAdd | VReduceMin | VReduceMax => match lower_val(ctx, so.a) {
+      Some(vv) => parse_val(ctx.pb.emit_vec_reduce(ety, vv, vdesc, if so.kind == SimdOpKind::VReduceAdd { 0 } else if so.kind == SimdOpKind::VReduceMin { 1 } else { 2 })),
+      None => diverge()
+    },
+    _ => match lower_val(ctx, so.a) {
+      Some(av) => match lower_val(ctx, so.b) {
+        Some(bv) => match so.kind {
+          VAdd => parse_val(ctx.pb.emit_vec_bin(Op::VecAdd, vt, av, bv, vdesc, 0)),
+          VSub => parse_val(ctx.pb.emit_vec_bin(Op::VecSub, vt, av, bv, vdesc, 0)),
+          VMul => parse_val(ctx.pb.emit_vec_bin(Op::VecMul, vt, av, bv, vdesc, 0)),
+          VDiv => parse_val(ctx.pb.emit_vec_bin(Op::VecDiv, vt, av, bv, vdesc, 0)),
+          VBitAnd => parse_val(ctx.pb.emit_vec_bin(Op::VecBit, vt, av, bv, vdesc, 0)),
+          VBitOr => parse_val(ctx.pb.emit_vec_bin(Op::VecBit, vt, av, bv, vdesc, 1)),
+          VBitXor => parse_val(ctx.pb.emit_vec_bin(Op::VecBit, vt, av, bv, vdesc, 2)),
+          VCmpEq => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, vt, av, bv, vdesc, 0)),
+          VCmpNe => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, vt, av, bv, vdesc, 1)),
+          VCmpLt => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, vt, av, bv, vdesc, 2)),
+          VCmpLe => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, vt, av, bv, vdesc, 3)),
+          VCmpGt => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, vt, av, bv, vdesc, 4)),
+          VCmpGe => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, vt, av, bv, vdesc, 5)),
+          VEqMask => parse_val(ctx.pb.emit_vec_bin(Op::VecCmp, Ty::Bits { 32 }, av, bv, vdesc, 6)),
+          _ => diverge(),
+        },
+        None => diverge()
+      },
+      None => diverge()
+    },
+  }
+};
 
 let lower_enum_lit = func(ctx: Mut(Ctx), el: HirEnumLit) !{ OomErr, LowerFail } -> EmitOut {
   let ei: EnumInfo = ctx.hir.enum_at(el.enum_idx);

@@ -66,12 +66,40 @@ let emit_rval = func(id: u64, is_c: Ref(Vec(bool)), c_vals: Ref(Vec(u64))) ?{ ou
   }
 };
 
+let vec_ty_bits = func(ty: Ty) -> u16 {
+  return match ty { Vec(n) => n, _ => 0 as u16 };
+};
+
+let emit_c_vec_ty = func(bits: u16) ?{ out: io::Sink } {
+  if bits == (64 as u16) { out::write("lain_v64_t"); }
+  else if bits == (256 as u16) { out::write("lain_v256_t"); }
+  else if bits == (512 as u16) { out::write("lain_v512_t"); }
+  else { out::write("lain_v128_t"); }
+};
+
+let emit_c_vec_sfx = func(vdesc: u64) ?{ out: io::Sink } {
+  let etag: u64 = (vdesc >> 8) & 255;
+  let lanes: u64 = vdesc & 255;
+  if etag == 0 { out::write("u8x"); }
+  else if etag == 1 { out::write("i32x"); }
+  else if etag == 2 { out::write("u32x"); }
+  else if etag == 3 { out::write("i64x"); }
+  else if etag == 4 { out::write("u64x"); }
+  else if etag == 5 { out::write("f32x"); }
+  else { out::write("f64x"); }
+  emit_u64(lanes) ?{ out: out };
+};
+
+let float_ty_bits = func(ty: Ty) -> u8 {
+  return match ty { Float(n) => n, _ => 0 as u8 };
+};
+
 let emit_c_ty_impl = func(ty: Ty, is_ext: bool) ?{ out: io::Sink } {
   match ty {
     Void => out::write("void"),
     Bits(n) => out::write(if is_ext and (n == 32) { "uint32_t" } else if is_ext and (n == 16) { "uint16_t" } else if is_ext and (n == 8) { "uint8_t" } else { "uint64_t" }),
-    Float(n) => out::write(if n == 32 { "float" } else { "double" }),
-    Vec(n) => out::write(if (!is_ext) and (n == 128) { "lain_v128_t" } else { "uint64_t" }),
+    Float(n) => out::write(if is_ext { if n == 32 { "float" } else { "double" } } else { "uint64_t" }),
+    Vec(n) => if !is_ext { emit_c_vec_ty(n) ?{ out: out } } else { out::write("uint64_t") },
     Addr => out::write(if is_ext { "void *" } else { "uint64_t" }),
   };
 };
@@ -183,28 +211,82 @@ let emit_preamble_for = func(need_stdio: bool, need_stdlib: bool, need_argv: boo
   out::write("static inline uint64_t lain_ashr(uint64_t a, uint64_t b, uint64_t w) { if (b >= w) lain_trap(3); return (uint64_t)((int64_t)a >> b); }\n");
   out::write("static inline uint64_t lain_load(uint64_t addr, uint64_t n) { uint64_t v = 0; lain_memcpy(&v, (const void*)(uintptr_t)addr, n); return v; }\n");
   out::write("static inline void lain_store(uint64_t addr, uint64_t v, uint64_t n) { lain_memcpy((void*)(uintptr_t)addr, &v, n); }\n");
+  out::write("static inline float lain_u64_f32(uint64_t b) { float f; uint32_t u = (uint32_t)b; lain_memcpy(&f, &u, 4); return f; }\n");
+  out::write("static inline uint64_t lain_f32_u64(float f) { uint32_t u = 0; lain_memcpy(&u, &f, 4); return (uint64_t)u; }\n");
+  out::write("static inline double lain_u64_f64(uint64_t b) { double d; lain_memcpy(&d, &b, 8); return d; }\n");
+  out::write("static inline uint64_t lain_f64_u64(double d) { uint64_t u = 0; lain_memcpy(&u, &d, 8); return u; }\n");
+  out::write("static inline uint64_t lain_f32_bin(uint64_t a, uint64_t b, int k) { float x=lain_u64_f32(a), y=lain_u64_f32(b); return lain_f32_u64(k==0?x+y:(k==1?x-y:(k==2?x*y:x/y))); }\n");
+  out::write("static inline uint64_t lain_f64_bin(uint64_t a, uint64_t b, int k) { double x=lain_u64_f64(a), y=lain_u64_f64(b); return lain_f64_u64(k==0?x+y:(k==1?x-y:(k==2?x*y:x/y))); }\n");
+  out::write("static inline uint64_t lain_f32_cmp(uint64_t a, uint64_t b, int k) { float x=lain_u64_f32(a), y=lain_u64_f32(b); return (uint64_t)(k==0?x==y:(k==1?x!=y:(k==2?x<y:(k==3?x<=y:(k==4?x>y:x>=y))))); }\n");
+  out::write("static inline uint64_t lain_f64_cmp(uint64_t a, uint64_t b, int k) { double x=lain_u64_f64(a), y=lain_u64_f64(b); return (uint64_t)(k==0?x==y:(k==1?x!=y:(k==2?x<y:(k==3?x<=y:(k==4?x>y:x>=y))))); }\n");
+  out::write("static inline uint64_t lain_fcast(uint64_t v, uint64_t k) { if(k==1) return lain_f32_u64((float)(int64_t)v); if(k==2) return lain_f32_u64((float)v); if(k==3) return lain_f64_u64((double)(int64_t)v); if(k==4) return lain_f64_u64((double)v); if(k==5) return (uint64_t)(int64_t)lain_u64_f32(v); if(k==6) return (uint64_t)lain_u64_f32(v); if(k==7) return (uint64_t)(int64_t)lain_u64_f64(v); if(k==8) return (uint64_t)lain_u64_f64(v); if(k==9) return lain_f64_u64((double)lain_u64_f32(v)); return lain_f32_u64((float)lain_u64_f64(v)); }\n");
   if need_simd {
     out::write("#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)\n");
     out::write("#include <emmintrin.h>\n");
-    out::write("typedef __m128i lain_v128_t;\n");
-    out::write("static inline lain_v128_t lain_v128_zero(void) { return _mm_setzero_si128(); }\n");
-    out::write("static inline lain_v128_t lain_v128_splat_u8(uint8_t v) { return _mm_set1_epi8((char)v); }\n");
-    out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { return _mm_loadu_si128((const __m128i*)(uintptr_t)p); }\n");
-    out::write("static inline uint32_t lain_v128_eq_mask_u8(lain_v128_t a, lain_v128_t b) { return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(a, b)); }\n");
-    out::write("static inline lain_v128_t lain_v128_and(lain_v128_t a, lain_v128_t b) { return _mm_and_si128(a, b); }\n");
-    out::write("static inline lain_v128_t lain_v128_or(lain_v128_t a, lain_v128_t b) { return _mm_or_si128(a, b); }\n");
-    out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { return _mm_xor_si128(a, b); }\n");
-    out::write("#else\n");
-    out::write("typedef struct { uint64_t lo; uint64_t hi; } lain_v128_t;\n");
-    out::write("static inline lain_v128_t lain_v128_zero(void) { lain_v128_t r = {0, 0}; return r; }\n");
-    out::write("static inline lain_v128_t lain_v128_splat_u8(uint8_t v) { uint64_t w = (uint64_t)v * 0x0101010101010101ULL; lain_v128_t r = {w, w}; return r; }\n");
-    out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { lain_v128_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 16); return r; }\n");
-    out::write("static inline uint32_t lain_v128_eq_mask_u8(lain_v128_t a, lain_v128_t b) { uint32_t m = 0; uint8_t ba[16], bb[16]; lain_memcpy(ba, &a, 16); lain_memcpy(bb, &b, 16); uint32_t i = 0; while (i < 16) { if (ba[i] == bb[i]) m |= (1u << i); i++; } return m; }\n");
-    out::write("static inline lain_v128_t lain_v128_and(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo & b.lo, a.hi & b.hi}; return r; }\n");
-    out::write("static inline lain_v128_t lain_v128_or(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo | b.lo, a.hi | b.hi}; return r; }\n");
-    out::write("static inline lain_v128_t lain_v128_xor(lain_v128_t a, lain_v128_t b) { lain_v128_t r = {a.lo ^ b.lo, a.hi ^ b.hi}; return r; }\n");
     out::write("#endif\n");
-    out::write("static inline uint32_t lain_ctz32(uint32_t x) { return x ? (uint32_t)__builtin_ctz(x) : 32u; }\n");
+    out::write("#if defined(__GNUC__) || defined(__clang__)\n");
+    out::write("typedef uint8_t lain_v64_t  __attribute__((vector_size(8)));\n");
+    out::write("typedef uint8_t lain_v128_t __attribute__((vector_size(16)));\n");
+    out::write("typedef uint8_t lain_v256_t __attribute__((vector_size(32)));\n");
+    out::write("typedef uint8_t lain_v512_t __attribute__((vector_size(64)));\n");
+    out::write("#else\n");
+    out::write("typedef struct { uint8_t b[8];  } lain_v64_t;\n");
+    out::write("typedef struct { uint8_t b[16]; } lain_v128_t;\n");
+    out::write("typedef struct { uint8_t b[32]; } lain_v256_t;\n");
+    out::write("typedef struct { uint8_t b[64]; } lain_v512_t;\n");
+    out::write("#endif\n");
+    out::write("static inline lain_v64_t  lain_v64_zero(void)  { lain_v64_t  r; __builtin_memset(&r, 0, 8);  return r; }\n");
+    out::write("static inline lain_v128_t lain_v128_zero(void) { lain_v128_t r; __builtin_memset(&r, 0, 16); return r; }\n");
+    out::write("static inline lain_v256_t lain_v256_zero(void) { lain_v256_t r; __builtin_memset(&r, 0, 32); return r; }\n");
+    out::write("static inline lain_v512_t lain_v512_zero(void) { lain_v512_t r; __builtin_memset(&r, 0, 64); return r; }\n");
+    out::write("static inline lain_v64_t  lain_v64_loadu(uint64_t p)  { lain_v64_t  r; lain_memcpy(&r, (const void*)(uintptr_t)p, 8);  return r; }\n");
+    out::write("static inline lain_v128_t lain_v128_loadu(uint64_t p) { lain_v128_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 16); return r; }\n");
+    out::write("static inline lain_v256_t lain_v256_loadu(uint64_t p) { lain_v256_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 32); return r; }\n");
+    out::write("static inline lain_v512_t lain_v512_loadu(uint64_t p) { lain_v512_t r; lain_memcpy(&r, (const void*)(uintptr_t)p, 64); return r; }\n");
+    out::write("static inline uint64_t lain_ctz32(uint32_t x) { return x ? (uint64_t)__builtin_ctz(x) : 32ULL; }\n");
+    out::write("#define LAIN_DEF_VEC(SFX, VT, ET, BYTES, N, IS_FLT) \\\n");
+    out::write("static inline uint64_t lain_to_u64_##SFX(ET v) { uint64_t o = 0; lain_memcpy(&o, &v, sizeof(ET)); return o; } \\\n");
+    out::write("static inline ET lain_from_u64_##SFX(uint64_t b) { ET o; lain_memcpy(&o, &b, sizeof(ET)); return o; } \\\n");
+    out::write("static inline VT lain_vsplat_##SFX(uint64_t b) { ET a[N]; ET e = lain_from_u64_##SFX(b); for (int i=0;i<N;i++) a[i]=e; VT r; lain_memcpy(&r, a, BYTES); return r; } \\\n");
+    out::write("static inline uint64_t lain_vextract_##SFX(VT v, uint64_t idx) { ET a[N]; lain_memcpy(a, &v, BYTES); return lain_to_u64_##SFX(a[idx & (N-1)]); } \\\n");
+    out::write("static inline VT lain_vinsert_##SFX(VT v, uint64_t b, uint64_t idx) { ET a[N]; lain_memcpy(a, &v, BYTES); a[idx & (N-1)] = lain_from_u64_##SFX(b); VT r; lain_memcpy(&r, a, BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vadd_##SFX(VT x, VT y) { ET a[N],b[N],c[N]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); for(int i=0;i<N;i++) c[i]=(ET)(a[i]+b[i]); VT r; lain_memcpy(&r,c,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vsub_##SFX(VT x, VT y) { ET a[N],b[N],c[N]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); for(int i=0;i<N;i++) c[i]=(ET)(a[i]-b[i]); VT r; lain_memcpy(&r,c,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vmul_##SFX(VT x, VT y) { ET a[N],b[N],c[N]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); for(int i=0;i<N;i++) c[i]=(ET)(a[i]*b[i]); VT r; lain_memcpy(&r,c,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vdiv_##SFX(VT x, VT y) { ET a[N],b[N],c[N]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); for(int i=0;i<N;i++) c[i]=(ET)(a[i]/b[i]); VT r; lain_memcpy(&r,c,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vfma_##SFX(VT x, VT y, VT z) { ET a[N],b[N],c[N],d[N]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); lain_memcpy(c,&z,BYTES); for(int i=0;i<N;i++) d[i]=(ET)(a[i]*b[i]+c[i]); VT r; lain_memcpy(&r,d,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vbit_##SFX(VT x, VT y, uint64_t k) { uint8_t a[BYTES],b[BYTES],c[BYTES]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); for(int i=0;i<BYTES;i++) c[i]=(k==0)?(a[i]&b[i]):((k==1)?(a[i]|b[i]):(a[i]^b[i])); VT r; lain_memcpy(&r,c,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vcmp_##SFX(VT x, VT y, uint64_t p) { ET a[N],b[N]; uint8_t c[BYTES]; lain_memcpy(a,&x,BYTES); lain_memcpy(b,&y,BYTES); for(int i=0;i<N;i++) { int ok=(p==0)?(a[i]==b[i]):((p==1)?(a[i]!=b[i]):((p==2)?(a[i]<b[i]):((p==3)?(a[i]<=b[i]):((p==4)?(a[i]>b[i]):(a[i]>=b[i]))))); __builtin_memset(c + i*sizeof(ET), ok ? 0xFF : 0x00, sizeof(ET)); } VT r; lain_memcpy(&r,c,BYTES); return r; } \\\n");
+    out::write("static inline VT lain_vselect_##SFX(VT m, VT x, VT y) { uint8_t pm[BYTES],pa[BYTES],pb[BYTES],pc[BYTES]; lain_memcpy(pm,&m,BYTES); lain_memcpy(pa,&x,BYTES); lain_memcpy(pb,&y,BYTES); for(int i=0;i<BYTES;i++) pc[i]=(pa[i]&pm[i])|(pb[i]&(uint8_t)(~pm[i])); VT r; lain_memcpy(&r,pc,BYTES); return r; } \\\n");
+    out::write("static inline uint64_t lain_vreduce_##SFX(VT x, uint64_t k) { ET a[N]; lain_memcpy(a,&x,BYTES); ET acc=a[0]; for(int i=1;i<N;i++) { if(k==0) acc=(ET)(acc+a[i]); else if(k==1) acc=(a[i]<acc)?a[i]:acc; else acc=(a[i]>acc)?a[i]:acc; } return lain_to_u64_##SFX(acc); }\n");
+    out::write("LAIN_DEF_VEC(u8x16,  lain_v128_t, uint8_t,  16, 16, 0)\n");
+    out::write("LAIN_DEF_VEC(u8x32,  lain_v256_t, uint8_t,  32, 32, 0)\n");
+    out::write("LAIN_DEF_VEC(i32x2,  lain_v64_t,  int32_t,   8,  2, 0)\n");
+    out::write("LAIN_DEF_VEC(i32x4,  lain_v128_t, int32_t,  16,  4, 0)\n");
+    out::write("LAIN_DEF_VEC(i32x8,  lain_v256_t, int32_t,  32,  8, 0)\n");
+    out::write("LAIN_DEF_VEC(u32x2,  lain_v64_t,  uint32_t,  8,  2, 0)\n");
+    out::write("LAIN_DEF_VEC(u32x4,  lain_v128_t, uint32_t, 16,  4, 0)\n");
+    out::write("LAIN_DEF_VEC(u32x8,  lain_v256_t, uint32_t, 32,  8, 0)\n");
+    out::write("LAIN_DEF_VEC(i64x2,  lain_v128_t, int64_t,  16,  2, 0)\n");
+    out::write("LAIN_DEF_VEC(i64x4,  lain_v256_t, int64_t,  32,  4, 0)\n");
+    out::write("LAIN_DEF_VEC(u64x2,  lain_v128_t, uint64_t, 16,  2, 0)\n");
+    out::write("LAIN_DEF_VEC(u64x4,  lain_v256_t, uint64_t, 32,  4, 0)\n");
+    out::write("LAIN_DEF_VEC(f32x2,  lain_v64_t,  float,     8,  2, 1)\n");
+    out::write("LAIN_DEF_VEC(f32x4,  lain_v128_t, float,    16,  4, 1)\n");
+    out::write("LAIN_DEF_VEC(f32x8,  lain_v256_t, float,    32,  8, 1)\n");
+    out::write("LAIN_DEF_VEC(f64x2,  lain_v128_t, double,   16,  2, 1)\n");
+    out::write("LAIN_DEF_VEC(f64x4,  lain_v256_t, double,   32,  4, 1)\n");
+    out::write("static inline uint64_t lain_veq_mask_u8x16(lain_v128_t a, lain_v128_t b) {\n");
+    out::write("#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)\n");
+    out::write("  __m128i ma, mb; lain_memcpy(&ma, &a, 16); lain_memcpy(&mb, &b, 16);\n");
+    out::write("  return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(ma, mb));\n");
+    out::write("#else\n");
+    out::write("  uint8_t ba[16], bb[16]; lain_memcpy(ba, &a, 16); lain_memcpy(bb, &b, 16);\n");
+    out::write("  uint64_t m = 0; for (int i = 0; i < 16; i++) if (ba[i] == bb[i]) m |= (1ULL << i); return m;\n");
+    out::write("#endif\n}\n");
+    out::write("static inline uint64_t lain_veq_mask_u8x32(lain_v256_t a, lain_v256_t b) {\n");
+    out::write("  uint8_t ba[32], bb[32]; lain_memcpy(ba, &a, 32); lain_memcpy(bb, &b, 32);\n");
+    out::write("  uint64_t m = 0; for (int i = 0; i < 32; i++) if (ba[i] == bb[i]) m |= (1ULL << i); return m;\n}\n");
   }
   if need_atomic {
     out::write("static inline int lain_memorder(uint64_t o) { if (o == 0) return __ATOMIC_RELAXED; if (o == 1) return __ATOMIC_ACQUIRE; if (o == 2) return __ATOMIC_RELEASE; if (o == 3) return __ATOMIC_ACQ_REL; return __ATOMIC_SEQ_CST; }\n");
@@ -392,6 +474,27 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
       emit_u64(ins.a) ?{ out: out };
     }
     out::write(";\n");
+  } else if (float_ty_bits(ins.ty) != (0 as u8)) and ((op == Op::Add) or (op == Op::Sub) or (op == Op::Mul) or (op == Op::Udiv) or (op == Op::Sdiv)) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(if float_ty_bits(ins.ty) == (32 as u8) { " = lain_f32_bin(" } else { " = lain_f64_bin(" });
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_u64(if op == Op::Add { 0 } else if op == Op::Sub { 1 } else if op == Op::Mul { 2 } else { 3 }) ?{ out: out };
+    out::write(");\n");
+  } else if (float_ty_bits(ins.ty) != (0 as u8)) and ((k >= (Op::Eq as u64)) and (k <= (Op::Sge as u64))) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(if float_ty_bits(ins.ty) == (32 as u8) { " = lain_f32_cmp(" } else { " = lain_f64_cmp(" });
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    let ck: u64 = if op == Op::Eq { 0 } else if op == Op::Ne { 1 } else if (op == Op::Ult) or (op == Op::Slt) { 2 } else if (op == Op::Ule) or (op == Op::Sle) { 3 } else if (op == Op::Ugt) or (op == Op::Sgt) { 4 } else { 5 };
+    emit_u64(ck) ?{ out: out };
+    out::write(");\n");
   } else if (op == Op::Udiv) or (op == Op::Urem) or (op == Op::Sdiv) or (op == Op::Srem) or (op == Op::Shl) or (op == Op::Lshr) or (op == Op::Ashr) {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
@@ -435,7 +538,13 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
       emit_val(ins.dst) ?{ out: out };
       out::write(" = ");
       let tbits: u64 = ins.ty.bytes() * 8;
-      if (op == Op::Trunc) and (tbits > 0) and (tbits < 64) {
+      if (op == Op::Bitcast) and (ins.aux != 0) {
+        out::write("lain_fcast(");
+        emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+        out::write(", ");
+        emit_u64(ins.aux) ?{ out: out };
+        out::write(")");
+      } else if (op == Op::Trunc) and (tbits > 0) and (tbits < 64) {
         out::write("(");
         emit_rval(ins.a, is_c, c_vals) ?{ out: out };
         out::write(" & ");
@@ -485,8 +594,11 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
   } else if (op == Op::Load) or (op == Op::VecLoad) {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
-    if (op == Op::VecLoad) or is_vec128_ty(ins.ty) {
-      out::write(" = lain_v128_loadu(");
+    let vb: u16 = vec_ty_bits(ins.ty);
+    if (op == Op::VecLoad) or (vb > (0 as u16)) {
+      out::write(" = lain_v");
+      emit_u64(if vb > (0 as u16) { vb as u64 } else { 128 }) ?{ out: out };
+      out::write("_loadu(");
       emit_rval(ins.a, is_c, c_vals) ?{ out: out };
       out::write(");\n");
     } else {
@@ -497,12 +609,15 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
       out::write(");\n");
     }
   } else if op == Op::Store {
-    if is_vec128_ty(ins.ty) {
+    let vb_s: u16 = vec_ty_bits(ins.ty);
+    if vb_s > (0 as u16) {
       out::write("  lain_memcpy((void*)(uintptr_t)");
       emit_rval(ins.b, is_c, c_vals) ?{ out: out };
       out::write(", &");
       emit_val(ins.a) ?{ out: out };
-      out::write(", 16);\n");
+      out::write(", ");
+      emit_u64((vb_s as u64) / 8) ?{ out: out };
+      out::write(");\n");
     } else {
       out::write("  lain_store(");
       emit_rval(ins.b, is_c, c_vals) ?{ out: out };
@@ -512,6 +627,14 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
       emit_u64(ins.ty.bytes()) ?{ out: out };
       out::write(");\n");
     }
+  } else if op == Op::VecStore {
+    out::write("  lain_memcpy((void*)(uintptr_t)");
+    emit_rval(ins.a, is_c, c_vals) ?{ out: out };
+    out::write(", &");
+    emit_val(ins.b) ?{ out: out };
+    out::write(", ");
+    emit_u64(ins.ty.bytes()) ?{ out: out };
+    out::write(");\n");
   } else if op == Op::Ctz {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
@@ -521,24 +644,110 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
   } else if op == Op::VecSplat {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
-    out::write(" = lain_v128_splat_u8((uint8_t)");
+    out::write(" = lain_vsplat_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
     emit_rval(ins.a, is_c, c_vals) ?{ out: out };
     out::write(");\n");
-  } else if op == Op::VecEqMask {
+  } else if op == Op::VecExtract {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
-    out::write(" = (uint64_t)lain_v128_eq_mask_u8(");
+    out::write(" = lain_vextract_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecInsert {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = lain_vinsert_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.b, is_c, c_vals) ?{ out: out };
+    out::write(", ");
+    emit_rval(ins.c, is_c, c_vals) ?{ out: out };
+    out::write(");\n");
+  } else if (op == Op::VecAdd) or (op == Op::VecSub) or (op == Op::VecMul) or (op == Op::VecDiv) {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(if op == Op::VecAdd { " = lain_vadd_" } else if op == Op::VecSub { " = lain_vsub_" } else if op == Op::VecMul { " = lain_vmul_" } else { " = lain_vdiv_" });
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
     emit_val(ins.a) ?{ out: out };
     out::write(", ");
     emit_val(ins.b) ?{ out: out };
     out::write(");\n");
-  } else if (op == Op::VecAnd) or (op == Op::VecOr) or (op == Op::VecXor) {
+  } else if op == Op::VecFma {
     out::write("  ");
     emit_val(ins.dst) ?{ out: out };
-    out::write(if op == Op::VecAnd { " = lain_v128_and(" } else if op == Op::VecOr { " = lain_v128_or(" } else { " = lain_v128_xor(" });
+    out::write(" = lain_vfma_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
     emit_val(ins.a) ?{ out: out };
     out::write(", ");
     emit_val(ins.b) ?{ out: out };
+    out::write(", ");
+    emit_val(ins.c) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecBit {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = lain_vbit_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_val(ins.b) ?{ out: out };
+    out::write(", ");
+    emit_u64(ins.aux) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecCmp {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    if ins.aux == 6 {
+      out::write(" = lain_veq_mask_");
+      emit_c_vec_sfx(ins.imm) ?{ out: out };
+      out::write("(");
+      emit_val(ins.a) ?{ out: out };
+      out::write(", ");
+      emit_val(ins.b) ?{ out: out };
+      out::write(");\n");
+    } else {
+      out::write(" = lain_vcmp_");
+      emit_c_vec_sfx(ins.imm) ?{ out: out };
+      out::write("(");
+      emit_val(ins.a) ?{ out: out };
+      out::write(", ");
+      emit_val(ins.b) ?{ out: out };
+      out::write(", ");
+      emit_u64(ins.aux) ?{ out: out };
+      out::write(");\n");
+    }
+  } else if op == Op::VecSelect {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = lain_vselect_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_val(ins.b) ?{ out: out };
+    out::write(", ");
+    emit_val(ins.c) ?{ out: out };
+    out::write(");\n");
+  } else if op == Op::VecReduce {
+    out::write("  ");
+    emit_val(ins.dst) ?{ out: out };
+    out::write(" = lain_vreduce_");
+    emit_c_vec_sfx(ins.imm) ?{ out: out };
+    out::write("(");
+    emit_val(ins.a) ?{ out: out };
+    out::write(", ");
+    emit_u64(ins.aux) ?{ out: out };
     out::write(");\n");
   } else if op == Op::Call {
     out::write("  ");
@@ -614,7 +823,11 @@ let emit_inst = func(ir: Ref(IrModule), proc: Ref(Proc), pc: u64, loop_depth: u6
   } else if op == Op::Loop {
     out::write("  L_loop_");
     emit_u64(ins.a) ?{ out: out };
-    out::write(": while (1) {\n");
+    out::write(":\n");
+    if ins.imm != 0 {
+      out::write("#if defined(__clang__)\n#pragma clang loop vectorize(enable) interleave(enable)\n#elif defined(__GNUC__)\n#pragma GCC ivdep\n#endif\n");
+    }
+    out::write("  while (1) {\n");
   } else if op == Op::EndLoop {
     let lp: Ref(Inst) = proc.insts.get_ref(ins.a);
     out::write("  break; } L_end_");
@@ -772,15 +985,16 @@ let emit_proc = func(ir: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } 
   let is_c: Vec(bool) = Vec(bool)::new();
   let c_vals: Vec(u64) = Vec(u64)::new();
   build_const_table(proc, mut_of(is_c), mut_of(c_vals));
-  let is_vec: Vec(bool) = Vec(bool)::new();
+  let is_vec: Vec(u16) = Vec(u16)::new();
   let vinit: u64 = 0;
   while vinit <= proc.val_count {
-    is_vec.push(false);
+    is_vec.push(0 as u16);
     vinit = vinit + 1;
   };
   for vpi in 0..proc.params.len() {
-    if is_vec128_ty(proc.params.get(vpi)) and ((vpi + 1) <= proc.val_count) {
-      is_vec.set(vpi + 1, true);
+    let pb: u16 = vec_ty_bits(proc.params.get(vpi));
+    if (pb > (0 as u16)) and ((vpi + 1) <= proc.val_count) {
+      is_vec.set(vpi + 1, pb);
     }
   };
 
@@ -788,8 +1002,9 @@ let emit_proc = func(ir: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } 
   let scan_n: u64 = proc.insts.len();
   while scan_pc < scan_n {
     let sins: Ref(Inst) = proc.insts.get_ref(scan_pc);
-    if (sins.dst > 0) and (sins.dst <= proc.val_count) and is_vec128_ty(sins.ty) and (sins.op != Op::Alloca) {
-      is_vec.set(sins.dst, true);
+    let sb: u16 = vec_ty_bits(sins.ty);
+    if (sins.dst > 0) and (sins.dst <= proc.val_count) and (sb > (0 as u16)) and (sins.op != Op::Alloca) {
+      is_vec.set(sins.dst, sb);
     }
     if sins.op == Op::Alloca {
       let sbytes: u64 = sins.imm * sins.ty.bytes();
@@ -806,7 +1021,7 @@ let emit_proc = func(ir: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } 
   let vi: u64 = 1;
   let emitted_vars: u64 = 0;
   while vi <= proc.val_count {
-    let skip_v: bool = ((vi < is_c.len()) and is_c.get(vi)) or is_vec.get(vi);
+    let skip_v: bool = ((vi < is_c.len()) and is_c.get(vi)) or (is_vec.get(vi) > (0 as u16));
     if !skip_v {
       if (emitted_vars % 12) == 0 {
         if emitted_vars > 0 {
@@ -827,10 +1042,15 @@ let emit_proc = func(ir: Ref(IrModule), id: u64) ?{ out: io::Sink } !{ OomErr } 
   }
   let vvi: u64 = 1;
   while vvi <= proc.val_count {
-    if is_vec.get(vvi) {
-      out::write("  lain_v128_t ");
+    let vb2: u16 = is_vec.get(vvi);
+    if vb2 > (0 as u16) {
+      out::write("  ");
+      emit_c_vec_ty(vb2) ?{ out: out };
+      out::write(" ");
       emit_val(vvi) ?{ out: out };
-      out::write(" = lain_v128_zero();\n");
+      out::write(" = lain_v");
+      emit_u64(vb2 as u64) ?{ out: out };
+      out::write("_zero();\n");
     }
     vvi = vvi + 1;
   };
@@ -945,7 +1165,7 @@ let scan_proc_needs = func(proc: Ref(Proc)) -> u64 {
   let scan_ld: u64 = 0;
   while pc < plen {
     let ins: Ref(Inst) = proc.insts.get_ref(pc);
-    if (ins.op == Op::Ctz) or ((ins.op as u64) >= (Op::VecSplat as u64)) or is_vec128_ty(ins.ty) {
+    if (ins.op == Op::Ctz) or ((ins.op as u64) >= (Op::VecSplat as u64)) or (vec_ty_bits(ins.ty) > (0 as u16)) {
       flags = flags | 1;
     }
     if ins.op == Op::Loop {
