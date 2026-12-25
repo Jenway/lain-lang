@@ -1,0 +1,78 @@
+let mem = import("std::mem");
+let log = import("std::log");
+let async_exec = import("std::async::execution");
+
+use mem::{ allocator };
+use log::{ logger };
+use async_exec::{ exec, check_stopped };
+
+#[ctx(param)]
+pub context sort_desc: bool = false;
+
+#[ctx(param)]
+pub context bridge_bias: u64 = 40;
+
+@extern(abi = "C", link = "qsort")
+let c_qsort = func(
+  base: Mut(u8),
+  nmemb: c_size,
+  size: c_size,
+  cmp: Fn((Ref(u8), Ref(u8)) -> c_int)
+) -> ();
+
+let cmp_u64_ctx = func(pa: Ref(u8), pb: Ref(u8)) @{ sort_desc } -> c_int {
+  let a: u64 = deref(ptr_cast(Ref(u64), pa));
+  let b: u64 = deref(ptr_cast(Ref(u64), pb));
+  if a == b { return 0 as c_int; }
+  if sort_desc {
+    return if a > b { -1 as c_int } else { 1 as c_int };
+  }
+  return if a < b { -1 as c_int } else { 1 as c_int };
+};
+
+#[export]
+pub let lain_exported_ctx_add = func(x: u64) @{ bridge_bias } -> u64 {
+  return x + bridge_bias;
+};
+
+@extern(abi = "C", link = "lain_exported_ctx_add")
+let c_call_exported_ctx_add = func(x: u64) -> u64;
+
+// Function audited for zero-overhead folding under default TrapOom / Unstoppable / InfoLevel
+let zero_overhead_hot_step = func(x: u64) @{ allocator, exec, logger } -> u64 {
+  check_stopped();
+  log::debug("hot", "never-emitted-under-info");
+  let p: u64 = mem::alloc_with(allocator, 16);
+  deref(ptr_cast(Mut(u64), p)) = x + 1;
+  let out: u64 = deref(ptr_cast(Ref(u64), p));
+  let _f: u64 = mem::free_with(allocator, p);
+  return out;
+};
+
+let main = func() -> i64 {
+  // 1. extern "C" qsort calling back into #[ctx(param)] Lain function
+  let arr: Array(u64, 4) = [30, 10, 40, 20];
+  let base: Mut(u8) = ptr_cast(Mut(u8), mut_of(arr));
+
+  @{ sort_desc: false } {
+    c_qsort(base, 4, 8, cmp_u64_ctx);
+  };
+  if (arr[0] != 10) or (arr[1] != 20) or (arr[2] != 30) or (arr[3] != 40) { return 1 }
+
+  @{ sort_desc: true } {
+    c_qsort(base, 4, 8, cmp_u64_ctx);
+  };
+  if (arr[0] != 40) or (arr[1] != 30) or (arr[2] != 20) or (arr[3] != 10) { return 2 }
+
+  // 2. #[export] function: internal Lain call (param ABI) vs C ABI call (TLS default)
+  let r_lain: u64 = @{ bridge_bias: 100 } { lain_exported_ctx_add(5) };
+  if r_lain != 105 { return 3 }
+
+  let r_c: u64 = c_call_exported_ctx_add(5);
+  if r_c != 45 { return 4 }
+
+  // 3. Zero-overhead hot step sanity check
+  if zero_overhead_hot_step(41) != 42 { return 5 }
+
+  return 0;
+};

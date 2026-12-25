@@ -4,7 +4,7 @@ use import("std::option")::{ Option };
 use import("std::str")::{ eq };
 use import("frontend::syntax::span")::{ Span };
 use import("frontend::ast::model")::{ AstModule, DeclId, IdRange, Expr, ExprId, FuncExpr, StructLitExpr, FieldInit, Param, CallExpr, BlockExpr, WitnessParam, FieldExpr, LoopParam, LoopExpr, IfExpr, ContextBind, ContextBlockExpr, UnaryExpr, BinaryExpr, decl_at, decl_span_at, expr_at, expr_span_at };
-use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirRange, SemaErr, SemaErrKind, SemaFail, HirType, FieldInfo, StructInfo, HirParam, HirLocal, HirUnary, HirBinary, HirCall, HirIf, HirBlock, HirField, HirFieldInit, HirStructLit, HirCast, HirExprKind, HirLet, HirStmt, HirFn, VariantInfo, HirPtrOffset, HirLoop, HirContextBind, HirContextBlock };
+use import("frontend::sema::hir")::{ HirModule, TypeId, HirFnId, HirLocalId, HirExprId, HirRange, SemaErr, SemaErrKind, SemaFail, HirType, FieldInfo, StructInfo, HirParam, HirLocal, HirUnary, HirBinary, HirCall, HirIf, HirBlock, HirField, HirFieldInit, HirStructLit, HirCast, HirExprKind, HirLet, HirStmt, HirFn, VariantInfo, HirPtrOffset, HirLoop, HirContextRead, HirContextBind, HirContextBlock, HirGlobal };
 use import("frontend::sema::resolve")::{ Scope, SymKind, SymEntry };
 use import("frontend::sema::comptime")::{ eval_hir_u64, eval_hir_bool };
 use import("frontend::sema::ownership")::{ SLOT_MAYBE, SLOT_MOVED, slot_init, slot_get, slot_set, slot_push_snap, slot_restore_snap_range, slot_join_snap_range, check_scope_linear_consumed };
@@ -407,6 +407,107 @@ let check_fn_ptr_call_args = func(fp_idx: u32, call: CallExpr, sp: Span, env_arg
   return Option((HirRange, TypeId))::some((flush_arg_buf(ctx, abase), fp.ret));
 };
 
+let ensure_ctx_tls_bridge = func(ctx: Mut(Ctx), cidx: u32) !{ OomErr } -> (u32, u32) {
+  let slot: Mut(ContextDefInfo) = ctx.contexts.get_mut(cidx as u64);
+  if slot.init_global != (0 as u32) {
+    return (slot.val_global, slot.init_global);
+  }
+  let sz_raw: u32 = type_size(ctx, slot.ty);
+  let vg: u32 = ctx.hir.globals.len() as u32;
+  ctx.hir.globals.push(HirGlobal { name: "_tls_ctx_v", size: if sz_raw == (0 as u32) { 8 as u32 } else { sz_raw }, init: HirExprId { idx: 0 }, has_init: false });
+  let ig: u32 = ctx.hir.globals.len() as u32;
+  ctx.hir.globals.push(HirGlobal { name: "_tls_ctx_i", size: 8 as u32, init: HirExprId { idx: 0 }, has_init: false });
+  slot.val_global = vg;
+  slot.init_global = ig;
+  return (vg, ig);
+};
+
+let synthesize_c_abi_trampoline = func(
+  ctx: Mut(Ctx),
+  target_fid: HirFnId,
+  tramp_name: Slice(u8),
+  link_name: Slice(u8),
+  sp: Span,
+) !{ OomErr } -> HirFnId {
+  let tfn: HirFn = HirModule::fn_at(ref_of(ctx.hir), target_fid);
+  let pstart: u32 = ctx.hir.params.len() as u32;
+  let lstart: u32 = ctx.hir.locals.len() as u32;
+  let abase: u64 = ctx.arg_buf.len();
+  for pi in (0 as u32)..tfn.params.len {
+    let tp: HirParam = HirModule::param_at(ref_of(ctx.hir), tfn.params.start + pi);
+    let lid: HirLocalId = HirModule::add_local(mut_of(ctx.hir), HirLocal { name: tp.name, ty: tp.ty });
+    HirModule::add_param(mut_of(ctx.hir), HirParam { name: tp.name, ty: tp.ty, local: lid, noalias: tp.noalias });
+    ctx.arg_buf.push(mk(ctx, HirExprKind::Local { lid }, tp.ty, sp));
+  };
+  let call_args: HirRange = flush_arg_buf(ctx, abase);
+  let cal_ty: TypeId = intern(ctx, HirType::Fn { fn_idx: target_fid.idx });
+  let cal_eid: HirExprId = mk(ctx, HirExprKind::Fn { target_fid }, cal_ty, sp);
+  let call_eid: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: cal_eid, args: call_args, ctx_params: tfn.ctx_params } }, tfn.ret_ty, sp);
+
+  // Load each required #[ctx(param)] from its transition TLS slot and bind into param_ctxs
+  let bstart: u32 = ctx.hir.ctx_binds.len() as u32;
+  for ci in (0 as u32)..tfn.ctx_params.len {
+    let cidx: u32 = HirModule::ctx_param_at(ref_of(ctx.hir), tfn.ctx_params.start + ci);
+    let (vg, ig) = ensure_ctx_tls_bridge(ctx, cidx);
+    let cdef: ContextDefInfo = ctx.contexts.get(cidx as u64);
+    let read_tls: HirExprId = mk(ctx, HirExprKind::ContextRead { HirContextRead { ctx_idx: cidx, val_global: vg, init_global: ig, default_expr: cdef.default_expr, is_param: false } }, cdef.ty, sp);
+    let _bi: u32 = HirModule::add_ctx_bind(mut_of(ctx.hir), HirContextBind { ctx_idx: cidx, val_global: vg, init_global: ig, val_expr: read_tls, is_param: true });
+  };
+  let binds_rng: HirRange = HirRange { start: bstart, len: (ctx.hir.ctx_binds.len() as u32) - bstart };
+  let ctx_blk_eid: HirExprId = mk(ctx, HirExprKind::ContextBlock { HirContextBlock { binds: binds_rng, body: call_eid } }, tfn.ret_ty, sp);
+  let body_eid: HirExprId = mk(ctx, HirExprKind::Block { HirBlock { stmts: HirRange { start: 0, len: 0 }, tail: Option(HirExprId)::some(ctx_blk_eid) } }, tfn.ret_ty, sp);
+
+  let tramp_fid: HirFnId = HirModule::add_fn(mut_of(ctx.hir), HirFn {
+    name: tramp_name,
+    is_pub: false,
+    is_extern: false,
+    is_gen_inst: false,
+    link_name: link_name,
+    params: HirRange { start: pstart, len: tfn.params.len },
+    ctx_params: HirRange { start: 0, len: 0 },
+    locals: HirRange { start: lstart, len: tfn.params.len },
+    ret_ty: tfn.ret_ty,
+    body: body_eid,
+    span: sp,
+  });
+  ctx.fn_eff_ranges.push(HirRange { start: ctx.fn_effs.len() as u32, len: 0 });
+  ctx.fn_ctx_ranges.push(HirRange { start: ctx.fn_ctxs.len() as u32, len: 0 });
+  ctx.fn_metas.push(FnMeta { decl_id: DeclId { idx: 0 }, mod_idx: 0, inst_idx: -1, checked: true });
+  return tramp_fid;
+};
+
+let try_bridge_extern_cb = func(
+  ctx: Mut(Ctx),
+  want_ty: TypeId,
+  arg_eid: HirExprId,
+  bridge_ctxs: Mut(Vec(u32)),
+  sp: Span,
+) !{ OomErr } -> Option(HirExprId) {
+  let Some(fp_idx) = fn_ptr_index(ctx, want_ty) else { return Option(HirExprId)::none() };
+  let want_fp: FnPtrInfo = ctx.fn_ptrs.get(fp_idx as u64);
+  if want_fp.ctxs.len != (0 as u32) { return Option(HirExprId)::none() }
+  let Fn(cb_fid) = HirModule::expr_at(ref_of(ctx.hir), arg_eid).kind else { return Option(HirExprId)::none() };
+  let cb_fn: HirFn = HirModule::fn_at(ref_of(ctx.hir), cb_fid);
+  if cb_fn.ctx_params.len == (0 as u32) { return Option(HirExprId)::none() }
+  if cb_fn.params.len != want_fp.params.len { return Option(HirExprId)::none() }
+  if !same_type(ctx, cb_fn.ret_ty, want_fp.ret) { return Option(HirExprId)::none() }
+  for pi in (0 as u32)..want_fp.params.len {
+    let pt: TypeId = HirModule::param_at(ref_of(ctx.hir), cb_fn.params.start + pi).ty;
+    let wt: TypeId = ctx.fn_ptr_params.get((want_fp.params.start + pi) as u64);
+    if !same_type(ctx, pt, wt) { return Option(HirExprId)::none() }
+  };
+  for ci in (0 as u32)..cb_fn.ctx_params.len {
+    let cidx: u32 = HirModule::ctx_param_at(ref_of(ctx.hir), cb_fn.ctx_params.start + ci);
+    let seen: bool = false;
+    for bi in 0..bridge_ctxs.len() {
+      if bridge_ctxs.get(bi) == cidx { seen = true }
+    };
+    if !seen { bridge_ctxs.push(cidx) }
+  };
+  let tramp_fid: HirFnId = synthesize_c_abi_trampoline(ctx, cb_fid, "__c_cb_tramp", "", sp);
+  return Option(HirExprId)::some(mk(ctx, HirExprKind::Fn { tramp_fid }, want_ty, sp));
+};
+
 let finish_fn_call = func(fidx: u32, cal: HirExprId, first_arg: Option(HirExprId), args: IdRange, sp: Span) @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } -> HirExprId {
   let ast: Ref(AstModule()) = sema_ast;
   let ctx: Mut(Ctx) = sema_ctx;
@@ -425,6 +526,7 @@ let finish_fn_call = func(fidx: u32, cal: HirExprId, first_arg: Option(HirExprId
   if ((args.len as u64) + extra) != (fn_info.params.len as u64) {
     return fail(SemaErrKind::ArityMismatch, sp);
   }
+  let bridge_ctxs: Vec(u32) = Vec(u32)::new();
   let abase: u64 = ctx.arg_buf.len();
   if let Some(fa) = first_arg {
     ctx.arg_buf.push(fa);
@@ -433,16 +535,41 @@ let finish_fn_call = func(fidx: u32, cal: HirExprId, first_arg: Option(HirExprId
     let param: HirParam = HirModule::param_at(ref_of(ctx.hir), fn_info.params.start + ((ai + extra) as u32));
     let ah: HirExprId = check_expr_as(ast.expr_lists.get((args.start as u64) + ai), Option(TypeId)::some(param.ty));
     if !assign_compat(ctx, param.ty, expr_ty(ctx, ah)) {
-      diag::emit_msg_u64("sema", "mismatched argument index", ai + extra);
-      diag::emit_msg_u64("sema", "expected type tag", hir_type_tag(ctx, param.ty));
-      diag::emit_msg_u64("sema", "actual type tag", hir_type_tag(ctx, expr_ty(ctx, ah)));
-      ctx.arg_buf.truncate(abase);
-      return fail(SemaErrKind::TypeMismatch, sp);
+      if fn_info.is_extern {
+        if let Some(bridged) = try_bridge_extern_cb(ctx, param.ty, ah, mut_of(bridge_ctxs), sp) {
+          ah = bridged;
+        } else {
+          bridge_ctxs.drop();
+          ctx.arg_buf.truncate(abase);
+          return fail(SemaErrKind::TypeMismatch, sp);
+        }
+      } else {
+        diag::emit_msg_u64("sema", "mismatched argument index", ai + extra);
+        diag::emit_msg_u64("sema", "expected type tag", hir_type_tag(ctx, param.ty));
+        diag::emit_msg_u64("sema", "actual type tag", hir_type_tag(ctx, expr_ty(ctx, ah)));
+        bridge_ctxs.drop();
+        ctx.arg_buf.truncate(abase);
+        return fail(SemaErrKind::TypeMismatch, sp);
+      }
     }
     ctx.arg_buf.push(ah);
   };
 
   let call_hid: HirExprId = mk(ctx, HirExprKind::Call { HirCall { callee: cal, args: flush_arg_buf(ctx, abase), ctx_params: fn_info.ctx_params } }, fn_info.ret_ty, sp);
+  if bridge_ctxs.len() > 0 {
+    let bstart: u32 = ctx.hir.ctx_binds.len() as u32;
+    for bi in 0..bridge_ctxs.len() {
+      let cidx: u32 = bridge_ctxs.get(bi);
+      let (vg, ig) = ensure_ctx_tls_bridge(ctx, cidx);
+      let cdef: ContextDefInfo = ctx.contexts.get(cidx as u64);
+      let read_param: HirExprId = mk(ctx, HirExprKind::ContextRead { HirContextRead { ctx_idx: cidx, val_global: vg, init_global: ig, default_expr: cdef.default_expr, is_param: true } }, cdef.ty, sp);
+      let _bk: u32 = HirModule::add_ctx_bind(mut_of(ctx.hir), HirContextBind { ctx_idx: cidx, val_global: vg, init_global: ig, val_expr: read_param, is_param: false });
+    };
+    let binds_rng: HirRange = HirRange { start: bstart, len: (ctx.hir.ctx_binds.len() as u32) - bstart };
+    bridge_ctxs.drop();
+    return mk(ctx, HirExprKind::ContextBlock { HirContextBlock { binds: binds_rng, body: call_hid } }, fn_info.ret_ty, sp);
+  }
+  bridge_ctxs.drop();
   let fid: HirFnId = HirFnId { idx: fidx };
   if fn_uses_meta_cap(ref_of(ctx.hir), fid) and is_pure_const_hir(ref_of(ctx.hir), call_hid) {
     if same_type(ctx, fn_info.ret_ty, ctx.bool_tid) {
@@ -1832,6 +1959,18 @@ let check_bodies = func() @{ sema_ast, sema_ctx } !{ OomErr, SemaFail } {
     ensure_fn_checked(i as u32);
     i = i + 1;
   };
+  // Phase D.2: synthesize C-ABI entry bridges for #[export] functions carrying #[ctx(param)]
+  if !ctx.pending_fail {
+    let orig_n: u64 = ctx.hir.fns.len();
+    for fi in 0..orig_n {
+      let fid: HirFnId = HirFnId { idx: fi as u32 };
+      let fdef: HirFn = HirModule::fn_at(ref_of(ctx.hir), fid);
+      if (!fdef.is_extern) and eq(fdef.link_name, "__export__") and (fdef.ctx_params.len > (0 as u32)) {
+        HirModule::set_fn_link_name(mut_of(ctx.hir), fid, "");
+        let _tramp: HirFnId = synthesize_c_abi_trampoline(ctx, fid, fdef.name, "__export__", fdef.span);
+      }
+    };
+  }
 };
 
 let check_expr_cb_wrap = func(ast: Ref(AstModule()), raw_c: Mut(u8), eidx: u32, has_want: bool, want_idx: u32)
